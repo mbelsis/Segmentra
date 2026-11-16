@@ -8,7 +8,7 @@ Segmentra uses an Ansible playbook to deploy firewall policies to target hosts. 
 
 - **File**: `infra/ansible-runner/playbooks/apply-firewall.yml`
 - **Container**: `segmentra-ansible-runner`
-- **Ansible Version**: Ansible Core 2.16.4 (installed in the container)
+- **Ansible Version**: ansible-core 2.21.6 (installed in the container). Managed hosts need Python 3.9 or newer for the Ansible executor (for example RHEL/CentOS 8 platform-python 3.6 and Ubuntu 20.04's Python 3.8 are too old); the SSH Direct executor does not need Python
 
 ## How It's Invoked
 
@@ -63,6 +63,8 @@ Before applying, the playbook backs up only what Segmentra owns, using the `segm
 - **nftables:** `table inet segmentra` (or a marker that it didn't exist) to `/var/backups/segmentra/nft.ruleset.<timestamp>`. A full `nft list ruleset` is also saved as `<file>.full`, for reference only. If `/etc/nftables.conf` exists it is copied to `/var/backups/segmentra/nftables.conf.<timestamp>`.
 - **iptables / ip6tables:** the `SEGMENTRA-IN` / `SEGMENTRA-OUT` chains (and `SEGMENTRA-FWD` on gateways that filter forwarded traffic) and whether their `INPUT` / `OUTPUT` / `FORWARD` jumps existed, to `/var/backups/segmentra/iptables.<timestamp>` (and `ip6tables.<timestamp>` when `ip6tables-save` / `ip6tables-restore` are installed). The full `iptables-save` is kept as `<file>.full`, for reference only.
 
+Each backup is checked before anything is changed (`nft -c`, `iptables-restore --test`): if the current Segmentra state cannot be saved in a form that loads again, the host fails with "no backup written, nothing was changed".
+
 **Timestamp format:** `YYYY-MM-DDTHH-MM-SS`
 
 ### 4. **Policy File Validation**
@@ -85,15 +87,23 @@ The compiled policy file is copied from the deployment bundle to the target host
 - **nftables:** `nft -f /etc/segmentra.policy`. The file replaces `table inet segmentra` atomically; other tables are untouched.
 - **iptables:** `iptables-restore --noflush` fills only `SEGMENTRA-IN` / `SEGMENTRA-OUT` (and `SEGMENTRA-FWD` when the policy has FORWARD rules), then a single jump is inserted at the top of `INPUT` / `OUTPUT` (and `FORWARD`). Segmentra's chains end in `RETURN`, so traffic they don't decide continues through the rest of the built-in chain. Other chains and the built-in chain policies are untouched. If the policy no longer has FORWARD rules, an existing `SEGMENTRA-FWD` chain and its jump are removed. The IPv6 file (`segmentra_ip6_policy_file`, copied to `/etc/segmentra.policy6`) is applied the same way with `ip6tables-restore`; if `ip6tables-restore` is missing, a warning is logged and only IPv4 is applied.
 
+### 6a. **Lockout protection**
+
+Before the apply, the playbook writes an unattended revert script (`/var/backups/segmentra/revert-fired.<timestamp>.sh`) that restores this run's backup, and schedules it with a `systemd-run` timer (otherwise a `nohup` watchdog), by default after 120 seconds. If the revert cannot be scheduled, the host fails with nothing changed. After the apply, a fresh SSH connection through the new rules is opened; only when it succeeds is the revert cancelled. The script deletes itself when it fires or is cancelled, and the watchdog stops its `sleep` when cancelled, so nothing is left behind. Hosts are processed in batches (`serial`) so a revert never fires while other hosts of the batch are still waiting.
+
 ### 6b. **Reboot persistence (distribution's own service)**
 
-After a successful apply, `files/segmentra-nft.sh persist` / `files/segmentra-iptables.sh persist iptables|ip6tables` copy Segmentra's live state into the files the distribution loads at boot: `/etc/nftables.d/segmentra.nft` (Debian/Ubuntu) or `/etc/nftables/segmentra.nft` (RHEL family) plus one `include` line in `/etc/nftables.conf` / `/etc/sysconfig/nftables.conf`, or Segmentra's lines merged into `/etc/iptables/rules.v4|v6` (iptables-persistent) or `/etc/sysconfig/iptables|ip6tables` (iptables-services). The matching service is enabled, never started. Nothing is installed and firewalld is never disabled; with firewalld active, a missing package or an unsupported distribution the task prints `SEGMENTRA_PERSIST_WARN …` lines and the play continues (these tasks never fail a host). The `Show reboot persistence result` task prints the result; the API records it per host with a read-only check after the run ("Survives reboot" column). See [Persistence across reboots](coexistence-and-persistence.md#persistence-across-reboots).
+After a successful apply, `files/segmentra-nft.sh persist` / `files/segmentra-iptables.sh persist iptables|ip6tables` copy Segmentra's live state into the files the distribution loads at boot: `/etc/nftables.d/segmentra.nft` (Debian/Ubuntu) or `/etc/nftables/segmentra.nft` (RHEL family) plus one `include` line in `/etc/nftables.conf` / `/etc/sysconfig/nftables.conf`, or Segmentra's lines merged into `/etc/iptables/rules.v4|v6` (iptables-persistent) or `/etc/sysconfig/iptables|ip6tables` (iptables-services). The matching service is enabled, never started. Nothing is installed and firewalld is never disabled; with firewalld active, a missing package or an unsupported distribution the task prints `SEGMENTRA_PERSIST_WARN …` lines and the play continues (these tasks never fail a host). A boot file that fails `nft -c` / `iptables-restore --test` is never written; the result then reports `boot_file_invalid`. The `Show reboot persistence result` task prints the result; the API records it per host with a read-only check after the run ("Survives reboot" column). See [Persistence across reboots](coexistence-and-persistence.md#persistence-across-reboots).
 
 ### 7. **Automatic Rollback on Failure**
 
 If applying fails, the playbook restores this run's backup with the same scripts. Only Segmentra's own table or chains are put back to their previous state; Docker, Kubernetes and fail2ban rules are never replaced. The rescue then re-syncs reboot persistence to the restored state and reports whether the rollback itself succeeded.
 
 Hosts still on the old full-table iptables design (before chain-based policies) get a full restore of the `filter` table only. The `nat` and other tables are not touched.
+
+### 8. **Backup retention**
+
+A final task keeps the newest 10 backups of each kind in `/var/backups/segmentra` (`nft.ruleset`, `iptables`, `nftables.conf`, `revert-fired`, ...) and deletes older ones, with the same snippet the SSH Direct executor uses.
 
 ## Inventory File Structure
 
@@ -132,10 +142,10 @@ Each deployment creates a bundle directory with the following structure:
 
 ```
 /bundles/<deploymentId>/
-├── inventory.ini              # Ansible inventory file
+├── inventory.ini              # Ansible inventory file (Ansible executor only)
 ├── manifest.json              # Deployment metadata
-├── ansible.stdout.log         # playbook output (ssh.stdout.log with the SSH executor)
-├── ansible.stderr.log
+├── ansible.<runId>.stdout.log # playbook output of one run (ssh.<runId>.stdout.log with the SSH executor)
+├── ansible.<runId>.stderr.log
 ├── .secrets/                  # key files (0600, dir 0700) - only while the playbook runs
 ├── host_vars/<hostname>.yml   # passwords (0600) - only while the playbook runs
 └── host_rules/
@@ -150,8 +160,8 @@ Each deployment creates a bundle directory with the following structure:
 The playbook includes comprehensive error handling:
 
 1. **Early validation**: Fails if policy file is not provided
-2. **Backup before apply**: Always creates backups before making changes
-3. **Automatic rollback**: Restores previous state if apply fails
+2. **Backup before apply**: Always creates backups before making changes, and refuses a backup that would not load again
+3. **Automatic rollback**: Restores previous state if apply fails; the unattended revert restores it if the host becomes unreachable
 4. **Clear error messages**: Provides actionable error messages for troubleshooting
 
 ## Security Considerations
@@ -160,15 +170,15 @@ The playbook includes comprehensive error handling:
 - **Policy File Permissions**: Policy files on hosts are set to `0600` (owner read/write only)
 - **Backup Directory**: Backup directory has `0700` permissions (owner access only)
 - **Privilege Escalation**: Uses `sudo` with `become: true` for all privileged operations
-- **SSH Key Storage**: Keys are written to the deployment bundle only for the duration of the run, never to target hosts
+- **SSH Key Storage**: Keys are written to the deployment bundle only once the deployment holds its host locks and only for the duration of the run, never to target hosts; leftovers of a crashed API process are removed at its next start. Bundle files are `0600`, directories `0700`
 - **sudo rights**: the playbook runs every task with `become`, so the account needs full sudo rights (`ALL`); a sudoers rule limited to `nft` / `iptables` is not enough
 
 ## Execution Environment
 
 The playbook runs inside the `segmentra-ansible-runner` Docker container:
 
-- **Base Image**: `python:3.12-slim` (+ `openssh-client` and `sshpass`)
-- **Ansible Version**: `ansible-core==2.16.4`
+- **Base Image**: `python:3.12.16-slim-trixie` (+ `openssh-client` and `sshpass`)
+- **Ansible Version**: `ansible-core==2.21.6`
 - **Host key checking**: enabled with trust-on-first-use — `ANSIBLE_SSH_ARGS` adds `-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/runner/ssh/known_hosts`; `/runner/ssh` is the `segmentra_ansible_ssh` volume, so learned keys survive rebuilds and a changed host key fails the run
 - **Working Directory**: `/runner`
 - **Volume Mounts**: 

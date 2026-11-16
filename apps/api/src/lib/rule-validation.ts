@@ -45,7 +45,24 @@ export function portsInRange(ports: string): boolean {
 export const portsSchema = z
   .string()
   .regex(PORTS_REGEX, PORTS_MESSAGE)
-  .refine(portsInRange, PORTS_MESSAGE);
+  .refine(portsInRange, PORTS_MESSAGE)
+  .transform((p) => normalizePorts(p));
+
+/** Canonical port text: "00080, 443" -> "80,443" (what the compiler applies). Invalid input is returned unchanged. */
+export function normalizePorts(ports: string): string;
+export function normalizePorts(ports: string | null | undefined): string | null | undefined;
+export function normalizePorts(ports: string | null | undefined): string | null | undefined {
+  if (ports === null || ports === undefined) return ports;
+  const compact = String(ports).replace(/\s+/g, '');
+  if (!PORTS_REGEX.test(compact)) return ports;
+  return compact
+    .split(',')
+    .map((part) => part.split('-').map((x) => String(Number(x))).join('-'))
+    .join(',');
+}
+
+/** order_index of a rule: a non-negative PostgreSQL int. */
+export const orderIndexSchema = z.number().int().min(0).max(2147483647, 'orderIndex must be at most 2147483647');
 
 /** IPv4/IPv6 address or CIDR with a valid prefix length. */
 export function isIpOrCidr(value: string): boolean {
@@ -54,7 +71,8 @@ export function isIpOrCidr(value: string): boolean {
   const family = net.isIP(addr);
   if (!family) return false;
   if (prefix === undefined) return true;
-  if (!/^\d{1,3}$/.test(prefix)) return false;
+  // Canonical prefix only (no leading zeros): "/000" would slip past checks that read the prefix as text.
+  if (!/^(0|[1-9]\d{0,2})$/.test(prefix)) return false;
   const p = Number(prefix);
   return family === 4 ? p >= 0 && p <= 32 : p >= 0 && p <= 128;
 }

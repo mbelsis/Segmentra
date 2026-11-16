@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 import { pool } from '../db/pool.js';
+import { env } from '../lib/env.js';
 import { computeIotCoverage } from './iot-coverage.js';
 
 /**
@@ -35,11 +36,35 @@ export type ReportParams = {
 
 export const DEFAULT_PARAMS = { staleDays: 90, reviewDays: 180, credentialMaxAgeDays: 365, inactiveUserDays: 90 };
 
-type MetricStatus = 'ok' | 'attention' | 'info';
+/**
+ * ok / attention / info as before; not_assessed = the check behind the metric was not run for this report (e.g. the
+ * live drift check); no_data = there is nothing to measure (e.g. no enabled hosts), so the metric is no evidence.
+ */
+type MetricStatus = 'ok' | 'attention' | 'info' | 'not_assessed' | 'no_data';
+const UNASSESSED: MetricStatus[] = ['not_assessed', 'no_data'];
 export type Metric = { id: string; label: string; value: number | string | null; status: MetricStatus; detail?: string };
 
 const days = (ms: number) => Math.floor(ms / 86_400_000);
-const pct = (n: number, d: number) => (d === 0 ? 100 : Math.round((n / d) * 1000) / 10);
+const pct = (n: number, d: number): number | null => (d === 0 ? null : Math.round((n / d) * 1000) / 10);
+
+/**
+ * Audit actions that record authentication and account/authorisation changes. PCI DSS 10.2.1 (and the matching
+ * ISO/HIPAA controls) needs user access, failed access attempts and changes to authentication to be logged; the
+ * report only states evidence when such events were recorded in the period.
+ */
+export const AUTH_EVENT_ACTIONS = [
+  'LOGIN_SUCCESS', 'LOGIN_FAILED', 'LOGIN_RATE_LIMITED', 'LOGOUT', 'PASSWORD_CHANGE', 'BOOTSTRAP_ADMIN_CREATED',
+  'LDAP_USER_PROVISIONED', 'LDAP_ROLES_SYNCED', 'LDAP_SETTINGS_UPDATE', 'AD_GROUP_ROLE_MAP_ADD', 'AD_GROUP_ROLE_MAP_DELETE',
+  'EXECUTOR_SETTING_UPDATE', 'MANAGEMENT_VLAN_UPDATE',
+] as const;
+
+/** Administrative / credential events: these prefixes plus the exact actions below (names Segmentra really writes). */
+export const PRIVILEGED_ACTION_PREFIX_RE = '^(USER_|SSH_CREDENTIAL_|K8S_CLUSTER_|INTEGRATION_|NOTIFICATION_|BACKUP_)';
+export const PRIVILEGED_ACTIONS = [
+  'PASSWORD_CHANGE', 'BOOTSTRAP_ADMIN_CREATED', 'LDAP_USER_PROVISIONED', 'LDAP_ROLES_SYNCED', 'LDAP_SETTINGS_UPDATE',
+  'AD_GROUP_ROLE_MAP_ADD', 'AD_GROUP_ROLE_MAP_DELETE', 'EXECUTOR_SETTING_UPDATE', 'MANAGEMENT_VLAN_UPDATE',
+  'MANAGEMENT_VLAN_SUBNET_CHANGE',
+];
 const cap = <T>(rows: T[]): { rows: T[]; truncated: boolean } => ({ rows: rows.slice(0, LIST_LIMIT), truncated: rows.length > LIST_LIMIT });
 
 // ---- evidence collection ----------------------------------------------------------------------------------------
@@ -133,7 +158,13 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
   const auditTotals = (await q(`SELECT count(*)::int AS events, count(DISTINCT actor_user_id)::int AS actors, min(timestamp) AS first_at, max(timestamp) AS last_at FROM audit_events WHERE timestamp >= $1 AND timestamp <= $2`, [p.from, p.to]))[0];
   const auditByAction = await q(`SELECT action, count(*)::int AS n FROM audit_events WHERE timestamp >= $1 AND timestamp <= $2 GROUP BY action ORDER BY n DESC, action LIMIT 60`, [p.from, p.to]);
   const privileged = (await q(
-    `SELECT count(*)::int AS n FROM audit_events WHERE timestamp >= $1 AND timestamp <= $2 AND action ~ '^(USER_|SSH_CREDENTIAL_|LDAP|AD_|K8S_CLUSTER_|INTEGRATION_|NOTIFICATION_|SYSTEM_|EXECUTOR|MANAGEMENT)'`, [p.from, p.to]))[0].n;
+    `SELECT count(*)::int AS n FROM audit_events WHERE timestamp >= $1 AND timestamp <= $2 AND (action ~ $3 OR action = ANY($4::text[]))`,
+    [p.from, p.to, PRIVILEGED_ACTION_PREFIX_RE, PRIVILEGED_ACTIONS]))[0].n;
+  const authEvents = await q(
+    `SELECT action, count(*)::int AS n FROM audit_events WHERE timestamp >= $1 AND timestamp <= $2 AND action = ANY($3::text[]) GROUP BY action ORDER BY action`,
+    [p.from, p.to, [...AUTH_EVENT_ACTIONS]]);
+  const authByAction: Record<string, number> = Object.fromEntries(authEvents.map((r) => [r.action, r.n]));
+  const authTotal = authEvents.reduce((n, r) => n + r.n, 0);
 
   // Access
   const users = await q(
@@ -220,7 +251,7 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
       failures: cap(depFailures.map((d) => ({ id: d.id, at: d.created_at, policySet: d.policy_set, version: d.version_number, status: d.status, failedHosts: d.failed_hosts, rollbacks: d.rollbacks, by: d.created_by }))),
     },
     posture: { lastScanAt: scan?.created_at ?? null, scanAgeDays: scan ? days(now.getTime() - new Date(scan.created_at).getTime()) : null, summary: scanSummary },
-    audit: { events: auditTotals.events, actors: auditTotals.actors, firstAt: auditTotals.first_at, lastAt: auditTotals.last_at, privilegedEvents: privileged, byAction: auditByAction.map((r) => ({ action: r.action, count: r.n })) },
+    audit: { events: auditTotals.events, actors: auditTotals.actors, firstAt: auditTotals.first_at, lastAt: auditTotals.last_at, privilegedEvents: privileged, authEvents: authTotal, authByAction, byAction: auditByAction.map((r) => ({ action: r.action, count: r.n })) },
     access: { users: users.length, active: activeUsers.length, roleCounts, admins: roleCounts['admin'] ?? 0, ldapEnabled: !!ldap?.enabled, inactiveDays: p.inactiveUserDays, inactive: cap(inactiveUsers) },
     credentials: { ssh: credRows.length, maxAgeDays: p.credentialMaxAgeDays, older: cap(oldCreds), all: cap(credRows) },
     iot: { assets: enabledAssets.length, gateways: gwCount, byCriticality: assetsByCrit, coverage: { summary: cov.summary, zones: cov.zones }, coverageRows: cap(covRows), unprotected: cap(unprotectedAssets.map((a) => ({ name: a.name, type: a.asset_type, criticality: a.criticality, zone: a.zone, ip: a.ip_address }))), all: cap(assets.map((a) => ({ name: a.name, type: a.asset_type, criticality: a.criticality, zone: a.zone, ip: a.ip_address, enabled: a.enabled, gateways: a.gateways }))) },
@@ -238,11 +269,15 @@ export function buildMetrics(e: Evidence, p: ReportParams): Record<string, Metri
   const m: Record<string, Metric> = {};
   const add = (id: string, label: string, value: number | string | null, status: MetricStatus, detail?: string) => { m[id] = { id, label, value, status, detail }; };
   const covered = e.inventory.managed;
-  add('coverage', 'Enabled hosts under a deployed Segmentra policy (%)', pct(covered, e.inventory.hostsEnabled), e.inventory.unmanaged === 0 ? 'ok' : 'attention',
-    `${covered} of ${e.inventory.hostsEnabled} enabled hosts (${e.inventory.unmanaged} without a successful deployment)`);
-  add('stale_hosts', `Hosts not deployed for more than ${p.staleDays} days`, e.inventory.stale, e.inventory.stale === 0 ? 'ok' : 'attention');
-  add('policy_sets_reviewed', `Policy sets approved within ${p.reviewDays} days`, e.policy.policySets - e.policy.notReviewed.rows.length, e.policy.notReviewed.rows.length === 0 ? 'ok' : 'attention',
-    `${e.policy.notReviewed.rows.length}${e.policy.notReviewed.truncated ? '+' : ''} of ${e.policy.policySets} policy sets have no approval in that time`);
+  const noHosts = e.inventory.hostsEnabled === 0;
+  add('coverage', 'Enabled hosts under a deployed Segmentra policy (%)', pct(covered, e.inventory.hostsEnabled),
+    noHosts ? 'no_data' : e.inventory.unmanaged === 0 ? 'ok' : 'attention',
+    noHosts ? 'no enabled hosts in the inventory: coverage cannot be measured' : `${covered} of ${e.inventory.hostsEnabled} enabled hosts (${e.inventory.unmanaged} without a successful deployment)`);
+  add('stale_hosts', `Hosts not deployed for more than ${p.staleDays} days`, covered === 0 ? null : e.inventory.stale,
+    covered === 0 ? 'no_data' : e.inventory.stale === 0 ? 'ok' : 'attention', covered === 0 ? 'no host has a deployed policy' : undefined);
+  add('policy_sets_reviewed', `Policy sets approved within ${p.reviewDays} days`, e.policy.policySets - e.policy.notReviewed.rows.length,
+    e.policy.policySets === 0 ? 'no_data' : e.policy.notReviewed.rows.length === 0 ? 'ok' : 'attention',
+    e.policy.policySets === 0 ? 'no policy sets defined' : `${e.policy.notReviewed.rows.length}${e.policy.notReviewed.truncated ? '+' : ''} of ${e.policy.policySets} policy sets have no approval in that time`);
   add('changes_approved', 'Policy versions approved in the period', e.changes.approvedInPeriod, 'info');
   add('self_approvals', 'Versions approved by someone who edited or submitted them', e.changes.selfApproved, e.changes.selfApproved === 0 ? 'ok' : 'attention', 'Segmentra refuses these; any number above zero needs explaining');
   add('pending_old', 'Approvals waiting more than 7 days', e.changes.pendingOlderThan7d, e.changes.pendingOlderThan7d === 0 ? 'ok' : 'attention');
@@ -252,58 +287,75 @@ export function buildMetrics(e: Evidence, p: ReportParams): Record<string, Metri
     e.posture.summary ? `latest findings: ${e.posture.summary.critical ?? 0} critical, ${e.posture.summary.high ?? 0} high, ${e.posture.summary.medium ?? 0} medium` : 'no scan recorded');
   add('security_critical', 'Critical or high findings in the latest scan', e.posture.summary ? (e.posture.summary.critical ?? 0) + (e.posture.summary.high ?? 0) : null, !e.posture.summary ? 'attention' : (e.posture.summary.critical ?? 0) + (e.posture.summary.high ?? 0) === 0 ? 'ok' : 'attention');
   add('audit_events', 'Audit events recorded in the period', e.audit.events, e.audit.events > 0 ? 'ok' : 'attention', `${e.audit.actors} distinct users; ${e.audit.privilegedEvents} administrative or credential events`);
+  const auth = e.audit.authByAction ?? {};
+  add('auth_events', 'Authentication and account events recorded in the period (logins, failed logins, password and directory changes)', e.audit.authEvents ?? 0,
+    (e.audit.authEvents ?? 0) > 0 ? 'ok' : 'attention',
+    (e.audit.authEvents ?? 0) > 0
+      ? Object.entries(auth).map(([a, n]) => `${a}: ${n}`).join(', ')
+      : 'no authentication events in the period (versions before audit round 6 did not record logins)');
   add('active_users', 'Active user accounts', e.access.active, 'info', Object.entries(e.access.roleCounts).map(([r, n]) => `${r}: ${n}`).join(', '));
   add('admins', 'Active administrator accounts', e.access.admins, e.access.admins <= 5 ? 'ok' : 'attention');
   add('inactive_users', `Active accounts without login for more than ${p.inactiveUserDays} days`, e.access.inactive.rows.length, e.access.inactive.rows.length === 0 ? 'ok' : 'attention');
   add('old_credentials', `SSH credentials not rotated for more than ${p.credentialMaxAgeDays} days`, e.credentials.older.rows.length, e.credentials.older.rows.length === 0 ? 'ok' : 'attention', `${e.credentials.ssh} SSH credentials`);
   add('iot_unprotected', 'Enabled IoT/OT assets without a protecting gateway', e.iot.unprotected.rows.length, e.iot.assets === 0 ? 'info' : e.iot.unprotected.rows.length === 0 ? 'ok' : 'attention', `${e.iot.assets} assets, ${e.iot.gateways} gateways`);
   const protectedAssets = e.iot.coverage.summary.PROTECTED;
-  add('iot_coverage', 'Enabled IoT/OT assets protected by a deployed gateway (%)', pct(protectedAssets, e.iot.assets), e.iot.assets === 0 ? 'info' : protectedAssets === e.iot.assets ? 'ok' : 'attention',
+  add('iot_coverage', 'Enabled IoT/OT assets protected by a deployed gateway (%)', pct(protectedAssets, e.iot.assets), e.iot.assets === 0 ? 'no_data' : protectedAssets === e.iot.assets ? 'ok' : 'attention',
     e.iot.assets === 0 ? 'no IoT/OT assets registered' : `${protectedAssets} of ${e.iot.assets} protected; ${e.iot.coverage.summary.PENDING_DEPLOY} deploy pending, ${e.iot.coverage.summary.GATEWAY_NOT_DEPLOYED} gateway not deployed, ${e.iot.coverage.summary.NO_IP} without IP, ${e.iot.coverage.summary.NO_GATEWAY} without gateway`);
   const cleartextAssets = e.iot.coverageRows.rows.filter((r: any) => r.cleartext).length;
   add('iot_cleartext', 'IoT/OT assets that allow a cleartext protocol (Modbus, DNP3, MQTT, ...)', cleartextAssets, 'info', 'cleartext protocols have no encryption or authentication by design: restrict who can reach them');
   add('k8s_tls', 'Kubernetes clusters with TLS verification disabled', e.kubernetes.tlsNotVerified, e.kubernetes.tlsNotVerified === 0 ? 'ok' : 'attention', `${e.kubernetes.clusters} clusters`);
   add('k8s_drift', 'Kubernetes policies that drifted from Segmentra\'s manifest (last check)', e.kubernetes.driftedPolicies, e.kubernetes.driftedPolicies === 0 ? 'ok' : 'attention');
   add('swarm_nodes', 'Docker Swarm nodes managed', e.swarm.nodes, 'info', e.swarm.nodes ? `${e.swarm.withPublishedPortEnforcement} with published-port enforcement` : undefined);
-  if (e.drift) {
+  if (e.drift && !(e.drift.checked > 0)) {
+    add('drift', 'Hosts whose live rules differ from the last deployment', null, 'no_data', 'the live drift check ran but no host with a deployed policy was checked');
+  } else if (e.drift) {
     const c = e.drift.counts;
-    add('drift', 'Hosts whose live rules differ from the last deployment', c.drifted ?? 0, (c.drifted ?? 0) === 0 && (c.error ?? 0) === 0 ? 'ok' : 'attention',
+    add('drift', 'Hosts whose live rules differ from the last deployment', c.drifted ?? 0,
+      (c.drifted ?? 0) === 0 && (c.error ?? 0) === 0 && (c.unknown ?? 0) === 0 ? 'ok' : 'attention',
       `checked ${e.drift.checked} hosts over SSH: ${c.compliant ?? 0} match, ${c.drifted ?? 0} drifted, ${c.unknown ?? 0} unknown, ${c.error ?? 0} unreachable`);
   } else {
-    add('drift', 'Live drift check', null, 'info', 'not run for this report (enable the live drift check to read every host over SSH)');
+    add('drift', 'Live drift check', null, 'not_assessed', 'not run for this report (enable the live drift check to read every host over SSH)');
   }
   return m;
 }
 
 // ---- frameworks ---------------------------------------------------------------------------------------------------
 
-type ControlDef = { id: string; title: string; note: string; metrics: string[]; gap?: string };
+/**
+ * requires: metrics without which the control cannot be evidenced (a not_assessed / no_data value there makes the
+ * control not_assessed / no_data, never "evidence"). partialUnless: the control is only partly evidenced
+ * ("partial", with partialGap as the reason) unless that metric is ok.
+ */
+type ControlDef = { id: string; title: string; note: string; metrics: string[]; gap?: string; requires?: string[]; partialUnless?: string; partialGap?: string };
+
+const AUTH_LOGGING_GAP = 'No authentication events (logins, failed logins, logouts, password and directory changes) were recorded in the period, '
+  + 'so the audit trail only evidences administrative changes. Segmentra records them from audit round 6 on; earlier periods are not covered.';
 type FrameworkDef = { id: FrameworkId; name: string; version: string; controls: ControlDef[] };
 
 export const FRAMEWORKS: FrameworkDef[] = [
   {
     id: 'pci-dss-4', name: 'PCI DSS', version: 'v4.0',
     controls: [
-      { id: '1.2.1', title: 'Configuration standards for network security controls are defined and maintained', note: 'Approved, versioned policy sets deployed to the hosts', metrics: ['coverage', 'policy_sets_reviewed'] },
+      { id: '1.2.1', title: 'Configuration standards for network security controls are defined and maintained', note: 'Approved, versioned policy sets deployed to the hosts', metrics: ['coverage', 'policy_sets_reviewed'], requires: ['coverage', 'policy_sets_reviewed'] },
       { id: '1.2.2', title: 'Changes to network connections and security control configurations are approved and managed', note: 'Approval workflow with separation of duties; deployments and rollbacks recorded', metrics: ['changes_approved', 'self_approvals', 'pending_old', 'high_risk_approved'] },
       { id: '1.2.7', title: 'Network security control configurations are reviewed at least once every six months', note: 'Policy sets without a recent approval are listed', metrics: ['policy_sets_reviewed'] },
-      { id: '1.3.1', title: 'Inbound traffic to the cardholder data environment is restricted', note: 'Default-deny inbound firewall on the managed hosts; drift check when run', metrics: ['coverage', 'stale_hosts', 'drift'] },
+      { id: '1.3.1', title: 'Inbound traffic to the cardholder data environment is restricted', note: 'Segmentra policies recorded as deployed to the managed hosts; whether they are in force is only verified by the live drift check', metrics: ['coverage', 'stale_hosts', 'drift'], requires: ['coverage', 'drift'] },
       { id: '1.3.2', title: 'Outbound traffic from the cardholder data environment is restricted', note: '', metrics: [], gap: 'Segmentra enforces inbound default-deny. Outbound traffic is allowed unless explicit OUT rules exist, and there is no outbound default-deny.' },
       { id: '6.5.1', title: 'Changes to system components follow change-control procedures', note: 'Same evidence as 1.2.2', metrics: ['changes_approved', 'self_approvals', 'deployments_failed'] },
       { id: '8.2.6', title: 'Inactive user accounts are removed or disabled', note: 'Accounts without a recent login are listed', metrics: ['inactive_users'] },
-      { id: '10.2.1', title: 'Audit logs capture user access and administrative actions', note: 'Audit trail of changes, approvals, deployments and credential changes', metrics: ['audit_events'] },
+      { id: '10.2.1', title: 'Audit logs capture user access and administrative actions', note: 'Audit trail of logins, failed logins, changes, approvals, deployments and credential changes', metrics: ['audit_events', 'auth_events'], partialUnless: 'auth_events', partialGap: AUTH_LOGGING_GAP },
     ],
   },
   {
     id: 'iso-27001-2022', name: 'ISO/IEC 27001', version: '2022 (Annex A)',
     controls: [
-      { id: 'A.8.20', title: 'Networks security', note: 'Host firewall policies deployed and verified', metrics: ['coverage', 'stale_hosts', 'drift'] },
-      { id: 'A.8.22', title: 'Segregation of networks', note: 'Policies scoped by tag or VLAN; IoT/OT assets behind gateways; Kubernetes NetworkPolicies', metrics: ['coverage', 'iot_unprotected', 'iot_coverage', 'k8s_drift'] },
-      { id: 'A.8.9', title: 'Configuration management', note: 'Versioned configuration, drift detection, staleness', metrics: ['stale_hosts', 'drift', 'k8s_drift'] },
+      { id: 'A.8.20', title: 'Networks security', note: 'Host firewall policies deployed and verified (live drift check)', metrics: ['coverage', 'stale_hosts', 'drift'], requires: ['coverage', 'drift'] },
+      { id: 'A.8.22', title: 'Segregation of networks', note: 'Policies scoped by tag or VLAN; IoT/OT assets behind gateways; Kubernetes NetworkPolicies', metrics: ['coverage', 'iot_unprotected', 'iot_coverage', 'k8s_drift'], requires: ['coverage'] },
+      { id: 'A.8.9', title: 'Configuration management', note: 'Versioned configuration, drift detection, staleness', metrics: ['stale_hosts', 'drift', 'k8s_drift'], requires: ['stale_hosts', 'drift'] },
       { id: 'A.8.32', title: 'Change management', note: 'Approvals, separation of duties, deployment outcomes', metrics: ['changes_approved', 'self_approvals', 'pending_old', 'deployments_failed'] },
       { id: 'A.5.3', title: 'Segregation of duties', note: 'The author of a version cannot approve it', metrics: ['self_approvals'] },
       { id: 'A.8.2', title: 'Privileged access rights', note: 'Administrator accounts and credential rotation', metrics: ['admins', 'old_credentials', 'inactive_users'] },
-      { id: 'A.8.15', title: 'Logging', note: 'Audit trail of administrative actions', metrics: ['audit_events'] },
+      { id: 'A.8.15', title: 'Logging', note: 'Audit trail of user access and administrative actions', metrics: ['audit_events', 'auth_events'], partialUnless: 'auth_events', partialGap: AUTH_LOGGING_GAP },
       { id: 'A.8.16', title: 'Monitoring activities', note: '', metrics: [], gap: 'Segmentra records changes, not network traffic. Continuous monitoring of allowed and blocked connections is not provided (firewall learning runs on demand only).' },
     ],
   },
@@ -312,7 +364,7 @@ export const FRAMEWORKS: FrameworkDef[] = [
     controls: [
       { id: 'CC6.1', title: 'Logical access security measures protect information assets', note: 'Role-based access, account hygiene, credential rotation', metrics: ['active_users', 'admins', 'inactive_users', 'old_credentials'] },
       { id: 'CC6.3', title: 'Access is granted, modified and removed using role-based, least-privilege principles', note: 'Roles viewer, operator, approver, admin; inactive accounts listed', metrics: ['active_users', 'inactive_users'] },
-      { id: 'CC6.6', title: 'Boundary protection against threats from outside the system', note: 'Default-deny host firewalls; IoT and Kubernetes segmentation', metrics: ['coverage', 'iot_unprotected', 'iot_coverage', 'iot_cleartext', 'k8s_tls'] },
+      { id: 'CC6.6', title: 'Boundary protection against threats from outside the system', note: 'Host firewall policies deployed by Segmentra; IoT and Kubernetes segmentation', metrics: ['coverage', 'iot_unprotected', 'iot_coverage', 'iot_cleartext', 'k8s_tls'], requires: ['coverage'] },
       { id: 'CC7.2', title: 'Components are monitored for anomalies and security events', note: 'Security audit scans of the policy set and drift detection (not traffic monitoring)', metrics: ['security_scan_age', 'security_critical', 'drift'] },
       { id: 'CC8.1', title: 'Changes are authorised, designed, tested, approved and implemented', note: 'Approval workflow, impact analysis, canary deployments, rollbacks', metrics: ['changes_approved', 'self_approvals', 'high_risk_approved', 'deployments_failed'] },
     ],
@@ -320,28 +372,43 @@ export const FRAMEWORKS: FrameworkDef[] = [
   {
     id: 'hipaa', name: 'HIPAA Security Rule', version: '45 CFR 164.3xx',
     controls: [
-      { id: '164.312(a)(1)', title: 'Access control: technical policies for access to systems holding ePHI', note: 'Role-based access to the firewall management and host firewall policies', metrics: ['coverage', 'active_users', 'inactive_users'] },
-      { id: '164.312(b)', title: 'Audit controls: record and examine activity in systems', note: 'Audit trail with actor, time and details', metrics: ['audit_events'] },
-      { id: '164.312(c)(1)', title: 'Integrity: protect information from improper alteration', note: 'Configuration integrity of the firewall rules (drift detection)', metrics: ['drift', 'stale_hosts'] },
-      { id: '164.308(a)(1)(ii)(D)', title: 'Information system activity review', note: 'Security audit scans and audit events can be reviewed', metrics: ['security_scan_age', 'audit_events'] },
+      { id: '164.312(a)(1)', title: 'Access control: technical policies for access to systems holding ePHI', note: 'Role-based access to the firewall management and host firewall policies', metrics: ['coverage', 'active_users', 'inactive_users'], requires: ['coverage'] },
+      { id: '164.312(b)', title: 'Audit controls: record and examine activity in systems', note: 'Audit trail with actor, time, source address and details, including logins', metrics: ['audit_events', 'auth_events'], partialUnless: 'auth_events', partialGap: AUTH_LOGGING_GAP },
+      { id: '164.312(c)(1)', title: 'Integrity: protect information from improper alteration', note: 'Configuration integrity of the firewall rules (drift detection)', metrics: ['drift', 'stale_hosts'], requires: ['drift'] },
+      { id: '164.308(a)(1)(ii)(D)', title: 'Information system activity review', note: 'Security audit scans and audit events (including logins) can be reviewed', metrics: ['security_scan_age', 'audit_events', 'auth_events'], partialUnless: 'auth_events', partialGap: AUTH_LOGGING_GAP },
       { id: '164.308(a)(4)', title: 'Information access management', note: 'Roles, approvals, separation of duties', metrics: ['active_users', 'self_approvals', 'inactive_users'] },
       { id: '164.312(e)(1)', title: 'Transmission security', note: '', metrics: [], gap: 'Segmentra restricts who can connect, it does not encrypt or inspect traffic. Transmission security needs other controls.' },
     ],
   },
 ];
 
-export type ControlResult = { id: string; title: string; status: 'evidence' | 'attention' | 'gap'; note: string; metrics: Metric[]; gap?: string };
+export type ControlStatus = 'evidence' | 'attention' | 'gap' | 'partial' | 'not_assessed' | 'no_data';
+export type ControlResult = { id: string; title: string; status: ControlStatus; note: string; metrics: Metric[]; gap?: string };
 
+/**
+ * Control status, in this order: gap (Segmentra has no evidence); attention (a metric needs attention);
+ * not_assessed / no_data (a required metric, or every metric, was not assessed / had nothing to measure);
+ * partial (the partialUnless metric is not ok; the reason goes into `gap`); otherwise evidence.
+ */
 export function evaluateFramework(def: FrameworkDef, metrics: Record<string, Metric>) {
   const controls: ControlResult[] = def.controls.map((c) => {
     if (c.gap) return { id: c.id, title: c.title, status: 'gap', note: c.note, metrics: [], gap: c.gap };
     const ms = c.metrics.map((id) => metrics[id]).filter(Boolean);
-    const status = ms.some((x) => x.status === 'attention') ? 'attention' : 'evidence';
-    return { id: c.id, title: c.title, status, note: c.note, metrics: ms };
+    const base = { id: c.id, title: c.title, note: c.note, metrics: ms };
+    if (ms.some((x) => x.status === 'attention' && x.id !== c.partialUnless)) return { ...base, status: 'attention' };
+    const unassessed = [...(c.requires ?? []).map((id) => metrics[id]).filter(Boolean), ...(ms.every((x) => UNASSESSED.includes(x.status)) ? ms : [])]
+      .filter((x) => UNASSESSED.includes(x.status));
+    if (unassessed.length > 0) {
+      const status: ControlStatus = unassessed.some((x) => x.status === 'not_assessed') ? 'not_assessed' : 'no_data';
+      return { ...base, status, gap: `Not assessed: ${unassessed.map((x) => `${x.label} (${x.detail ?? x.status})`).join('; ')}` };
+    }
+    if (c.partialUnless && metrics[c.partialUnless]?.status !== 'ok') return { ...base, status: 'partial', gap: c.partialGap };
+    return { ...base, status: 'evidence' };
   });
+  const n = (st: ControlStatus) => controls.filter((c) => c.status === st).length;
   return {
     id: def.id, name: def.name, version: def.version, controls,
-    summary: { evidence: controls.filter((c) => c.status === 'evidence').length, attention: controls.filter((c) => c.status === 'attention').length, gap: controls.filter((c) => c.status === 'gap').length },
+    summary: { evidence: n('evidence'), attention: n('attention'), gap: n('gap'), partial: n('partial'), notAssessed: n('not_assessed'), noData: n('no_data') },
   };
 }
 
@@ -370,7 +437,7 @@ export async function buildReport(p: ReportParams, who: { username: string }, no
     attentionMetrics: Object.values(metrics).filter((x) => x.status === 'attention').length,
     hosts: { enabled: evidence.inventory.hostsEnabled, managed: evidence.inventory.managed, unmanaged: evidence.inventory.unmanaged, stale: evidence.inventory.stale },
   };
-  return { content, summary, sha256: contentHash(content) };
+  return { content, summary, sha256: contentHash(content), hmac: contentHmac(content) };
 }
 
 // ---- integrity ----------------------------------------------------------------------------------------------------
@@ -385,6 +452,79 @@ export function canonicalJson(v: unknown): string {
 }
 export const contentHash = (content: unknown) => crypto.createHash('sha256').update(canonicalJson(JSON.parse(JSON.stringify(content))), 'utf8').digest('hex');
 
+const REPORT_HMAC_INFO = 'segmentra compliance report integrity v1';
+
+/**
+ * Key of the report HMAC: derived (HKDF-SHA256, own label) from the application key-encryption key, the same key
+ * material services/crypto.ts uses (SEGMENTRA_KEK_B64, or the SHA-256 of JWT_SECRET when unset). Someone who can
+ * write to the database but does not have the KEK cannot recompute it. Changing the KEK makes older reports fail
+ * the keyed check (their SHA-256 still matches; the result says so).
+ */
+function reportHmacKey(): Buffer {
+  let kek: Buffer;
+  if (env.SEGMENTRA_KEK_B64) {
+    kek = Buffer.from(env.SEGMENTRA_KEK_B64, 'base64');
+    if (kek.length !== 32) throw new Error('SEGMENTRA_KEK_B64 must be 32 bytes (base64)');
+  } else {
+    kek = crypto.createHash('sha256').update(env.JWT_SECRET, 'utf8').digest();
+  }
+  return Buffer.from(crypto.hkdfSync('sha256', kek, Buffer.alloc(0), REPORT_HMAC_INFO, 32));
+}
+
+/** HMAC-SHA256 (keyed with the KEK-derived report key) of the canonical JSON of the content. */
+export const contentHmac = (content: unknown) =>
+  crypto.createHmac('sha256', reportHmacKey()).update(canonicalJson(JSON.parse(JSON.stringify(content))), 'utf8').digest('hex');
+
+export type ReportIntegrity = {
+  sha256: string;
+  /** The stored content is unchanged: HMAC (and SHA-256) match, or for a legacy report the SHA-256 matches. */
+  verified: boolean;
+  algorithm: 'hmac-sha256' | 'sha256';
+  /** Report created before keyed integrity (migration 049): only the unkeyed SHA-256 can be checked. */
+  legacy: boolean;
+  sha256Matches: boolean;
+  hmacMatches: boolean | null;
+  message: string;
+};
+
+/** What the integrity values cover; repeated in the HTML and CSV output. */
+export const INTEGRITY_SCOPE =
+  'The SHA-256 and HMAC cover the stored report content (the JSON snapshot: metrics, controls and evidence). They do not cover the title, '
+  + 'and not the audit_events CSV dataset, which is regenerated from the audit log at download time.';
+
+const hexEqual = (a: string, b: string) => {
+  const x = Buffer.from(String(a), 'utf8');
+  const y = Buffer.from(String(b), 'utf8');
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
+
+export function verifyReportIntegrity(row: { content_sha256: string; content_hmac?: string | null }, content: unknown): ReportIntegrity {
+  const sha256Matches = hexEqual(contentHash(content), row.content_sha256);
+  if (!row.content_hmac) {
+    return {
+      sha256: row.content_sha256, verified: sha256Matches, algorithm: 'sha256', legacy: true, sha256Matches, hmacMatches: null,
+      message: sha256Matches
+        ? 'legacy integrity: unkeyed SHA-256 matches (detects accidental changes; someone with database write access could recompute it)'
+        : 'MISMATCH: the stored report was altered (SHA-256)',
+    };
+  }
+  let hmacMatches = false;
+  try {
+    hmacMatches = hexEqual(contentHmac(content), row.content_hmac);
+  } catch {
+    hmacMatches = false;
+  }
+  const verified = hmacMatches && sha256Matches;
+  return {
+    sha256: row.content_sha256, verified, algorithm: 'hmac-sha256', legacy: false, sha256Matches, hmacMatches,
+    message: verified
+      ? 'verified (HMAC-SHA256 keyed with the installation key)'
+      : sha256Matches
+        ? 'MISMATCH: the keyed HMAC does not match (the report was altered and re-hashed, or the installation key changed)'
+        : 'MISMATCH: the stored report was altered',
+  };
+}
+
 // ---- CSV ----------------------------------------------------------------------------------------------------------
 
 /** Cells starting with = + - @ are prefixed so spreadsheet programs do not evaluate them. */
@@ -397,6 +537,7 @@ export function toCsv(columns: string[], rows: Array<Record<string, unknown>>): 
   return [columns.join(','), ...rows.map((r) => columns.map((c) => csvCell(r[c])).join(','))].join('\r\n') + '\r\n';
 }
 
+export const AUDIT_CSV_MAX_ROWS = 20000;
 export const CSV_DATASETS = ['controls', 'metrics', 'hosts', 'changes', 'deployment_failures', 'users_inactive', 'credentials', 'iot_assets', 'iot_coverage', 'audit_events'] as const;
 
 export async function csvDataset(content: any, dataset: string, reportRow: { period_from: Date; period_to: Date }): Promise<string | null> {
@@ -424,14 +565,19 @@ export async function csvDataset(content: any, dataset: string, reportRow: { per
     case 'iot_coverage':
       return toCsv(['name', 'type', 'criticality', 'zone', 'ip', 'state', 'gateways', 'cleartext'], ev.iot.coverageRows.rows);
     case 'audit_events': {
-      // Regenerated from the append-only audit log for the report's period (the report stores aggregates only).
+      // Regenerated from the append-only audit log for the report's period (the report stores aggregates only), so
+      // it is NOT covered by the report's SHA-256/HMAC. At most AUDIT_CSV_MAX_ROWS rows; the file says so when cut.
       const { rows } = await pool.query(
-        `SELECT a.timestamp, u.username AS actor, a.action, a.entity_type, a.entity_id, a.ip_address::text AS ip, a.metadata
+        `SELECT a.timestamp, u.username AS actor, a.action, a.entity_type, a.entity_id, host(a.ip_address) AS ip, a.metadata
            FROM audit_events a LEFT JOIN users u ON u.id = a.actor_user_id
-          WHERE a.timestamp >= $1 AND a.timestamp <= $2 ORDER BY a.timestamp LIMIT 20000`,
-        [reportRow.period_from, reportRow.period_to]
+          WHERE a.timestamp >= $1 AND a.timestamp <= $2 ORDER BY a.timestamp, a.id LIMIT $3`,
+        [reportRow.period_from, reportRow.period_to, AUDIT_CSV_MAX_ROWS + 1]
       );
-      return toCsv(['timestamp', 'actor', 'action', 'entity_type', 'entity_id', 'ip', 'metadata'], rows);
+      const truncated = rows.length > AUDIT_CSV_MAX_ROWS;
+      const note = `NOTE: regenerated from the audit log at ${new Date().toISOString()}; not covered by the report SHA-256/HMAC; `
+        + (truncated ? `TRUNCATED to the first ${AUDIT_CSV_MAX_ROWS} events of the period: use GET /api/audit for the rest` : `${rows.length} events (limit ${AUDIT_CSV_MAX_ROWS})`);
+      // The note is the last row (in the timestamp column) so the file keeps one header and a fixed column count.
+      return toCsv(['timestamp', 'actor', 'action', 'entity_type', 'entity_id', 'ip', 'metadata'], [...rows.slice(0, AUDIT_CSV_MAX_ROWS), { timestamp: note }]);
     }
     default:
       return null;
@@ -443,19 +589,23 @@ export async function csvDataset(content: any, dataset: string, reportRow: { per
 const esc = (v: unknown) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 const fmtDate = (v: unknown) => (v ? esc(new Date(String(v)).toISOString().replace('T', ' ').slice(0, 16) + ' UTC') : '-');
 
-export function renderHtml(r: { id: string; title: string; content_sha256: string; created_at: Date }, content: any, intact: boolean): string {
+export function renderHtml(r: { id: string; title: string; content_sha256: string; created_at: Date }, content: any, integrity: boolean | ReportIntegrity): string {
+  const intact = typeof integrity === 'boolean' ? integrity : integrity.verified;
+  const integrityText = typeof integrity === 'boolean'
+    ? (intact ? 'verified' : 'MISMATCH: the stored report was altered')
+    : integrity.message;
   const table = (cols: Array<[string, (row: any) => unknown]>, rows: any[], max = 50, emptyText = 'None') =>
     rows.length === 0
       ? `<p class="muted">${esc(emptyText)}</p>`
       : `<table><thead><tr>${cols.map(([h]) => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.slice(0, max).map((row) => `<tr>${cols.map(([, f]) => `<td>${esc(f(row))}</td>`).join('')}</tr>`).join('')}</tbody></table>${rows.length > max ? `<p class="muted">${rows.length - max} more rows: see the CSV dataset.</p>` : ''}`;
   const ev = content.evidence;
-  const badge = (s: string) => `<span class="b ${esc(s)}">${esc({ evidence: 'Evidence', attention: 'Attention', gap: 'Not covered', ok: 'OK', info: 'Info' }[s] ?? s)}</span>`;
+  const badge = (s: string) => `<span class="b ${esc(s)}">${esc(({ evidence: 'Evidence', attention: 'Attention', gap: 'Not covered', ok: 'OK', info: 'Info', partial: 'Partial', not_assessed: 'Not assessed', no_data: 'No data' } as Record<string, string>)[s] ?? s)}</span>`;
   const fw = content.frameworks.map((f: any) => `
     <h2>${esc(f.name)} <small>${esc(f.version)}</small></h2>
-    <p class="muted">${f.summary.evidence} with supporting evidence, ${f.summary.attention} need attention, ${f.summary.gap} not covered by Segmentra.</p>
+    <p class="muted">${f.summary.evidence} with supporting evidence, ${f.summary.partial ?? 0} partly evidenced, ${f.summary.attention} need attention, ${(f.summary.notAssessed ?? 0) + (f.summary.noData ?? 0)} not assessed or without data, ${f.summary.gap} not covered by Segmentra.</p>
     <table><thead><tr><th>Control</th><th>Requirement (summary)</th><th>Status</th><th>Segmentra evidence</th></tr></thead><tbody>
     ${f.controls.map((c: any) => `<tr><td class="nowrap">${esc(c.id)}</td><td>${esc(c.title)}</td><td>${badge(c.status)}</td><td>${
-      c.gap ? esc(c.gap) : `${esc(c.note)}<ul>${c.metrics.map((m: Metric) => `<li>${badge(m.status)} ${esc(m.label)}: <strong>${esc(m.value ?? 'n/a')}</strong>${m.detail ? ` <span class="muted">(${esc(m.detail)})</span>` : ''}</li>`).join('')}</ul>`}</td></tr>`).join('')}
+      c.status === 'gap' ? esc(c.gap) : `${c.gap ? `<p class="muted">${esc(c.gap)}</p>` : ''}${esc(c.note)}<ul>${c.metrics.map((m: Metric) => `<li>${badge(m.status)} ${esc(m.label)}: <strong>${esc(m.value ?? 'n/a')}</strong>${m.detail ? ` <span class="muted">(${esc(m.detail)})</span>` : ''}</li>`).join('')}</ul>`}</td></tr>`).join('')}
     </tbody></table>`).join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(r.title)}</title>
@@ -466,14 +616,15 @@ export function renderHtml(r: { id: string; title: string; content_sha256: strin
  h1{font-size:24px;margin:0 0 4px} h2{font-size:18px;margin:28px 0 6px;border-bottom:1px solid var(--line);padding-bottom:4px} small{color:var(--mut);font-weight:normal}
  table{border-collapse:collapse;width:100%;margin:8px 0 12px} th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top} th{background:var(--card)}
  .muted{color:var(--mut)} .nowrap{white-space:nowrap} ul{margin:4px 0 0 18px;padding:0}
- .b{display:inline-block;padding:0 6px;border-radius:4px;font-size:12px;border:1px solid var(--line)} .b.evidence,.b.ok{color:var(--ok)} .b.attention{color:var(--att)} .b.gap{color:var(--gap)}
+ .b{display:inline-block;padding:0 6px;border-radius:4px;font-size:12px;border:1px solid var(--line)} .b.evidence,.b.ok{color:var(--ok)} .b.attention{color:var(--att)} .b.gap,.b.partial,.b.not_assessed,.b.no_data{color:var(--gap)}
  .cards{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;min-width:150px}.card strong{display:block;font-size:20px}
  .note{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
  @media print{body{padding:0} h2{break-after:avoid} tr{break-inside:avoid}}
 </style></head><body>
 <h1>${esc(r.title)}</h1>
 <p class="muted">Period ${fmtDate(content.period.from)} to ${fmtDate(content.period.to)} · generated ${fmtDate(content.generatedAt)} by ${esc(content.generatedBy)} · report ${esc(r.id)}<br>
-SHA-256 <code>${esc(r.content_sha256)}</code> · integrity ${intact ? '<span class="b ok">verified</span>' : '<span class="b attention">MISMATCH: the stored report was altered</span>'}</p>
+SHA-256 <code>${esc(r.content_sha256)}</code> · integrity ${intact ? `<span class="b ok">${esc(integrityText)}</span>` : `<span class="b attention">${esc(integrityText)}</span>`}<br>
+<span class="muted">${esc(INTEGRITY_SCOPE)}</span></p>
 <div class="note">${esc(content.disclaimer)}</div>
 <div class="cards">
  <div class="card"><strong>${ev.inventory.managed}/${ev.inventory.hostsEnabled}</strong>hosts under a deployed policy</div>
@@ -511,7 +662,7 @@ ${table([['SSH credential', (c) => c.name], ['Method', (c) => c.auth], ['Scope',
 ${ev.swarm.nodes} Docker Swarm nodes${ev.swarm.nodes ? ` (${ev.swarm.withPublishedPortEnforcement} enforcing policy on published ports)` : ''}.</p>
 ${ev.drift ? `<h2>Live drift check</h2><p class="muted">${esc(ev.drift.checked)} hosts read over SSH: ${Object.entries(ev.drift.counts).map(([k, v]) => `${esc(k)} ${v}`).join(', ')}.</p>${table([['Host', (d) => d.hostname], ['Status', (d) => d.status], ['Message', (d) => d.message ?? d.error ?? '']], ev.drift.hosts.filter((d: any) => d.status !== 'compliant'), 50, 'Every checked host matches its last deployment.')}` : ''}
 <h2>Audit trail</h2>
-<p class="muted">${ev.audit.events} events by ${ev.audit.actors} users between ${fmtDate(ev.audit.firstAt)} and ${fmtDate(ev.audit.lastAt)}; ${ev.audit.privilegedEvents} administrative or credential events. The full list is the <code>audit_events</code> CSV dataset.</p>
+<p class="muted">${ev.audit.events} events by ${ev.audit.actors} users between ${fmtDate(ev.audit.firstAt)} and ${fmtDate(ev.audit.lastAt)}; ${ev.audit.privilegedEvents} administrative or credential events; ${esc(ev.audit.authEvents ?? 'n/a')} authentication events. The full list is the <code>audit_events</code> CSV dataset (regenerated at download, at most ${AUDIT_CSV_MAX_ROWS} events, not covered by the integrity values).</p>
 ${table([['Action', (a) => a.action], ['Events', (a) => a.count]], ev.audit.byAction, 30)}
 <p class="muted">Generated by Segmentra. Save as PDF from the browser's print dialog.</p>
 </body></html>`;

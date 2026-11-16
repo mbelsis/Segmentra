@@ -1,5 +1,6 @@
 import { compileHostPolicy } from '@segmentra/compiler';
 import { pool } from '../db/pool.js';
+import { RULE_ORDER_SQL } from '../lib/policy-editors.js';
 
 export interface PolicyDiffRule {
   type: 'added' | 'removed' | 'modified' | 'reordered';
@@ -135,7 +136,7 @@ export async function comparePolicyVersions(params: {
               destination_type, destination_value
        FROM policy_rules
        WHERE policy_version_id=$1
-       ORDER BY order_index ASC`,
+       ORDER BY ${RULE_ORDER_SQL}`,
       [params.currentVersionId]
     ),
     pool.query(
@@ -144,7 +145,7 @@ export async function comparePolicyVersions(params: {
               destination_type, destination_value
        FROM policy_rules
        WHERE policy_version_id=$1
-       ORDER BY order_index ASC`,
+       ORDER BY ${RULE_ORDER_SQL}`,
       [params.candidateVersionId]
     )
   ]);

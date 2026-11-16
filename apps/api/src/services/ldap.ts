@@ -126,8 +126,13 @@ export async function ldapLogin(params: { username: string; password: string }) 
     }
     const entry = entries[0] as any;
 
-    // verify password by binding as the user
-    await client.bind(entry.dn, params.password);
+    // verify password by binding as the user (a refused bind is a wrong password, not a directory error)
+    try {
+      await client.bind(entry.dn, params.password);
+    } catch (e: any) {
+      if (e?.code === 49 || /InvalidCredentials/i.test(String(e?.name ?? ''))) throw new Error('invalid_credentials');
+      throw e;
+    }
 
     const groups: string[] = [];
     if (Array.isArray(entry.memberOf)) groups.push(...entry.memberOf);

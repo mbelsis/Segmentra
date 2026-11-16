@@ -1,13 +1,13 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { firewallBackend } from '@segmentra/compiler';
 
-import { restoreAuditSession, retrieveAuditLogs, type AuditLogSource, type AuditSshHost } from '@segmentra/executor';
+import { restoreAuditSession, type AuditLogSource, type AuditSshHost } from '@segmentra/executor';
 
 import { pool } from '../db/pool.js';
+import {
+  cleanupSessionArtifacts, collectSessionLog, restoreBackoffMinutes, shouldNotifyRestoreFailure, systemAudit
+} from '../services/audit-scheduler.js';
 import { ACTIVE_TEST_SESSION_STATUSES, acquireHostLock, deploymentSucceededSince, tryAcquireHostLock, type HostLockRelease } from '../services/host-lock.js';
-import { parseFirewallLogs, groupCommunicationFlows } from '../services/log-parser.js';
+import { sendNotification } from '../services/notifications.js';
 import { getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential } from '../services/ssh-credentials.js';
 
 /** Statuses of a policy test session that still own the host's firewall (defined with the learning ones in host-lock.ts). */
@@ -27,29 +27,75 @@ export function buildAuditHost(
 }
 
 /**
- * Record a restore failure while leaving the session in RUNNING so the expiry job retries it.
- * scheduled_end_at is pulled forward so the retry happens on the next tick.
- * The error is stored inside raw_log_data (no dedicated error column exists).
+ * Record a restore failure while leaving the session in RUNNING so the expiry job retries it (G-02): the next
+ * automatic attempt waits with the learning sessions' backoff (restore_retry_at: 2, 4, 8 ... 60 minutes; Stop can retry
+ * at any time), the error and attempt count are kept in raw_log_data (`restore_error`, `restore`), and the third and
+ * every tenth failure are notified (AUDIT_RESTORE_FAILED, kind policy_test).
  */
-export async function markRestoreFailed(sessionId: string, error: string, extra: Record<string, unknown> = {}) {
+export async function markRestoreFailed(
+  sessionId: string,
+  error: string,
+  extra: Record<string, unknown> = {}
+): Promise<{ attempts: number; nextAttemptAt: string | null }> {
   // Only a session that still owns the host's firewall: a duplicate or late run must never move a COLLECTING /
-  // COMPLETED / FAILED session back to RUNNING.
-  await pool.query(
-    `UPDATE policy_test_sessions
+  // COMPLETED / FAILED session back to RUNNING. Callers hold the host lock, so the count read here is current.
+  const attemptsSoFar = await storedAttempts(sessionId);
+  const { rows } = await pool.query(
+    `UPDATE policy_test_sessions p
        SET status = 'RUNNING',
-           scheduled_end_at = LEAST(COALESCE(scheduled_end_at, now()), now()),
-           raw_log_data = COALESCE(raw_log_data, '{}'::jsonb)
-             || jsonb_build_object('restore_error', $2::text, 'restore_failed_at', now()::text)
+           scheduled_end_at = LEAST(COALESCE(p.scheduled_end_at, now()), now()),
+           restore_retry_at = now() + ($5::int * interval '1 minute'),
+           raw_log_data = COALESCE(p.raw_log_data, '{}'::jsonb)
+             || jsonb_build_object(
+                  'restore_error', $2::text,
+                  'restore_failed_at', now()::text,
+                  'restore', jsonb_build_object(
+                    'attempts', $6::int,
+                    'lastError', left($2::text, 2000),
+                    'lastAttemptAt', now()::text,
+                    'nextAttemptAt', (now() + ($5::int * interval '1 minute'))::text))
              || $3::jsonb
-     WHERE id = $1 AND status = ANY($4::text[])`,
-    [sessionId, error.slice(0, 4000), JSON.stringify(extra), ACTIVE_TEST_SESSION_STATUSES]
+     FROM hosts h
+     WHERE p.id = $1 AND h.id = p.host_id AND p.status = ANY($4::text[])
+     RETURNING (p.raw_log_data->'restore'->>'attempts')::int AS attempts, p.restore_retry_at, h.hostname`,
+    [sessionId, error.slice(0, 4000), JSON.stringify(extra), ACTIVE_TEST_SESSION_STATUSES, restoreBackoffMinutes(attemptsSoFar + 1), attemptsSoFar + 1]
   );
+  const r = rows[0];
+  if (!r) return { attempts: 0, nextAttemptAt: null };
+  const attempts = Number(r.attempts) || 1;
+  const nextAttemptAt = r.restore_retry_at ? new Date(r.restore_retry_at).toISOString() : null;
+  // eslint-disable-next-line no-console
+  console.error(`[Policy Test] Restore of session ${sessionId} (${r.hostname}) failed (attempt ${attempts}); next automatic attempt at ${nextAttemptAt}: ${error}`);
+  if (shouldNotifyRestoreFailure(attempts)) {
+    void sendNotification({
+      eventType: 'AUDIT_RESTORE_FAILED',
+      subject: `Policy test restore failing on ${r.hostname} (${attempts} attempts)`,
+      body: {
+        kind: 'policy_test',
+        host: r.hostname,
+        sessionId,
+        attempts,
+        lastError: error.slice(0, 500),
+        nextAttemptAt,
+        impact: 'Host is still running the log-only (allow-all) policy test rules'
+      }
+    }).catch((e) => {
+      // eslint-disable-next-line no-console
+      console.error('[Policy Test] Failed to send restore-failure notification:', e);
+    });
+  }
+  return { attempts, nextAttemptAt };
+}
+
+async function storedAttempts(sessionId: string): Promise<number> {
+  const { rows } = await pool.query(`SELECT COALESCE((raw_log_data->'restore'->>'attempts')::int, 0) AS n FROM policy_test_sessions WHERE id = $1`, [sessionId]);
+  return Number(rows[0]?.n ?? 0);
 }
 
 export type RestoreAndCollectResult =
-  | { ok: true; entryCount: number; flowCount: number; startFailed: boolean; logSource?: AuditLogSource }
+  | { ok: true; entryCount: number; flowCount: number; startFailed: boolean; logSource?: AuditLogSource; restoreSkipped?: boolean; logWarning?: string; truncated?: boolean }
   /** notActive: another run (Stop, expiry, recovery) already restored it; busy: lockMode 'try' and the host lock is taken. */
-  | { ok: false; error: string; notActive?: boolean; busy?: boolean; status?: string };
+  | { ok: false; error: string; notActive?: boolean; busy?: boolean; status?: string; attempts?: number; nextAttemptAt?: string | null };
 
 const SESSION_WITH_HOST = `SELECT pts.*, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend
                              FROM policy_test_sessions pts JOIN hosts h ON h.id = pts.host_id`;
@@ -84,8 +130,8 @@ export async function restoreAndCollectSession(
       releaseHostLock = await acquireHostLock(session.host_id);
     } catch (e: any) {
       const msg = `Failed to restore session on ${session.hostname ?? session.host_id}: ${e?.message ?? String(e)}`;
-      await markRestoreFailed(session.id, msg);
-      return { ok: false, error: msg };
+      const f = await markRestoreFailed(session.id, msg);
+      return { ok: false, error: msg, ...f };
     }
   }
   const held: { cred: MaterializedSshCredential | null } = { cred: null };
@@ -99,8 +145,8 @@ export async function restoreAndCollectSession(
     return await restoreLocked(current, expect, (c) => { held.cred = c; });
   } catch (e: any) {
     const msg = `Failed to restore session on ${session.hostname}: ${e?.message ?? String(e)}`;
-    await markRestoreFailed(session.id, msg);
-    return { ok: false, error: msg };
+    const f = await markRestoreFailed(session.id, msg);
+    return { ok: false, error: msg, ...f };
   } finally {
     held.cred?.cleanup();
     await releaseHostLock();
@@ -120,50 +166,74 @@ async function restoreLocked(session: any, expect: string[], onCred: (c: Materia
     const restore = await restoreAuditSession(auditHost, session.backup_path);
     if (!restore.success) {
       const msg = `Failed to restore original rules on ${session.hostname}: ${(restore.stderr || restore.stdout || `exit code ${restore.exitCode}`).trim()}`;
-      await markRestoreFailed(session.id, msg);
-      return { ok: false, error: msg };
+      const f = await markRestoreFailed(session.id, msg);
+      return { ok: false, error: msg, ...f };
     }
   }
+
+  // The host's rules are restored (or a deployment replaced them). From here on the session is closed whatever
+  // happens to the logs: a log problem is a warning, never a reason to stay RUNNING and restore again (G-01).
+  const cleanupWarning = replacedByDeployment ? await cleanupSessionArtifacts(auditHost, session) : null;
+  const restoreInfo = session.raw_log_data?.restore?.attempts
+    ? { restore: { attempts: Number(session.raw_log_data.restore.attempts) + 1, succeededAt: new Date().toISOString() } }
+    : {};
+  const skippedInfo = replacedByDeployment
+    ? { restoreSkipped: 'Restore skipped: a deployment succeeded on this host after the test started and replaced the test rules; the original rules were not restored over it.' }
+    : {};
 
   const startFailed = Boolean(session.raw_log_data?.start_failed);
-
-  let logContent = '';
-  let logSource: AuditLogSource | undefined;
-  if (session.log_file_path && !startFailed) {
-    const localLogPath = path.join(os.tmpdir(), `policy_test_log_${session.id}_${Date.now()}.log`);
-    try {
-      const retrieveResult = await retrieveAuditLogs(auditHost, session.log_file_path, localLogPath);
-      logSource = retrieveResult.logSource;
-      if (retrieveResult.success && fs.existsSync(localLogPath)) {
-        logContent = fs.readFileSync(localLogPath, 'utf8');
-      }
-    } finally {
-      if (fs.existsSync(localLogPath)) { try { fs.unlinkSync(localLogPath); } catch { /* ignore */ } }
-    }
-  }
-
   if (startFailed) {
     // The test never started successfully; rules are now restored, so close it out as FAILED.
     await pool.query(
       `UPDATE policy_test_sessions
-         SET status = 'FAILED', completed_at = now(),
-             raw_log_data = (COALESCE(raw_log_data, '{}'::jsonb) - 'restore_error') || jsonb_build_object('restored_at', now()::text)
+         SET status = 'FAILED', completed_at = now(), restore_retry_at = NULL,
+             raw_log_data = (COALESCE(raw_log_data, '{}'::jsonb) - 'restore_error') || jsonb_build_object('restored_at', now()::text) || $3::jsonb
        WHERE id = $1 AND status = ANY($2::text[])`,
-      [session.id, expect]
+      [session.id, expect, JSON.stringify({ ...restoreInfo, ...skippedInfo, ...(cleanupWarning ? { logWarning: cleanupWarning } : {}) })]
     );
-    return { ok: true, entryCount: 0, flowCount: 0, startFailed: true };
+    return { ok: true, entryCount: 0, flowCount: 0, startFailed: true, restoreSkipped: replacedByDeployment };
   }
 
-  const parsedEntries = parseFirewallLogs(logContent);
-  const flows = groupCommunicationFlows(parsedEntries);
-
-  await pool.query(
-    `UPDATE policy_test_sessions
-       SET status = 'COLLECTING', completed_at = now(), raw_log_data = $2
-     WHERE id = $1 AND status = ANY($3::text[])`,
-    [session.id, JSON.stringify({ entries: parsedEntries, flows, ...(logSource ? { log_source: logSource } : {}) }), expect]
-  );
-  return { ok: true, entryCount: parsedEntries.length, flowCount: flows.length, startFailed: false, logSource };
+  const collected = session.log_file_path
+    ? await collectSessionLog(auditHost, session.log_file_path, `policy-test-${session.id}`)
+    : null;
+  const warnings = [collected?.warning, cleanupWarning].filter((w): w is string => !!w);
+  const logData = {
+    ...(collected?.log ?? { entries: [], entryCount: 0, flows: [], flowCount: 0 }),
+    ...(collected?.logSource ? { log_source: collected.logSource } : {}),
+    ...(warnings.length ? { logWarning: warnings.join('; ') } : {}),
+    ...restoreInfo,
+    ...skippedInfo,
+    restored_at: new Date().toISOString(),
+  };
+  try {
+    await pool.query(
+      `UPDATE policy_test_sessions
+         SET status = 'COLLECTING', completed_at = now(), restore_retry_at = NULL, raw_log_data = $2
+       WHERE id = $1 AND status = ANY($3::text[])`,
+      [session.id, JSON.stringify(logData), expect]
+    );
+  } catch (e: any) {
+    // Even the bounded log could not be stored: close the session without it rather than restoring again.
+    const warning = `The collected log could not be stored: ${e?.message ?? String(e)}`;
+    await pool.query(
+      `UPDATE policy_test_sessions
+         SET status = 'COLLECTING', completed_at = now(), restore_retry_at = NULL, raw_log_data = $2
+       WHERE id = $1 AND status = ANY($3::text[])`,
+      [session.id, JSON.stringify({ entries: [], entryCount: 0, flows: [], flowCount: 0, logWarning: warning, ...restoreInfo, ...skippedInfo }), expect]
+    );
+    warnings.push(warning);
+  }
+  return {
+    ok: true,
+    entryCount: collected?.log.entryCount ?? 0,
+    flowCount: collected?.log.flowCount ?? 0,
+    startFailed: false,
+    logSource: collected?.logSource,
+    restoreSkipped: replacedByDeployment,
+    truncated: collected?.log.truncated || collected?.log.flowsTruncated || false,
+    ...(warnings.length ? { logWarning: warnings.join('; ') } : {}),
+  };
 }
 
 export type InterruptedRecovery =
@@ -228,8 +298,8 @@ let expiryTickRunning = false;
 
 /**
  * One pass of the policy-test expiry job (startup and every minute): recover interrupted starts, then restore every
- * RUNNING session past its scheduled end (failed restores keep scheduled_end_at pulled forward, so they are retried
- * here). Passes never overlap in this process: a restore can take longer than the interval. Hosts whose lock is taken
+ * RUNNING session past its scheduled end (failed restores are retried here once their restore_retry_at backoff has
+ * passed). Automatic restores, their failures and interrupted-start recoveries are audited with a system actor. Passes never overlap in this process: a restore can take longer than the interval. Hosts whose lock is taken
  * are skipped and retried on the next pass instead of blocking the job; across processes the claim in
  * restoreAndCollectSession (host lock + status re-check) keeps a session from being restored twice.
  * Returns false when skipped because the previous pass is still running.
@@ -242,6 +312,9 @@ export async function processExpiredTestSessions(): Promise<boolean> {
       for (const r of await recoverInterruptedTestSessions()) {
         // eslint-disable-next-line no-console
         console.log(`[Policy Test] Interrupted start of session ${r.id} (${r.hostname}): ${r.result.outcome}${'error' in r.result ? ` — ${r.result.error}` : ''}`);
+        await systemAudit('POLICY_TEST_INTERRUPTED_RECOVERY', 'policy_test_session', r.id, {
+          hostname: r.hostname, outcome: r.result.outcome, ...('error' in r.result ? { error: r.result.error.slice(0, 1000) } : {})
+        });
       }
     } catch (e) {
       // eslint-disable-next-line no-console
@@ -251,6 +324,7 @@ export async function processExpiredTestSessions(): Promise<boolean> {
       `SELECT pts.id, pts.host_id, h.hostname
          FROM policy_test_sessions pts JOIN hosts h ON h.id = pts.host_id
         WHERE pts.status = 'RUNNING' AND pts.scheduled_end_at <= now()
+          AND (pts.restore_retry_at IS NULL OR pts.restore_retry_at <= now())
         ORDER BY pts.scheduled_end_at`
     );
     for (const session of rows) {
@@ -258,9 +332,16 @@ export async function processExpiredTestSessions(): Promise<boolean> {
       if (result.ok) {
         // eslint-disable-next-line no-console
         console.log(`[Policy Test] Auto-restored ${session.hostname}, collected ${result.entryCount} entries, ${result.flowCount} flows`);
+        await systemAudit('POLICY_TEST_AUTO_RESTORE', 'policy_test_session', session.id, {
+          hostname: session.hostname, automatic: true, entryCount: result.entryCount, flowCount: result.flowCount,
+          restoreSkipped: !!result.restoreSkipped, startFailed: result.startFailed, ...(result.logWarning ? { logWarning: result.logWarning } : {})
+        });
       } else if (!result.busy && !result.notActive) {
         // eslint-disable-next-line no-console
         console.error(`[Policy Test] Restore failed for session ${session.id} (${session.hostname}); will retry: ${result.error}`);
+        await systemAudit('POLICY_TEST_RESTORE_FAILED', 'policy_test_session', session.id, {
+          hostname: session.hostname, automatic: true, error: result.error.slice(0, 1000), attempts: result.attempts, nextAttemptAt: result.nextAttemptAt
+        });
       }
     }
     return true;

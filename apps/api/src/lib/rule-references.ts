@@ -22,3 +22,40 @@ export async function countRuleReferences(type: RuleReferenceType, id: string): 
   const templateRules = rows[0]?.template_rules ?? 0;
   return { policyRules, templateRules, total: policyRules + templateRules };
 }
+
+type Queryable = { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> };
+const REFERENCE_TABLES: Record<string, string> = { TAG: 'tags', VLAN: 'vlans', HOST: 'hosts', IOT_ASSET: 'iot_assets' };
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * True when a rule's TAG / VLAN / HOST (or IOT_ASSET destination) reference points to an existing record.
+ * CIDR (and unknown types, which validation refuses elsewhere) count as existing.
+ */
+export async function ruleReferenceExists(type: string | null | undefined, value: string | null | undefined, db: Queryable = pool): Promise<boolean> {
+  const table = REFERENCE_TABLES[String(type)];
+  if (!table) return true;
+  const v = String(value ?? '').trim();
+  if (!UUID_REGEX.test(v)) return false;
+  const { rows } = await db.query(`SELECT 1 FROM ${table} WHERE id = $1::uuid`, [v]);
+  return rows.length > 0;
+}
+
+/**
+ * Problems with the references of stored rules (for submit): sources and FORWARD destinations that no longer exist.
+ * Rules are labelled by their order index.
+ */
+export async function unresolvedRuleReferences(
+  rules: Array<{ order_index: number; source_type: string; source_value: string; direction?: string | null; destination_type?: string | null; destination_value?: string | null }>,
+  db: Queryable = pool
+): Promise<string[]> {
+  const problems: string[] = [];
+  for (const r of rules) {
+    if (!(await ruleReferenceExists(r.source_type, r.source_value, db))) {
+      problems.push(`Rule #${r.order_index}: source ${r.source_type} ${r.source_value} does not exist`);
+    }
+    if ((r.direction ?? 'IN') === 'FORWARD' && r.destination_type && !(await ruleReferenceExists(r.destination_type, r.destination_value, db))) {
+      problems.push(`Rule #${r.order_index}: destination ${r.destination_type} ${r.destination_value} does not exist`);
+    }
+  }
+  return problems;
+}

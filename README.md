@@ -52,7 +52,7 @@ See [all the screenshots](docs/screenshots.md).
 
 ## Installation
 
-To install Segmentra, follow the instructions in the [Installation Guide](docs/installation.md).
+To install Segmentra, follow the instructions in the [Installation Guide](docs/installation.md). Before upgrading an existing installation, read the [Upgrade Notes](docs/upgrade-notes.md).
 
 ## Running
 
@@ -77,6 +77,7 @@ We have created real labs that you can deploy locally, so you can test Segmentra
 | [Features](docs/features.md) | Everything Segmentra can do, by area |
 | [Screenshots](docs/screenshots.md) | The main pages of the application |
 | [Installation Guide](docs/installation.md) | Dev and production setup, environment variables and other configuration |
+| [Upgrade Notes](docs/upgrade-notes.md) | What changes when you upgrade: migration warnings, rule changes on hosts, new defaults and environment variables |
 | [User Guide](docs/guide.md) | Step-by-step usage for all features |
 | [Test Labs](docs/lab.md) | One-command environments with real firewalls and traffic: base, IoT, Swarm and Kubernetes |
 | [Demo Data](docs/demo-data.md) | A sample dataset to explore the UI without real servers |

@@ -132,6 +132,9 @@ if ($Mode -eq "development") {
             $kek = (& node packages/db/scripts/dev-env.js get SEGMENTRA_KEK_B64)
             if ($kek) { $env:SEGMENTRA_KEK_B64 = $kek }
             if (-not $env:BUNDLES_DIR) { $env:BUNDLES_DIR = "./data/bundles" }
+            # Development only: the demo lab's sample SIEM and local webhook listeners run on 127.0.0.1, which the API
+            # refuses as a notification/SIEM target unless SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true. Never set for production.
+            if ($env:NODE_ENV -ne "production" -and -not $env:SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS) { $env:SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS = "true" }
             # Keep the host keys of managed hosts out of the user's own ~\.ssh\known_hosts.
             if (-not $env:SEGMENTRA_KNOWN_HOSTS) { $env:SEGMENTRA_KNOWN_HOSTS = Join-Path $PSScriptRoot "data\ssh\known_hosts" }
             Set-DevJwtSecret

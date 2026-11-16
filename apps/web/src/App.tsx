@@ -25,7 +25,7 @@ import { IoTPage } from './pages/IoTPage'
 import { SecurityAuditPage } from './pages/SecurityAuditPage'
 import { ComplianceReportPage } from './pages/ComplianceReportPage'
 import { NotificationsPage } from './pages/NotificationsPage'
-import { AuthProvider } from './lib/auth-context'
+import { AuthProvider } from './lib/auth-provider'
 import { RequireRole } from './components/RequireRole'
 
 function App() {
@@ -61,8 +61,11 @@ function App() {
           {/* Templates: readable by every role; create/edit gated inside the page */}
           <Route path="policy-templates" element={<PolicyTemplatesPage />} />
 
-          {/* Operator + Admin only */}
+          {/* Topology: every role can read views and flows (API GETs are all roles); creating or changing them
+              is operator/admin only, gated inside the page and in the API */}
           <Route path="topology" element={<TopologyPage />} />
+
+          {/* Operator, approver and admin */}
           <Route path="policy-testing" element={<RequireRole roles={['operator', 'approver', 'admin']}><PolicyTestPage /></RequireRole>} />
 
           {/* Approver + Admin only */}

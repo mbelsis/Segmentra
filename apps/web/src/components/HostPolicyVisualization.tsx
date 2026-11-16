@@ -33,8 +33,10 @@ export function HostPolicyVisualization({ hostId, hostname, onClose }: HostPolic
   const [direction, setDirection] = useState<'IN' | 'OUT' | 'BOTH'>('IN');
   const [showDenied, setShowDenied] = useState(false);
 
+  // Reload when the host changes (loadData only reads hostId).
   useEffect(() => {
     loadData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostId]);
 
   async function loadData() {

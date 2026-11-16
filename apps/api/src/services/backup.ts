@@ -24,6 +24,21 @@ import type { PoolClient } from 'pg';
 import { z } from 'zod';
 
 import { pool } from '../db/pool.js';
+import { recordPolicyVersionEditor } from '../lib/policy-editors.js';
+import {
+  INTERFACE_NAME_REGEX,
+  interfaceNamesSchema,
+  interfaceRolesSchema,
+  isCidrList,
+  normalizePorts,
+  orderIndexSchema,
+  portsSchema,
+  protocolSchema,
+  ruleCommentSchema,
+  validateRuleSemantics,
+} from '../lib/rule-validation.js';
+import { isPolicyVersionHighRisk } from './high-risk.js';
+import { isAllAddressesCidr, isUsableHostAddress, isValidCidr, normalizeIotAddress } from './ip-utils.js';
 
 export const BACKUP_API_VERSION = 'segmentra.io/v1';
 export const BACKUP_KIND = 'Backup';
@@ -194,6 +209,157 @@ export const backupDocumentSchema = z.object({
 });
 
 export type BackupDocument = z.infer<typeof backupDocumentSchema>;
+
+// ---------------------------------------------------------------------------------------------
+// Content validation (the same rules as the API routes)
+// ---------------------------------------------------------------------------------------------
+
+export type BackupProblem = { path: string; message: string };
+
+const HOSTNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
+const FIREWALL_BACKENDS = ['nftables', 'iptables', 'firewalld', 'ufw', 'auto'];
+const DEPLOYMENT_EXECUTORS = ['ansible', 'ssh'];
+const PLACEHOLDER_ID = '00000000-0000-4000-8000-000000000000';
+
+/** Rule fields validated like POST /policy-versions/:id/rules (lib/rule-validation.ts). */
+const strictRuleSchema = z.object({
+  orderIndex: orderIndexSchema,
+  protocol: protocolSchema,
+  ports: z.union([z.literal(''), portsSchema]).nullable().optional(),
+  comment: ruleCommentSchema.nullable().optional(),
+  interfaceScope: z
+    .object({ type: z.string(), roles: interfaceRolesSchema.nullable().optional(), names: interfaceNamesSchema.nullable().optional() })
+    .nullable()
+    .optional(),
+});
+const strictScopeSchema = z.object({ type: z.string(), roles: interfaceRolesSchema.nullable().optional(), names: interfaceNamesSchema.nullable().optional() });
+
+function zodProblems(result: z.SafeParseReturnType<unknown, unknown>, base: string, out: BackupProblem[]) {
+  if (result.success) return;
+  for (const i of result.error.issues) out.push({ path: [base, ...i.path].join('.'), message: i.message });
+}
+
+function validateRule(r: z.infer<typeof ruleSchema>, base: string, out: BackupProblem[]) {
+  zodProblems(strictRuleSchema.safeParse(r), base, out);
+  // Cross-field checks with the selectors as the API sees them: CIDR values as they are, names (resolved to ids
+  // on import) represented by a placeholder id.
+  const sel = (x: { type: string; value: string } | null | undefined) =>
+    x ? { type: x.type, value: x.type === 'CIDR' ? x.value : PLACEHOLDER_ID } : { type: null, value: null };
+  const src = sel(r.source);
+  const dst = sel(r.destination);
+  for (const message of validateRuleSemantics({
+    protocol: r.protocol,
+    ports: r.ports ?? null,
+    sourceType: src.type === 'IOT_ASSET' ? null : src.type,
+    sourceValue: src.value,
+    direction: r.direction,
+    destinationType: dst.type,
+    destinationValue: dst.value,
+  })) {
+    out.push({ path: base, message });
+  }
+  if (r.source.type === 'IOT_ASSET') out.push({ path: `${base}.source.type`, message: 'IOT_ASSET can only be a FORWARD destination, not a source' });
+  for (const [key, x] of [['source', r.source], ['destination', r.destination]] as const) {
+    if (x?.type === 'CIDR' && (/[\u0000-\u001f\u007f]/.test(x.value) || !isCidrList(x.value))) {
+      out.push({ path: `${base}.${key}.value`, message: `${JSON.stringify(x.value)} is not a valid IP address, CIDR or list of them` });
+    }
+  }
+}
+
+const lowerDupes = (names: string[]) => {
+  const seen = new Map<string, number>();
+  for (const n of names) seen.set(n.trim().toLowerCase(), (seen.get(n.trim().toLowerCase()) ?? 0) + 1);
+  return [...seen.entries()].filter(([, c]) => c > 1).map(([n]) => n);
+};
+
+/**
+ * Validate the content of a backup document with the API's own rules (hosts, interfaces, VLANs, IoT addresses,
+ * policy and template rules, executor setting) and check for ambiguous names. Returns every problem with its path;
+ * an import with problems is refused, so a backup cannot store what the API would reject.
+ */
+export function validateBackupContent(doc: BackupDocument): BackupProblem[] {
+  const out: BackupProblem[] = [];
+  const d = doc.data;
+  if (d.settings?.deploymentExecutor && !DEPLOYMENT_EXECUTORS.includes(d.settings.deploymentExecutor)) {
+    out.push({ path: 'data.settings.deploymentExecutor', message: `must be one of ${DEPLOYMENT_EXECUTORS.join(', ')}` });
+  }
+  const vlanTags = new Set<number>();
+  d.vlans.forEach((v, i) => {
+    const base = `data.vlans.${i}`;
+    if (v.vlanTag < 1 || v.vlanTag > 4094) out.push({ path: `${base}.vlanTag`, message: 'VLAN tag must be between 1 and 4094' });
+    if (vlanTags.has(v.vlanTag)) out.push({ path: `${base}.vlanTag`, message: `VLAN ${v.vlanTag} appears more than once` });
+    vlanTags.add(v.vlanTag);
+    if (v.subnet && !(v.subnet.includes('/') && isValidCidr(v.subnet))) out.push({ path: `${base}.subnet`, message: 'subnet must be a CIDR like 10.0.10.0/24' });
+  });
+  d.tags.forEach((t, i) => {
+    if (!t.name.trim()) out.push({ path: `data.tags.${i}.name`, message: 'tag name must not be blank' });
+  });
+  for (const n of lowerDupes(d.tags.map((t) => t.name))) out.push({ path: 'data.tags', message: `tag name "${n}" appears more than once (names are compared case-insensitively)` });
+  d.hosts.forEach((h, i) => {
+    const base = `data.hosts.${i}`;
+    if (h.hostname.length > 255 || !HOSTNAME_REGEX.test(h.hostname)) out.push({ path: `${base}.hostname`, message: 'Hostname can only contain letters, numbers, dots, hyphens, and underscores' });
+    if (h.mgmtIp && !isUsableHostAddress(h.mgmtIp)) out.push({ path: `${base}.mgmtIp`, message: 'mgmtIp must be a valid IPv4 or IPv6 host address (not 0.0.0.0, :: or an IPv4-mapped IPv6 address)' });
+    if (h.firewallBackend && !FIREWALL_BACKENDS.includes(h.firewallBackend)) out.push({ path: `${base}.firewallBackend`, message: `must be one of ${FIREWALL_BACKENDS.join(', ')}` });
+    if (h.swarm?.addr && !isUsableHostAddress(h.swarm.addr)) out.push({ path: `${base}.swarm.addr`, message: 'swarm address must be a valid IPv4 or IPv6 host address' });
+    if (h.swarm && h.swarm.cluster.length > 100) out.push({ path: `${base}.swarm.cluster`, message: 'swarm name must be at most 100 characters' });
+    const names = new Set<string>();
+    h.interfaces.forEach((itf, j) => {
+      const ib = `${base}.interfaces.${j}`;
+      if (!INTERFACE_NAME_REGEX.test(itf.name)) out.push({ path: `${ib}.name`, message: 'interface name must be 1-15 characters of A-Z a-z 0-9 _ . : @ -' });
+      if (names.has(itf.name)) out.push({ path: `${ib}.name`, message: `interface "${itf.name}" appears more than once on this host` });
+      names.add(itf.name);
+      if (itf.ipAddress && !isValidCidr(itf.ipAddress)) out.push({ path: `${ib}.ipAddress`, message: 'ipAddress must be an IP address' });
+      if (itf.cidr !== null && itf.cidr !== undefined && (itf.cidr < 0 || itf.cidr > 128)) out.push({ path: `${ib}.cidr`, message: 'cidr must be between 0 and 128' });
+    });
+    if (h.interfaces.filter((x) => x.isPrimary).length > 1) out.push({ path: `${base}.interfaces`, message: 'a host can have only one primary interface' });
+  });
+  for (const n of lowerDupes(d.hosts.map((h) => h.hostname))) out.push({ path: 'data.hosts', message: `hostname "${n}" appears more than once (compared case-insensitively)` });
+  d.iotAssets.forEach((a, i) => {
+    if (!a.ipAddress) return;
+    const norm = normalizeIotAddress(a.ipAddress);
+    if (!norm) out.push({ path: `data.iotAssets.${i}.ipAddress`, message: 'ipAddress must be an IP address or CIDR' });
+    else if (isAllAddressesCidr(norm)) out.push({ path: `data.iotAssets.${i}.ipAddress`, message: 'ipAddress must not cover every address (/0)' });
+  });
+  d.policyTemplates.forEach((t, i) => {
+    zodProblems(strictScopeSchema.safeParse(t.interfaceScope), `data.policyTemplates.${i}.interfaceScope`, out);
+    t.rules.forEach((r, j) => validateRule(r, `data.policyTemplates.${i}.rules.${j}`, out));
+  });
+  d.policySets.forEach((ps, i) => {
+    const seen = new Set<number>();
+    ps.versions.forEach((v, j) => {
+      const vb = `data.policySets.${i}.versions.${j}`;
+      if (seen.has(v.versionNumber)) out.push({ path: `${vb}.versionNumber`, message: `version ${v.versionNumber} of "${ps.name}" appears more than once` });
+      seen.add(v.versionNumber);
+      zodProblems(strictScopeSchema.safeParse(v.interfaceScope), `${vb}.interfaceScope`, out);
+      v.rules.forEach((r, k) => validateRule(r, `${vb}.rules.${k}`, out));
+    });
+  });
+  // Policy sets are matched by name: two sets whose names differ only in case (or are equal) cannot be told apart.
+  for (const n of lowerDupes(d.policySets.map((ps) => ps.name))) {
+    out.push({ path: 'data.policySets', message: `policy set name "${n}" appears more than once (compared case-insensitively); rename one of them before exporting again` });
+  }
+  return out;
+}
+
+/**
+ * Rules in their stored order (orderIndex, then position in the document) with ties renumbered so every
+ * orderIndex is unique (policy_rules has a unique (policy_version_id, order_index)). The relative order never changes.
+ */
+export function renumberRuleTies<T extends { orderIndex: number }>(rules: T[]): { rules: T[]; renumbered: number } {
+  const sorted = rules.map((r, i) => ({ r, i })).sort((a, b) => a.r.orderIndex - b.r.orderIndex || a.i - b.i);
+  let last = -1;
+  let renumbered = 0;
+  const out = sorted.map(({ r }) => {
+    if (r.orderIndex > last) {
+      last = r.orderIndex;
+      return r;
+    }
+    last += 1;
+    renumbered += 1;
+    return { ...r, orderIndex: last };
+  });
+  return { rules: out, renumbered };
+}
 
 // ---------------------------------------------------------------------------------------------
 // Export
@@ -427,7 +593,7 @@ export async function buildBackup(exportedBy: string | null, db: Db = pool): Pro
         }))
     }));
 
-  // Validated through the import schema so every export is guaranteed to be importable.
+  // Parsed with the import schema so every export has the document format the import expects.
   const document: BackupDocument = backupDocumentSchema.parse({
     apiVersion: BACKUP_API_VERSION,
     kind: BACKUP_KIND,
@@ -455,6 +621,9 @@ export async function buildBackup(exportedBy: string | null, db: Db = pool): Pro
       policySets
     }
   });
+  // Content the import would refuse (duplicate policy set names, values stored before the API validated them):
+  // say so now rather than when the backup is needed.
+  for (const p of validateBackupContent(document)) warnings.push(`would be refused on import: ${p.path}: ${p.message}`);
   return { document, warnings };
 }
 
@@ -476,13 +645,48 @@ export function parseBackupDocument(raw: unknown): { document?: BackupDocument; 
   if (!parsed.success) {
     return { problems: parsed.error.issues.map((i) => ({ path: i.path.join('.') || '(root)', message: i.message })) };
   }
+  const problems = validateBackupContent(parsed.data);
+  if (problems.length > 0) return { problems };
   return { document: parsed.data, problems: [] };
 }
 
+/** The import cannot proceed without guessing (e.g. several existing policy sets match a name). Rolled back; HTTP 409. */
+export class BackupImportConflictError extends Error {
+  code = 'backup_conflict';
+  constructor(message: string) {
+    super(message);
+    this.name = 'BackupImportConflictError';
+  }
+}
+
+/** Name -> id map: exact match first, then case-insensitive (names are unique case-insensitively). */
+class NameMap {
+  private exact = new Map<string, string>();
+  private lower = new Map<string, string[]>();
+  set(name: string, id: string) {
+    this.exact.set(name, id);
+    const k = name.trim().toLowerCase();
+    this.lower.set(k, [...(this.lower.get(k) ?? []).filter((x) => x !== id), id]);
+  }
+  has(name: string) {
+    return this.get(name) !== undefined;
+  }
+  get(name: string): string | undefined {
+    const e = this.exact.get(name);
+    if (e) return e;
+    const l = this.lower.get(name.trim().toLowerCase());
+    return l && l.length === 1 ? l[0] : undefined;
+  }
+  /** Ids whose name equals this one case-insensitively. */
+  matches(name: string): string[] {
+    return this.lower.get(name.trim().toLowerCase()) ?? [];
+  }
+}
+
 class Resolver {
-  tags = new Map<string, string>();
+  tags = new NameMap();
   vlans = new Map<number, string>();
-  hosts = new Map<string, string>();
+  hosts = new NameMap();
   assets = new Map<string, string>();
   users = new Map<string, string>();
   templates = new Map<string, string>();
@@ -585,7 +789,7 @@ async function insertRules(
         r.direction,
         r.action,
         r.protocol,
-        r.ports || null,
+        r.ports ? normalizePorts(r.ports) : null,
         src.type,
         src.value,
         dst?.type ?? null,
@@ -628,7 +832,10 @@ export function importedVersionStatus(v: { versionNumber: number; status: string
  * Import a backup document. Runs in one transaction; with dryRun the transaction is rolled back
  * and the result shows what would happen.
  */
-export async function importBackup(document: BackupDocument, opts: { dryRun: boolean; actorUserId: string | null; actorUsername: string }): Promise<ImportResult> {
+export async function importBackup(
+  document: BackupDocument,
+  opts: { dryRun: boolean; actorUserId: string | null; actorUsername: string; ipAddress?: string | null }
+): Promise<ImportResult> {
   const warnings: string[] = [];
   const counts: Record<string, ImportCounts> = {};
   const client = await pool.connect();
@@ -658,8 +865,10 @@ export async function importBackup(document: BackupDocument, opts: { dryRun: boo
         count(counts, 'tags', 'skipped');
         continue;
       }
-      const { rows } = await client.query(`INSERT INTO tags (name, description, is_system) VALUES ($1,$2,$3) RETURNING id`, [t.name, t.description ?? null, t.isSystem]);
-      res.tags.set(t.name, rows[0].id);
+      // is_system is never taken from a document: system tags are created by the seed only.
+      if (t.isSystem) warnings.push(`tag "${t.name}": marked as a system tag in the backup; created as a normal tag`);
+      const { rows } = await client.query(`INSERT INTO tags (name, description, is_system) VALUES ($1,$2,false) RETURNING id`, [t.name.trim(), t.description ?? null]);
+      res.tags.set(t.name.trim(), rows[0].id);
       count(counts, 'tags', 'created');
     }
 
@@ -758,7 +967,7 @@ export async function importBackup(document: BackupDocument, opts: { dryRun: boo
           a.model ?? null,
           a.firmwareVersion ?? null,
           a.macAddress ?? null,
-          a.ipAddress ?? null,
+          a.ipAddress ? normalizeIotAddress(a.ipAddress) : null,
           vlanId(a.vlanTag, where),
           a.zone ?? null,
           a.criticality,
@@ -801,15 +1010,23 @@ export async function importBackup(document: BackupDocument, opts: { dryRun: boo
         [t.name, t.description ?? null, t.category ?? null, targetTagId, t.autoApply && !!targetTagId, t.interfaceScope.type, t.interfaceScope.roles ?? null, t.interfaceScope.names ?? null, opts.actorUserId]
       );
       res.templates.set(t.name, rows[0].id);
-      await insertRules(client, 'policy_template_rules', 'policy_template_id', rows[0].id, t.rules, res, warnings, where);
+      const tRules = renumberRuleTies(t.rules);
+      if (tRules.renumbered) warnings.push(`${where}: ${tRules.renumbered} rule(s) shared an orderIndex and were renumbered (order unchanged)`);
+      await insertRules(client, 'policy_template_rules', 'policy_template_id', rows[0].id, tRules.rules, res, warnings, where);
       count(counts, 'policyTemplates', 'created');
     }
 
     // Policy sets, versions and rules
-    const existingSets = new Map<string, string>((await client.query(`SELECT id, name FROM policy_sets`)).rows.map((r: any) => [r.name, r.id]));
+    const existingSets = new NameMap();
+    for (const r of (await client.query(`SELECT id, name FROM policy_sets`)).rows) existingSets.set(r.name, r.id);
     for (const s of d.policySets) {
       const where = `policy set "${s.name}"`;
       let setId = existingSets.get(s.name) ?? null;
+      if (!setId && existingSets.matches(s.name).length > 1) {
+        throw new BackupImportConflictError(
+          `${where}: ${existingSets.matches(s.name).length} existing policy sets have this name (compared case-insensitively); rename them so each name is unique, then import again`
+        );
+      }
       let existingVersions = new Set<number>();
       if (setId) {
         count(counts, 'policySets', 'skipped');
@@ -888,7 +1105,24 @@ export async function importBackup(document: BackupDocument, opts: { dryRun: boo
             v.sourceTemplate ? (res.templates.get(v.sourceTemplate) ?? null) : null
           ]
         );
-        const inserted = await insertRules(client, 'policy_rules', 'policy_version_id', rows[0].id, v.rules, res, warnings, vWhere);
+        const versionId = rows[0].id;
+        const vRules = renumberRuleTies(v.rules);
+        if (vRules.renumbered) warnings.push(`${vWhere}: ${vRules.renumbered} rule(s) shared an orderIndex and were renumbered (order unchanged)`);
+        const inserted = await insertRules(client, 'policy_rules', 'policy_version_id', versionId, vRules.rules, res, warnings, vWhere);
+        // High risk is computed from the imported rules (like at submit), never taken from the document alone.
+        let highRisk = true;
+        try {
+          highRisk = await isPolicyVersionHighRisk({ policyVersionId: versionId, db: client });
+        } catch (e: any) {
+          warnings.push(`${vWhere}: high-risk check failed (${e?.message ?? e}); marked as high risk`);
+        }
+        if (highRisk !== v.isHighRisk) {
+          await client.query(`UPDATE policy_versions SET is_high_risk = $2 WHERE id = $1`, [versionId, highRisk]);
+          if (highRisk) warnings.push(`${vWhere}: classified as high risk from its rules`);
+        }
+        // The importer brought this content in: for separation of duties they count as an editor of versions
+        // that can still be submitted and approved.
+        if (imp.status === 'DRAFT' || imp.status === 'REJECTED') await recordPolicyVersionEditor(client, versionId, opts.actorUserId);
         counts.policyRules ??= { created: 0, skipped: 0 };
         counts.policyRules.created += inserted;
         counts.policyRules.skipped += v.rules.length - inserted;
@@ -905,6 +1139,8 @@ export async function importBackup(document: BackupDocument, opts: { dryRun: boo
         warnings.push(`management VLAN already set here; the backup's VLAN ${settings.managementVlanTag} was not applied`);
       } else if (!id) {
         warnings.push(`management VLAN ${settings.managementVlanTag} does not exist; setting not applied`);
+      } else if (isAllAddressesCidr((await client.query(`SELECT subnet FROM vlans WHERE id = $1`, [id])).rows[0]?.subnet ?? null)) {
+        warnings.push(`management VLAN ${settings.managementVlanTag} covers every address (/0); setting not applied`);
       } else {
         await client.query(
           `INSERT INTO system_settings (key, value, description) VALUES ('management_vlan_id', $1, 'Management VLAN for baseline SSH access')
@@ -930,9 +1166,9 @@ export async function importBackup(document: BackupDocument, opts: { dryRun: boo
 
     if (!opts.dryRun) {
       await client.query(
-        `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-         VALUES ($1, 'BACKUP_IMPORT', 'backup', uuid_generate_v4(), $2)`,
-        [opts.actorUserId, JSON.stringify({ by: opts.actorUsername, exportedAt: document.exportedAt ?? null, counts, warnings: warnings.length })]
+        `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, ip_address, metadata)
+         VALUES ($1, 'BACKUP_IMPORT', 'backup', uuid_generate_v4(), $2, $3)`,
+        [opts.actorUserId, opts.ipAddress ?? null, JSON.stringify({ by: opts.actorUsername, exportedAt: document.exportedAt ?? null, counts, warnings: warnings.length })]
       );
       await client.query('COMMIT');
     } else {

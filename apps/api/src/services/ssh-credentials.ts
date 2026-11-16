@@ -95,6 +95,31 @@ export const EFFECTIVE_CREDENTIAL_LATERAL = `
    ORDER BY x.rank, rc.priority DESC, rc.created_at DESC, rc.id
    LIMIT 1`;
 
+/**
+ * The subset of `ids` that an SSH credential is scoped to (scope_type TAG or VLAN). Tags and VLANs like these
+ * decide which credential (login / sudo password, key) is sent to a host, so assigning or removing them on
+ * hosts is admin-only (E-05).
+ */
+export async function credentialScopedIds(
+  kind: 'TAG' | 'VLAN',
+  ids: Array<string | null | undefined>,
+  db: { query: (sql: string, params?: any[]) => Promise<{ rows: any[] }> } = pool
+): Promise<Set<string>> {
+  const list = [...new Set(ids.filter(Boolean).map(String))];
+  if (list.length === 0) return new Set();
+  const { rows } = await db.query(
+    `SELECT DISTINCT scope_id::text AS id FROM ssh_credentials WHERE scope_type = $1 AND scope_id = ANY($2::uuid[])`,
+    [kind, list]
+  );
+  return new Set(rows.map((r: any) => String(r.id)));
+}
+
+export const CREDENTIAL_SCOPE_CHANGE_FORBIDDEN = {
+  error: 'credential_scope_change_requires_admin',
+  message:
+    'Only admins can assign or remove a tag or VLAN that an SSH credential is scoped to: it decides which credential (and password) is sent to the host.'
+} as const;
+
 /** Non-secret summary of the credential a host would use (safe for every role). */
 export type EffectiveCredential = {
   id: string;

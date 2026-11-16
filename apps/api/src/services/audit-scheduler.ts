@@ -4,11 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { firewallBackend } from '@segmentra/compiler';
 
-import { restoreAuditSession, retrieveAuditLogs, type AuditSshHost } from '@segmentra/executor';
+import {
+  cleanupAuditSessionArtifacts, resolveAutoBackend, restoreAuditSession, retrieveAuditLogs, type AuditLogSource, type AuditSshHost
+} from '@segmentra/executor';
 
 import { HOST_LOCK_TIMEOUT_MS, acquireHostLock, deploymentSucceededSince, tryAcquireHostLock, type HostLockRelease } from './host-lock.js';
 import { pool } from '../db/pool.js';
-import { groupCommunicationFlows, parseFirewallLogs } from './log-parser.js';
+import { createAuditEvent } from './audit.js';
+import { SESSION_LOG_LIMITS, aggregateFirewallLogFile, type AggregatedSessionLog } from './log-parser.js';
 import { sendNotification } from './notifications.js';
 import { getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential } from './ssh-credentials.js';
 
@@ -42,12 +45,146 @@ export function auditRestoreLeaseMs(lockTimeoutMs = HOST_LOCK_TIMEOUT_MS, sshCom
   return lockTimeoutMs + 4 * sshCommandTimeoutMs + 5 * 60 * 1000;
 }
 const LEASE_MS = auditRestoreLeaseMs();
-const MAX_BACKOFF_MINUTES = 60;
-const NOTIFY_AFTER_ATTEMPTS = 3;
+export const MAX_BACKOFF_MINUTES = 60;
+export const NOTIFY_AFTER_ATTEMPTS = 3;
 const STALE_PENDING_MINUTES = 15;
 
+/** Minutes until the next restore attempt after `attempts` failures (2, 4, 8, ... capped at 60). Shared by both session kinds. */
+export function restoreBackoffMinutes(attempts: number): number {
+  return Math.min(2 ** Math.min(Math.max(1, attempts), 6), MAX_BACKOFF_MINUTES);
+}
+
+/** Restore failures that are notified: the third, then every tenth (both session kinds). */
+export function shouldNotifyRestoreFailure(attempts: number): boolean {
+  return attempts === NOTIFY_AFTER_ATTEMPTS || (attempts > NOTIFY_AFTER_ATTEMPTS && attempts % 10 === 0);
+}
+
+/** Audit event written by the background jobs (no user): never fails the caller. */
+export async function systemAudit(action: string, entityType: string, entityId: string, metadata: Record<string, unknown>): Promise<void> {
+  try {
+    await createAuditEvent({ actorUserId: null, action, entityType, entityId, metadata: { ...metadata, actor: 'system' } });
+  } catch (e: any) {
+    // eslint-disable-next-line no-console
+    console.error(`[Audit] Could not record ${action} for ${entityType} ${entityId}:`, e?.message ?? e);
+  }
+}
+
+/**
+ * Log-only (learning / policy test) sessions switch enforcement off on the hosts, so every start is notified (product
+ * decision: operators may start them, but not silently). Fire and forget.
+ */
+export function notifySessionStarted(info: { kind: 'learning' | 'policy_test'; hosts: string[]; durationMinutes: number; startedBy: string | null; sessionIds: string[]; policy?: string }): void {
+  if (info.hosts.length === 0) return;
+  const what = info.kind === 'learning' ? 'Firewall learning' : 'Policy test';
+  void sendNotification({
+    eventType: 'FIREWALL_SESSION_STARTED',
+    subject: `${what} started on ${info.hosts.length} host${info.hosts.length === 1 ? '' : 's'} (log-only, enforcement off for ${info.durationMinutes} min)`,
+    body: {
+      kind: info.kind,
+      hostCount: info.hosts.length,
+      hosts: info.hosts.slice(0, 100),
+      durationMinutes: info.durationMinutes,
+      startedBy: info.startedBy,
+      sessionIds: info.sessionIds.slice(0, 100),
+      ...(info.policy ? { policy: info.policy } : {}),
+      impact: 'The hosts run a log-only policy: traffic is logged and accepted until the session ends and the original rules are restored'
+    }
+  }).catch((e) => {
+    // eslint-disable-next-line no-console
+    console.error('[Sessions] Failed to send session-start notification:', e);
+  });
+}
+
+/**
+ * Resolve the firewall backend of a host set to `auto` (or unset) before a session (G-14), the way readiness and
+ * deployments do: detect it over SSH and persist it while the host is still `auto`. Throws when it cannot be detected;
+ * a session must never guess (the compiler would treat `auto` as nftables).
+ */
+export async function resolveSessionBackend(
+  host: { id: string; hostname: string; mgmt_ip: unknown; ssh_port?: number | null; firewall_backend?: string | null },
+  cred: MaterializedSshCredential
+): Promise<string> {
+  const current = host.firewall_backend ?? '';
+  if (['iptables', 'nftables', 'firewalld', 'ufw'].includes(current)) return current;
+  const ip = host.mgmt_ip ? String(host.mgmt_ip).split('/')[0] : '';
+  if (!ip) throw new Error(`host ${host.hostname} has no management IP`);
+  const target = { hostname: host.hostname, ip, port: Number(host.ssh_port) || 22, ...sshAuthFields(cred) };
+  let detected: string | null = null;
+  let why = '';
+  try {
+    // Same detection as deployments and readiness (executor's resolveAutoBackend).
+    detected = await resolveAutoBackend({ ...target, backend: 'auto' });
+  } catch (e: any) {
+    if (e?.message === 'missing_ssh_credential') throw e;
+    why = e?.message ? `: ${e.message}` : '';
+  }
+  if (!detected || !['iptables', 'nftables', 'firewalld', 'ufw'].includes(detected)) {
+    throw new Error(`Cannot detect the firewall backend of ${host.hostname} (it is set to auto)${why}. Run Check Readiness or choose the backend in Inventory before starting a session.`);
+  }
+  await pool.query(
+    `UPDATE hosts SET firewall_backend = $1, updated_at = now() WHERE id = $2 AND (firewall_backend IS NULL OR firewall_backend = 'auto')`,
+    [detected, host.id]
+  );
+  host.firewall_backend = detected;
+  return detected;
+}
+
+/**
+ * After a deployment replaced a session's rules the backup is not put back, but the session's rsyslog drop-in and
+ * policy file must still go (G-12), or kernel lines keep being diverted into the old session file. Best effort;
+ * returns a warning text on failure.
+ */
+export async function cleanupSessionArtifacts(host: AuditSshHost, session: { log_file_path?: string | null }): Promise<string | null> {
+  try {
+    const r = await cleanupAuditSessionArtifacts(host, session.log_file_path ? { logFilePath: session.log_file_path } : {});
+    if (!r.success) return `cleanup of the session files failed: ${String(r.stderr || r.stdout || '').trim().slice(0, 300)}`;
+    return null;
+  } catch (e: any) {
+    return `cleanup of the session files failed: ${e?.message ?? String(e)}`;
+  }
+}
+
+export type CollectedSessionLog = { log: AggregatedSessionLog; logSource?: AuditLogSource; warning?: string };
+
+const emptyLog = (): AggregatedSessionLog => ({
+  entries: [], entryCount: 0, flows: [], flowCount: 0, flowsTruncated: false, droppedFlowEntries: 0, lineCount: 0, bytesRead: 0, sampleLines: [], truncated: false
+});
+
+/**
+ * Download a session's log file and aggregate it into flows with bounded memory (G-01): the file goes to a private
+ * temporary directory, is streamed through the parser (at most SESSION_LOG_LIMITS.maxBytes) and deleted. Never throws:
+ * a retrieval or parse problem is returned as `warning`, so a restored session can still be closed.
+ */
+export async function collectSessionLog(host: AuditSshHost, remoteLogPath: string, tag: string): Promise<CollectedSessionLog> {
+  let dir: string | null = null;
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), `segmentra-${tag}-`));
+    const localLogPath = path.join(dir, 'session.log');
+    // The download is capped on the host (whole lines); the host's copy is removed only once the session is over
+    // (remove 'auto': a peek during a running test keeps it).
+    const retrieved = await retrieveAuditLogs(host, remoteLogPath, localLogPath, { maxBytes: SESSION_LOG_LIMITS.maxBytes, remove: 'auto' });
+    const downloadTruncated = Boolean(retrieved.truncated);
+    if (!retrieved.success || !fs.existsSync(localLogPath)) {
+      const why = (retrieved.stderr || retrieved.stdout || `exit code ${retrieved.exitCode}`).trim().split('\n').slice(-3).join(' ').slice(0, 500);
+      return { log: emptyLog(), logSource: retrieved.logSource, warning: `The session log could not be retrieved: ${why}` };
+    }
+    const log = await aggregateFirewallLogFile(localLogPath);
+    if (downloadTruncated) log.truncated = true;
+    const notes: string[] = [];
+    if (log.truncated) notes.push(`the log was larger than ${Math.round(SESSION_LOG_LIMITS.maxBytes / 1024 / 1024)} MB; only its beginning was analysed`);
+    if (log.flowsTruncated) notes.push(`more than ${SESSION_LOG_LIMITS.maxFlows} distinct flows; ${log.droppedFlowEntries} entries of further flows were only counted`);
+    return { log, logSource: retrieved.logSource, ...(notes.length ? { warning: `Log capped: ${notes.join('; ')}` } : {}) };
+  } catch (e: any) {
+    return { log: emptyLog(), warning: `The session log could not be collected: ${e?.message ?? String(e)}` };
+  } finally {
+    if (dir) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
 export type RestoreOutcome =
-  | { success: true; flows: unknown[]; entryCount: number }
+  | { success: true; flows: unknown[]; entryCount: number; restoreSkipped?: boolean; logWarning?: string }
   | { success: false; error: string; attempts: number; nextAttemptAt: string | null };
 
 export function buildAuditHost(
@@ -84,7 +221,7 @@ function safeJson(s: string): any {
  */
 async function recordRestoreFailure(session: any, error: string, leaseToken: string | null): Promise<{ attempts: number; nextAttemptAt: string }> {
   const attempts = restoreState(session).attempts + 1;
-  const backoffMinutes = Math.min(2 ** Math.min(attempts, 6), MAX_BACKOFF_MINUTES);
+  const backoffMinutes = restoreBackoffMinutes(attempts);
   const nextAttemptAt = new Date(Date.now() + backoffMinutes * 60_000);
 
   await pool.query(
@@ -113,11 +250,12 @@ async function recordRestoreFailure(session: any, error: string, leaseToken: str
     `[Audit] Restore of session ${session.id} (${session.hostname}) failed (attempt ${attempts}); retrying at ${nextAttemptAt.toISOString()}: ${error}`
   );
 
-  if (attempts === NOTIFY_AFTER_ATTEMPTS || (attempts > NOTIFY_AFTER_ATTEMPTS && attempts % 10 === 0)) {
+  if (shouldNotifyRestoreFailure(attempts)) {
     void sendNotification({
       eventType: 'AUDIT_RESTORE_FAILED',
       subject: `Firewall audit restore failing on ${session.hostname} (${attempts} attempts)`,
       body: {
+        kind: 'learning',
         host: session.hostname,
         sessionId: session.id,
         attempts,
@@ -176,8 +314,12 @@ async function releaseLease(sessionId: string, token: string): Promise<void> {
 
 const entryCount = (logData: any): number => {
   const ld = typeof logData === 'string' ? safeJson(logData) : logData;
+  if (typeof ld?.entryCount === 'number') return ld.entryCount;
   return Array.isArray(ld?.entries) ? ld.entries.length : 0;
 };
+
+/** Keys of a stored session log written by collection (the rest of log_data is bookkeeping). */
+const LOG_KEYS = ['entries', 'entryCount', 'flows', 'flowCount', 'flowsTruncated', 'droppedFlowEntries', 'lineCount', 'bytesRead', 'sampleLines', 'truncated', 'log_source', 'logWarning'];
 
 /**
  * The log_data written when a restore succeeds. Logs already stored with more entries than this run collected (an
@@ -185,16 +327,19 @@ const entryCount = (logData: any): number => {
  */
 export function finalAuditLogData(
   existing: any,
-  collected: { entries: unknown[]; flows: unknown[] },
+  collected: { entries: unknown[]; flows: unknown[]; [k: string]: unknown },
   extra: Record<string, unknown> = {}
 ): Record<string, unknown> {
   const prev = typeof existing === 'string' ? safeJson(existing) : existing;
-  const keepPrevious = entryCount(prev) > collected.entries.length;
-  return {
-    entries: keepPrevious ? prev.entries : collected.entries,
-    flows: keepPrevious ? (Array.isArray(prev.flows) ? prev.flows : []) : collected.flows,
-    ...extra
-  };
+  const keepPrevious = entryCount(prev) > entryCount(collected);
+  const base: Record<string, unknown> = keepPrevious
+    ? Object.fromEntries(LOG_KEYS.filter((k) => prev[k] !== undefined).map((k) => [k, prev[k]]))
+    : { ...collected };
+  if (keepPrevious) {
+    base.entries = Array.isArray(prev.entries) ? prev.entries : [];
+    base.flows = Array.isArray(prev.flows) ? prev.flows : [];
+  }
+  return { ...base, ...extra };
 }
 
 /**
@@ -260,34 +405,28 @@ export async function restoreAuditSessionById(
       }
     }
 
-    let logContent = '';
+    // Rules are restored (or a deployment replaced them): from here on the session is closed whatever happens to its
+    // logs. A retrieval or parse problem becomes a warning on the session, never a failed restore (G-01).
+    const cleanupWarning = replacedByDeployment ? await cleanupSessionArtifacts(host, session) : null;
+    let collected: CollectedSessionLog | null = null;
     if (opts.collectLogs && session.log_file_path) {
-      const localLogPath = path.join(os.tmpdir(), `audit_log_${session.id}_${Date.now()}.log`);
-      try {
-        const retrieveResult = await retrieveAuditLogs(host, session.log_file_path, localLogPath);
-        if (retrieveResult.success && fs.existsSync(localLogPath)) {
-          logContent = fs.readFileSync(localLogPath, 'utf8');
-        }
-      } catch (e: any) {
-        // Rules are restored; log retrieval failure must not undo that.
+      collected = await collectSessionLog(host, session.log_file_path, `audit-${session.id}`);
+      if (collected.warning) {
         // eslint-disable-next-line no-console
-        console.error(`[Audit] Could not retrieve logs for session ${session.id}:`, e?.message);
-      } finally {
-        try {
-          if (fs.existsSync(localLogPath)) fs.unlinkSync(localLogPath);
-        } catch {
-          // ignore
-        }
+        console.error(`[Audit] Logs of session ${session.id} (${session.hostname}): ${collected.warning}`);
       }
     }
-
-    const parsedEntries = parseFirewallLogs(logContent);
-    const flows = groupCommunicationFlows(parsedEntries);
     const prev = restoreState(session);
-    const logData = finalAuditLogData(session.log_data, { entries: parsedEntries, flows }, {
-      ...(replacedByDeployment ? { restoreSkipped: 'A deployment succeeded on this host after the session started and replaced the audit rules; the original rules were not restored over it.' } : {}),
-      ...(prev.attempts > 0 ? { restore: { attempts: prev.attempts + 1, succeededAt: new Date().toISOString() } } : {})
-    });
+    const warnings = [collected?.warning, cleanupWarning].filter((w): w is string => !!w);
+    const logData = finalAuditLogData(
+      session.log_data,
+      collected ? { ...collected.log, ...(collected.logSource ? { log_source: collected.logSource } : {}) } : { entries: [], flows: [] },
+      {
+        ...(replacedByDeployment ? { restoreSkipped: 'Restore skipped: a deployment succeeded on this host after the session started and replaced the audit rules; the original rules were not restored over it.' } : {}),
+        ...(prev.attempts > 0 ? { restore: { attempts: prev.attempts + 1, succeededAt: new Date().toISOString() } } : {}),
+        ...(warnings.length ? { logWarning: warnings.join('; ') } : {})
+      }
+    );
 
     // Still under the host lock and conditional on the claim: a session another run finished is never written again.
     const written = await pool.query(
@@ -300,7 +439,13 @@ export async function restoreAuditSessionById(
     if (!written.rows[0]) return null;
 
     const storedFlows = logData.flows as unknown[];
-    return { success: true, flows: storedFlows, entryCount: (logData.entries as unknown[]).length };
+    return {
+      success: true,
+      flows: storedFlows,
+      entryCount: entryCount(logData),
+      restoreSkipped: replacedByDeployment,
+      ...(warnings.length ? { logWarning: warnings.join('; ') } : {})
+    };
   } catch (e: any) {
     const error = e?.message ?? String(e);
     const f = await recordRestoreFailure(session, error, token);
@@ -330,33 +475,86 @@ export async function processExpiredAuditSessions(): Promise<void> {
 
 async function processExpiredAuditSessionsOnce(): Promise<void> {
   // Sessions that never got a backup and were abandoned mid-start changed nothing: mark FAILED.
-  await pool.query(
-    `UPDATE firewall_audit_sessions
+  const abandoned = await pool.query(
+    `UPDATE firewall_audit_sessions fas
         SET status = 'FAILED',
             log_data = COALESCE(log_data, '{}'::jsonb) || '{"error":"audit start did not complete"}'::jsonb
-      WHERE status = 'PENDING' AND backup_path IS NULL
-        AND started_at < now() - ($1::int * interval '1 minute')`,
+       FROM hosts h
+      WHERE h.id = fas.host_id AND fas.status = 'PENDING' AND fas.backup_path IS NULL
+        AND fas.started_at < now() - ($1::int * interval '1 minute')
+      RETURNING fas.id, h.hostname`,
     [STALE_PENDING_MINUTES]
   );
+  for (const r of abandoned.rows) {
+    await systemAudit('FIREWALL_LEARNING_INTERRUPTED_RECOVERY', 'firewall_audit_session', r.id, {
+      hostname: r.hostname, outcome: 'failed_no_changes', message: 'start did not complete before the host was changed; marked FAILED'
+    });
+  }
 
   const { rows } = await pool.query(
-    `SELECT id FROM firewall_audit_sessions
-      WHERE ((status = 'RUNNING' AND scheduled_restore_at <= now())
-             OR (status = 'PENDING' AND backup_path IS NOT NULL
-                 AND started_at < now() - ($1::int * interval '1 minute')))
-        AND (restore_lease_until IS NULL OR restore_lease_until <= now())
-      ORDER BY scheduled_restore_at ASC`,
+    `SELECT fas.id, fas.status, h.hostname FROM firewall_audit_sessions fas JOIN hosts h ON h.id = fas.host_id
+      WHERE ((fas.status = 'RUNNING' AND fas.scheduled_restore_at <= now())
+             OR (fas.status = 'PENDING' AND fas.backup_path IS NOT NULL
+                 AND fas.started_at < now() - ($1::int * interval '1 minute')))
+        AND (fas.restore_lease_until IS NULL OR fas.restore_lease_until <= now())
+      ORDER BY fas.scheduled_restore_at ASC`,
     [STALE_PENDING_MINUTES]
   );
 
   for (const row of rows) {
     try {
       // Hosts whose lock is taken (a deployment, a manual restore) are skipped and retried on the next pass.
-      await restoreAuditSessionById(row.id, { finalStatus: 'COMPLETED', collectLogs: true, onlyIfDue: true, lockMode: 'try' });
+      const outcome = await restoreAuditSessionById(row.id, { finalStatus: 'COMPLETED', collectLogs: true, onlyIfDue: true, lockMode: 'try' });
+      if (!outcome) continue;
+      const interrupted = row.status === 'PENDING';
+      // System audit trail of when enforcement came back (or did not): G-02.
+      await systemAudit(
+        outcome.success
+          ? (interrupted ? 'FIREWALL_LEARNING_INTERRUPTED_RECOVERY' : 'FIREWALL_LEARNING_AUTO_RESTORE')
+          : 'FIREWALL_LEARNING_RESTORE_FAILED',
+        'firewall_audit_session',
+        row.id,
+        outcome.success
+          ? { hostname: row.hostname, automatic: true, interruptedStart: interrupted, entryCount: outcome.entryCount, restoreSkipped: !!outcome.restoreSkipped, ...(outcome.logWarning ? { logWarning: outcome.logWarning } : {}) }
+          : { hostname: row.hostname, automatic: true, interruptedStart: interrupted, error: outcome.error.slice(0, 1000), attempts: outcome.attempts, nextAttemptAt: outcome.nextAttemptAt }
+      );
     } catch (error: any) {
       // Unexpected (e.g. DB) error: leave the session RUNNING so the next tick retries.
       // eslint-disable-next-line no-console
       console.error(`[Audit Scheduler] Error restoring session ${row.id}:`, error?.message ?? error);
     }
   }
+}
+
+/**
+ * Startup (G-07): a restore lease left by a process that died would keep its session log-only until the lease runs out
+ * (up to ~55 min). A lease whose host lock is free right now belongs to no running restore (every restore holds the host
+ * lock until it has written its result), so it is cleared and the session is due again at once. A lease whose host lock
+ * is taken may be a live restore (of this or another instance) and is left alone. Returns the number cleared.
+ */
+export async function clearStaleAuditRestoreLeases(): Promise<number> {
+  const { rows } = await pool.query(
+    `SELECT id, host_id, restore_lease_token FROM firewall_audit_sessions
+      WHERE restore_lease_token IS NOT NULL AND status IN ('PENDING', 'RUNNING')`
+  );
+  let cleared = 0;
+  for (const r of rows) {
+    const release = await tryAcquireHostLock(r.host_id).catch(() => null);
+    if (!release) continue;
+    try {
+      const res = await pool.query(
+        `UPDATE firewall_audit_sessions SET restore_lease_token = NULL, restore_lease_until = NULL
+          WHERE id = $1 AND restore_lease_token = $2`,
+        [r.id, r.restore_lease_token]
+      );
+      cleared += res.rowCount ?? 0;
+    } finally {
+      await release();
+    }
+  }
+  if (cleared > 0) {
+    // eslint-disable-next-line no-console
+    console.log(`[Audit] Cleared ${cleared} stale restore lease(s) left by a previous process`);
+  }
+  return cleared;
 }

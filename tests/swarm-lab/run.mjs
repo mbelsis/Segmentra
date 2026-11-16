@@ -221,11 +221,12 @@ async function main() {
     expectAll('enforcement off: client51 reaches 8090 (INPUT rules cannot restrict published ports)', 'segswarm-client51', 8090, true);
     for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: op, body: { dockerPublishedPorts: true } });
 
-    for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: op, body: { swarmCluster: null } });
+    // Swarm settings are admin-only (they open the Swarm ports to the node address on the other nodes)
+    for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: admin, body: { swarmCluster: null } });
     check('deployment WITHOUT the Swarm profile succeeded', (await deploy(v2.id)) === 'SUCCEEDED');
     await sleep(20);
     check('without the Swarm profile the overlay breaks (fewer than 9/9)', overlayOk() < 9, `ok ${overlayOk()}/9`);
-    for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: op, body: { swarmCluster: `lab-${suffix}`, swarmRole: h.i === 1 ? 'manager' : 'worker', swarmAddr: h.ip } });
+    for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: admin, body: { swarmCluster: `lab-${suffix}`, swarmRole: h.i === 1 ? 'manager' : 'worker', swarmAddr: h.ip } });
     check('re-enabling the Swarm profile and redeploying heals the overlay', (await deploy(v2.id)) === 'SUCCEEDED');
     await sleep(15);
     check('overlay works again (9/9)', overlayOk() === 9);

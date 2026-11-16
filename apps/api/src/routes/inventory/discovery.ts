@@ -5,9 +5,12 @@ import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { createAuditEvent } from '../../services/audit.js';
 import {
+  assertApprovedNetworks,
   DiscoveryAlreadyRunningError,
+  DiscoveryTargetsChangedError,
   MAX_ADDRESSES_PER_RUN,
   resolveTargets,
+  snapshotVlanSubnets,
   startDiscoveryRun,
   type DiscoveryTargetInput
 } from '../../services/discovery.js';
@@ -87,13 +90,19 @@ async function validateTargetsOr400(targets: DiscoveryTargetInput[], res: any): 
   return { uniqueAddressCount };
 }
 
+/**
+ * Replace the target sets. Each stores the subnets its VLANs have NOW (the admin approves them by saving): a run is
+ * refused while a VLAN's subnet differs from this snapshot (VLAN subnets are operator-editable).
+ */
 async function writeTargets(client: any, profileId: string, targets: DiscoveryTargetInput[]) {
   await client.query(`DELETE FROM discovery_targets WHERE profile_id = $1`, [profileId]);
   for (const [i, t] of targets.entries()) {
+    const vlanIds = [...new Set(t.vlanIds)];
+    const approved = await snapshotVlanSubnets(client, vlanIds);
     await client.query(
-      `INSERT INTO discovery_targets (profile_id, position, ssh_credential_id, ssh_port, cidrs, vlan_ids)
-       VALUES ($1, $2, $3, $4, $5::text[], $6::uuid[])`,
-      [profileId, i, t.sshCredentialId, t.sshPort, t.cidrs.map((c) => c.trim()), [...new Set(t.vlanIds)]]
+      `INSERT INTO discovery_targets (profile_id, position, ssh_credential_id, ssh_port, cidrs, vlan_ids, approved_vlan_subnets)
+       VALUES ($1, $2, $3, $4, $5::text[], $6::uuid[], $7::jsonb)`,
+      [profileId, i, t.sshCredentialId, t.sshPort, t.cidrs.map((c) => c.trim()), vlanIds, JSON.stringify(approved)]
     );
   }
 }
@@ -211,6 +220,20 @@ discoveryRouter.post('/profiles/:id/run', requireRole('operator', 'admin'), asyn
   if (!uuid.safeParse(req.params.id).success) return res.status(404).json({ error: 'not_found' });
   const { rows } = await pool.query(`SELECT id, name FROM discovery_profiles WHERE id = $1`, [req.params.id]);
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  try {
+    await assertApprovedNetworks(req.params.id);
+  } catch (e) {
+    if (!(e instanceof DiscoveryTargetsChangedError)) throw e;
+    await createAuditEvent({
+      actorUserId: req.auth!.userId,
+      action: 'DISCOVERY_RUN_REFUSED',
+      entityType: 'discovery_profile',
+      entityId: req.params.id,
+      ipAddress: req.ip,
+      metadata: { profileName: rows[0].name, trigger: 'manual', reason: 'targets_changed', details: e.details }
+    });
+    return res.status(409).json({ error: 'discovery_targets_changed', message: e.message, details: e.details });
+  }
   try {
     const { runId } = await startDiscoveryRun(req.params.id, 'manual', req.auth!.userId);
     await createAuditEvent({

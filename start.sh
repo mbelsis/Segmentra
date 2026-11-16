@@ -141,6 +141,11 @@ elif [[ -z "${JWT_SECRET:-}" ]]; then
   JWT_SECRET="$(cat .dev-jwt-secret)"
   export JWT_SECRET
 fi
+# Development only: the demo lab's sample SIEM and local webhook listeners run on 127.0.0.1, which the API refuses
+# as a notification/SIEM target unless SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true. Never set for production.
+if [[ "$MODE" != "prod" && "${NODE_ENV:-}" != "production" && -z "${SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS:-}" ]]; then
+  export SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true
+fi
 export PORT="${PORT:-8080}"
 export BUNDLES_DIR="${BUNDLES_DIR:-./data/bundles}"
 export ANSIBLE_RUNNER_CONTAINER="${ANSIBLE_RUNNER_CONTAINER:-segmentra-ansible-runner}"

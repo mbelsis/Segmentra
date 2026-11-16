@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -24,6 +25,8 @@ import { getSshCredentialForHost, loadSshCredential, materializeSshCredential, s
 import { checkDeploymentSafety } from '../services/safety-check.js';
 import { isPolicyVersionHighRisk } from '../services/high-risk.js';
 import { notifyDeploymentEvent } from '../services/notifications.js';
+import { getManagementVlanCidrs, isManagementVlanError } from '../services/management-vlan.js';
+import { claimOwnership, isOwnedElsewhere, isPrimaryInstance, releaseOwnership } from '../services/instance-lock.js';
 
 export const deploymentsRouter = Router();
 deploymentsRouter.use(requireAuth);
@@ -80,23 +83,53 @@ async function markVersionDeployed(client: { query: (text: string, params?: any[
   );
 }
 
-/** Fail a deployment that could not be (fully) started. Never overwrites CANCELLED/PAUSED. */
-async function failDeployment(deploymentId: string, message: string) {
+/**
+ * Fail a deployment that could not be (fully) started. Never overwrites CANCELLED/PAUSED (only `fromStatuses`, default
+ * RUNNING/QUEUED). The deployment that actually moved is audited (DEPLOYMENT_FINISHED, result FAILED; system actor
+ * unless `actorUserId` is given) and notified.
+ */
+async function failDeployment(
+  deploymentId: string,
+  message: string,
+  opts: { fromStatuses?: string[]; actorUserId?: string | null; reason?: string; hostMessage?: string } = {}
+) {
   const upd = await pool.query(
     `UPDATE deployments SET status='FAILED', finished_at=now(), progress=$2
-     WHERE id=$1 AND status IN ('RUNNING', 'QUEUED')
-     RETURNING id`,
-    [deploymentId, JSON.stringify({ phase: 'failed', error: message })]
+     WHERE id=$1 AND status = ANY($3::text[])
+     RETURNING id, created_at, started_at, mode`,
+    [deploymentId, JSON.stringify({ phase: 'failed', error: message }), opts.fromStatuses ?? ['RUNNING', 'QUEUED']]
   );
   await pool.query(
     `UPDATE deployment_hosts SET status='FAILED', finished_at=now(), message=$2
-     WHERE deployment_id=$1 AND status IN ('RUNNING', 'PENDING')`,
-    [deploymentId, truncateMessage(message)]
+     WHERE deployment_id=$1
+       AND (status = 'RUNNING' OR (status = 'PENDING' AND EXISTS (SELECT 1 FROM deployments WHERE id=$1 AND status='FAILED')))`,
+    [deploymentId, truncateMessage(opts.hostMessage ?? message)]
   );
-  if (upd.rows[0]) notifyDeploymentEvent('DEPLOYMENT_FAILED', deploymentId, { error: truncateMessage(message) });
+  if (!upd.rows[0]) return;
+  try {
+    await createAuditEvent({
+      actorUserId: opts.actorUserId ?? null,
+      action: 'DEPLOYMENT_FINISHED',
+      entityType: 'DEPLOYMENT',
+      entityId: deploymentId,
+      metadata: {
+        result: 'FAILED',
+        error: truncateMessage(message),
+        reason: opts.reason ?? 'start_failed',
+        deploymentMode: upd.rows[0].mode,
+        createdAt: upd.rows[0].created_at,
+        startedAt: upd.rows[0].started_at,
+        finishedAt: new Date().toISOString()
+      }
+    });
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error(`[deployments] could not audit the failure of deployment ${deploymentId}:`, (e as Error)?.message ?? e);
+  }
+  notifyDeploymentEvent('DEPLOYMENT_FAILED', deploymentId, { error: truncateMessage(message), ...(opts.reason ? { reason: opts.reason } : {}) });
   // An automatic expiry REVERT that failed to start (e.g. host lock timeout) must not leave the expired deployment's
   // hosts REVERT_QUEUED forever.
-  if (upd.rows[0]) await recordRevertOutcome(deploymentId);
+  await recordRevertOutcome(deploymentId);
 }
 
 /**
@@ -271,8 +304,25 @@ async function finalizeDeployment(
  * outcome. So this only catches hosts left behind by another (crashed) process.
  */
 export async function checkAndTimeoutStaleHosts() {
+  // Only the primary instance times hosts out, and never those of a run another live process owns (instance-lock.ts).
+  if (!isPrimaryInstance()) return 0;
   const timeoutThreshold = new Date(Date.now() - HOST_DEPLOYMENT_TIMEOUT_MS);
   const minutes = Math.round(HOST_DEPLOYMENT_TIMEOUT_MS / 60000);
+
+  const candidates = await pool.query(
+    `SELECT DISTINCT deployment_id FROM deployment_hosts
+     WHERE status='RUNNING' AND started_at IS NOT NULL AND started_at < $1
+       AND NOT (deployment_id = ANY($2::uuid[]))`,
+    [timeoutThreshold, [...activeExecutions]]
+  );
+  const orphaned: string[] = [];
+  for (const r of candidates.rows) {
+    const id = String(r.deployment_id);
+    if (activeExecutions.has(id)) continue;
+    if (await isOwnedElsewhere('deployment', id)) continue;
+    orphaned.push(id);
+  }
+  if (orphaned.length === 0) return 0;
 
   const staleHosts = await pool.query(
     `UPDATE deployment_hosts
@@ -280,9 +330,9 @@ export async function checkAndTimeoutStaleHosts() {
      WHERE status='RUNNING'
        AND started_at IS NOT NULL
        AND started_at < $1
-       AND NOT (deployment_id = ANY($2::uuid[]))
+       AND deployment_id = ANY($2::uuid[])
      RETURNING deployment_id, host_id`,
-    [timeoutThreshold, [...activeExecutions], `Deployment timeout: Host did not respond within ${minutes} minutes`]
+    [timeoutThreshold, orphaned, `Deployment timeout: Host did not respond within ${minutes} minutes (outcome unknown: the policy may or may not have been applied; run a drift check or retry)`]
   );
 
   const deploymentIds = [...new Set(staleHosts.rows.map((r: any) => String(r.deployment_id)))];
@@ -293,17 +343,63 @@ export async function checkAndTimeoutStaleHosts() {
   return staleHosts.rows.length;
 }
 
+/** Message for hosts whose run was cut short by a restart: the rules may or may not be on the host. */
+export const INTERRUPTED_HOST_MESSAGE =
+  'Interrupted by API restart: outcome unknown (the policy may or may not have been applied). Check the host (Active Rules / drift check) or retry.';
+
+/** Message for hosts of an interrupted run that had not been started: nothing was changed on them. */
+const NOT_STARTED_HOST_MESSAGE = 'Not deployed: the run was interrupted by an API restart before this host was started. Retry to deploy it.';
+
 /**
- * Startup recovery: deployments left RUNNING by a previous API process (no execution in this process) would otherwise
- * stay RUNNING forever with their remaining hosts PENDING. Their RUNNING/PENDING hosts are failed with
- * 'Interrupted by API restart' and the deployment is finalized like a normal run (retry-failed picks the hosts up).
- * A host that was mid-deploy when a PAUSED deployment's process died is failed too (its PENDING hosts stay for resume).
- * Call once at startup, before the HTTP server and the background jobs start.
+ * Stop an ansible-playbook of this deployment that a previous (crashed) API process left running in the runner, so a
+ * retry cannot overlap it without a host lock. Best effort: the playbook's own unattended revert still protects the host
+ * if it was stopped mid-apply.
+ */
+function killOrphanPlaybook(deploymentId: string): Promise<void> {
+  if (!/^[0-9a-f-]+$/i.test(deploymentId)) return Promise.resolve();
+  return new Promise((resolve) => {
+    // The runner image has no procps (pkill): walk /proc. The id is passed as $1, so this shell's own command line
+    // never contains the full pattern.
+    const script =
+      'pat="/bundles/$1/inventory.ini"; for d in /proc/[0-9]*; do pid=${d#/proc/}; [ "$pid" = "$$" ] && continue; ' +
+      'if tr "\\000" " " < "$d/cmdline" 2>/dev/null | grep -qF "$pat"; then kill -TERM "$pid" 2>/dev/null && echo "$pid"; fi; done; exit 0';
+    execFile(
+      'docker',
+      ['exec', env.ANSIBLE_RUNNER_CONTAINER, 'sh', '-c', script, 'segmentra-stop-playbook', deploymentId],
+      { timeout: 15_000 },
+      (err, stdout) => {
+        if (String(stdout ?? '').trim()) {
+          // eslint-disable-next-line no-console
+          console.warn(`[deployments] stopped a leftover ansible-playbook of deployment ${deploymentId} (pids ${String(stdout).trim().split(/\s+/).join(', ')})`);
+        }
+        if (err) {
+          // eslint-disable-next-line no-console
+          console.warn(`[deployments] could not check for a leftover playbook of ${deploymentId}:`, err.message);
+        }
+        resolve();
+      }
+    );
+  });
+}
+
+/**
+ * Startup / takeover recovery (primary instance only): deployments left RUNNING by a process that is gone (its owner lock,
+ * see instance-lock.ts, is free) would otherwise stay RUNNING forever with their remaining hosts PENDING. Their
+ * RUNNING/PENDING hosts are failed ("outcome unknown") and the deployment is finalized like a normal run (retry-failed
+ * picks the hosts up). A host that was mid-deploy when a PAUSED or CANCELLED deployment's process died is failed too
+ * (PENDING hosts of a PAUSED deployment stay for resume; a PAUSED deployment whose hosts all finished is finalized).
+ * Runs owned by another live process are never touched.
  */
 export async function recoverInterruptedDeployments(): Promise<number> {
-  const message = 'Interrupted by API restart';
+  const message = INTERRUPTED_HOST_MESSAGE;
   const { rows } = await pool.query(
-    `SELECT id, status FROM deployments WHERE status IN ('RUNNING', 'PAUSED') AND NOT (id = ANY($1::uuid[]))`,
+    `SELECT d.id, d.status,
+            (SELECT er.executor_type FROM execution_runs er WHERE er.deployment_id = d.id AND er.finished_at IS NULL
+              ORDER BY er.started_at DESC LIMIT 1) AS open_executor
+     FROM deployments d
+     WHERE (d.status IN ('RUNNING', 'PAUSED')
+            OR (d.status = 'CANCELLED' AND EXISTS (SELECT 1 FROM deployment_hosts x WHERE x.deployment_id = d.id AND x.status = 'RUNNING')))
+       AND NOT (d.id = ANY($1::uuid[]))`,
     [[...activeExecutions]]
   );
   let recovered = 0;
@@ -311,24 +407,28 @@ export async function recoverInterruptedDeployments(): Promise<number> {
     const id = String(row.id);
     if (activeExecutions.has(id)) continue;
     try {
-      if (row.status === 'PAUSED') {
-        await pool.query(
-          `UPDATE deployment_hosts SET status='FAILED', finished_at=now(), message=$2
-           WHERE deployment_id=$1 AND status='RUNNING'`,
-          [id, message]
-        );
-        continue;
-      }
-      await pool.query(
-        `UPDATE deployment_hosts SET status='FAILED', finished_at=now(), message=$2
-         WHERE deployment_id=$1 AND status IN ('RUNNING', 'PENDING')`,
-        [id, message]
-      );
+      if (await isOwnedElsewhere('deployment', id)) continue;
+      if (row.open_executor === 'ansible_cli') await killOrphanPlaybook(id);
       await pool.query(
         `UPDATE execution_runs SET status='DONE', finished_at=now(), exit_code=COALESCE(exit_code, 1)
          WHERE deployment_id=$1 AND finished_at IS NULL`,
         [id]
       ).catch(() => { /* best effort */ });
+      if (row.status === 'PAUSED' || row.status === 'CANCELLED') {
+        await pool.query(
+          `UPDATE deployment_hosts SET status='FAILED', finished_at=now(), message=$2
+           WHERE deployment_id=$1 AND status='RUNNING'`,
+          [id, message]
+        );
+        if (row.status === 'PAUSED') await finalizeDeployment(id, { fromStatuses: ['PAUSED'], completedVia: 'restart_recovery' });
+        continue;
+      }
+      await pool.query(
+        `UPDATE deployment_hosts SET status='FAILED', finished_at=now(),
+                message = CASE WHEN status = 'RUNNING' THEN $2 ELSE $3 END
+         WHERE deployment_id=$1 AND status IN ('RUNNING', 'PENDING')`,
+        [id, message, NOT_STARTED_HOST_MESSAGE]
+      );
       const r = await finalizeDeployment(id, { fromStatuses: ['RUNNING'], completedVia: 'restart_recovery' });
       if (r.finalized) {
         recovered++;
@@ -346,6 +446,133 @@ export async function recoverInterruptedDeployments(): Promise<number> {
   return recovered;
 }
 
+/** Deployment ids this process is executing right now (shutdown, secret sweep). */
+export function activeDeploymentIds(): string[] {
+  return [...activeExecutions];
+}
+
+const PROCESS_STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
+/** A temp key dir of a process that is still alive is left alone unless it is older than this. */
+const TEMP_KEY_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e?.code === 'EPERM';
+  }
+}
+
+/**
+ * Remove decrypted credentials left behind by runs that ended without their own cleanup (crash, kill -9, OOM):
+ *  - under BUNDLES_DIR/<deployment>/: `.secrets/` and `host_vars/` (Ansible) and `ssh_key_*` files (older versions),
+ *    for every deployment not executed by this process and not owned by another live API process;
+ *  - `segmentra-key-*` / `segmentra-keycheck-*` temp dirs of processes that are gone (or from before this process
+ *    started, when the pid was reused, e.g. pid 1 in a container).
+ * At shutdown (`onlyDeployments` + `ownTempFiles`), only the given deployments and this process's own temp keys.
+ */
+export async function sweepStaleSecrets(opts: { onlyDeployments?: string[]; ownTempFiles?: boolean } = {}): Promise<{ removed: number }> {
+  let removed = 0;
+  const rm = (p: string) => {
+    try {
+      fs.rmSync(p, { recursive: true, force: true });
+      removed++;
+    } catch { /* best effort */ }
+  };
+
+  const base = path.resolve(env.BUNDLES_DIR);
+  let entries: fs.Dirent[] = [];
+  try { entries = fs.readdirSync(base, { withFileTypes: true }); } catch { /* no bundles dir yet */ }
+  for (const ent of entries) {
+    if (!ent.isDirectory() || !/^[0-9a-f-]{36}$/i.test(ent.name)) continue;
+    const id = ent.name;
+    if (opts.onlyDeployments) {
+      if (!opts.onlyDeployments.includes(id)) continue;
+    } else {
+      if (activeExecutions.has(id)) continue;
+      if (await isOwnedElsewhere('deployment', id)) continue;
+    }
+    const dir = path.join(base, id);
+    for (const sub of ['.secrets', 'host_vars']) {
+      const p = path.join(dir, sub);
+      if (fs.existsSync(p)) rm(p);
+    }
+    let files: string[] = [];
+    try { files = fs.readdirSync(dir); } catch { /* gone */ }
+    for (const f of files) if (/^ssh_key_/.test(f)) rm(path.join(dir, f));
+  }
+
+  const tmp = os.tmpdir();
+  let tmpEntries: string[] = [];
+  try { tmpEntries = fs.readdirSync(tmp); } catch { /* none */ }
+  for (const name of tmpEntries) {
+    if (!/^segmentra-(key|keycheck)-/.test(name)) continue;
+    const dir = path.join(tmp, name);
+    let st: fs.Stats;
+    try { st = fs.statSync(dir); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    let inner: string[] = [];
+    try { inner = fs.readdirSync(dir); } catch { /* unreadable */ }
+    // ssh_key_<credential>_<pid>_<ms>
+    const owners = inner.map((f) => /^ssh_key_.*_(\d+)_(\d+)$/.exec(f)).filter(Boolean).map((m) => ({ pid: Number(m![1]), at: Number(m![2]) }));
+    let stale: boolean;
+    if (opts.ownTempFiles) {
+      stale = owners.some((o) => o.pid === process.pid);
+    } else if (owners.length > 0) {
+      stale = owners.every((o) =>
+        (o.pid === process.pid ? o.at < PROCESS_STARTED_AT : !pidAlive(o.pid)) || Date.now() - o.at > TEMP_KEY_MAX_AGE_MS
+      );
+    } else {
+      // Empty or key-check dirs carry no pid: only those from before this process started.
+      stale = st.mtimeMs < PROCESS_STARTED_AT;
+    }
+    if (stale) rm(dir);
+  }
+  return { removed };
+}
+
+let shuttingDown = false;
+
+/**
+ * Graceful shutdown (SIGTERM/SIGINT): no new host is started from now on (the SSH executor stops before its next host,
+ * like a pause). After the grace period, call `interruptActiveDeployments` to record what could not finish.
+ */
+export function beginDeploymentShutdown(): void {
+  shuttingDown = true;
+}
+
+/**
+ * Record the runs of this process that are still executing at shutdown: their RUNNING/PENDING hosts are failed with
+ * "outcome unknown", the deployment is finalized, a leftover playbook is stopped. Returns the number of runs.
+ */
+export async function interruptActiveDeployments(): Promise<number> {
+  const ids = [...activeExecutions];
+  const message = INTERRUPTED_HOST_MESSAGE.replace('API restart', 'API shutdown');
+  for (const id of ids) {
+    try {
+      await killOrphanPlaybook(id);
+      await pool.query(
+        `UPDATE deployment_hosts SET status='FAILED', finished_at=now(),
+                message = CASE WHEN status = 'RUNNING' THEN $2 ELSE $3 END
+         WHERE deployment_id=$1 AND (status='RUNNING' OR (status='PENDING' AND EXISTS (SELECT 1 FROM deployments WHERE id=$1 AND status='RUNNING')))`,
+        [id, message, NOT_STARTED_HOST_MESSAGE.replace('API restart', 'API shutdown')]
+      );
+      await pool.query(
+        `UPDATE execution_runs SET status='DONE', finished_at=now(), exit_code=COALESCE(exit_code, 1)
+         WHERE deployment_id=$1 AND finished_at IS NULL`,
+        [id]
+      ).catch(() => undefined);
+      await finalizeDeployment(id, { fromStatuses: ['RUNNING', 'PAUSED'], completedVia: 'shutdown' });
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error(`[deployments] could not record the interrupted run of ${id} at shutdown:`, (e as Error)?.message ?? e);
+    }
+  }
+  return ids.length;
+}
+
 const createDeploymentSchema = z.object({
   policyVersionId: z.string().uuid(),
   mode: z.enum(['CANARY', 'PROGRESSIVE', 'FULL']),
@@ -356,24 +583,143 @@ const createDeploymentSchema = z.object({
   }),
   canarySize: z.number().int().min(1).optional(),
   batchSize: z.number().int().min(1).optional(),
-  scheduledAt: z.string().min(1).optional(), // datetime string from browser (e.g. "2026-03-18T11:46")
-  expiresAt: z.string().min(1).optional(), // datetime string from browser
+  // ISO 8601 date-times WITH a timezone offset ("2026-03-18T11:46:00Z", "...+01:00"); the UI sends UTC. A naive value
+  // would be read in the server's local time, so it is refused (see parseZonedDate).
+  scheduledAt: z.string().min(1).optional(),
+  expiresAt: z.string().min(1).optional(),
   expiryAction: z.enum(['NOTIFY_ONLY', 'REMOVE', 'REVERT']).optional().default('NOTIFY_ONLY'), // What to do on expiry
 });
 
-async function getManagementVlanCidrs(): Promise<string[]> {
-  const mgmtVlanRes = await pool.query(
-    `SELECT value FROM system_settings WHERE key='management_vlan_id'`
-  );
-  const mgmtVlanId = mgmtVlanRes.rows[0]?.value || null;
-  
-  if (mgmtVlanId) {
-    const vlanRes = await pool.query(`SELECT subnet FROM vlans WHERE id=$1`, [mgmtVlanId]);
-    if (vlanRes.rows[0]?.subnet) {
-      return [vlanRes.rows[0].subnet];
+/** Clock skew tolerated for a schedule "now" chosen in a browser. */
+const SCHEDULE_SKEW_MS = 60_000;
+
+/**
+ * How late (minutes) a scheduled run may still start, e.g. after an API outage or a late approval
+ * (SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES, default 60; 0 = no limit). A change planned for a maintenance window must
+ * not silently run in business hours: a later run fails with an audit event and a notification instead.
+ */
+export function scheduleMaxLatenessMs(envVars: Record<string, string | undefined> = process.env): number {
+  const raw = envVars.SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES;
+  const n = raw === undefined || raw === '' ? NaN : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n * 60_000) : 60 * 60_000;
+}
+
+/** ISO 8601 date-time with an explicit offset (Z or ±hh:mm / ±hhmm); null when missing an offset or invalid. */
+export function parseZonedDate(value: string): Date | null {
+  const v = String(value).trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$/i.test(v)) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Validate the schedule / expiry of a new deployment. Returns an error (code + message) or the parsed dates.
+ * scheduledAt must not be in the past (beyond a small clock skew); expiresAt must be after max(now, scheduledAt).
+ */
+export function validateDeploymentTimes(
+  input: { scheduledAt?: string; expiresAt?: string },
+  now: Date = new Date()
+): { ok: true; scheduledAt: Date | null; expiresAt: Date | null } | { ok: false; error: string; message: string } {
+  const scheduledAt = input.scheduledAt ? parseZonedDate(input.scheduledAt) : null;
+  if (input.scheduledAt && !scheduledAt) {
+    return { ok: false, error: 'invalid_scheduled_at', message: 'Invalid scheduled date: use an ISO 8601 date-time with a timezone offset (for example 2030-01-01T12:00:00Z).' };
+  }
+  const expiresAt = input.expiresAt ? parseZonedDate(input.expiresAt) : null;
+  if (input.expiresAt && !expiresAt) {
+    return { ok: false, error: 'invalid_expires_at', message: 'Invalid expiry date: use an ISO 8601 date-time with a timezone offset (for example 2030-01-01T12:00:00Z).' };
+  }
+  if (scheduledAt && scheduledAt.getTime() < now.getTime() - SCHEDULE_SKEW_MS) {
+    return { ok: false, error: 'scheduled_at_in_past', message: 'The scheduled date is in the past. Choose a future time, or create the deployment without a schedule and start it manually.' };
+  }
+  if (expiresAt) {
+    const floor = Math.max(now.getTime(), scheduledAt?.getTime() ?? 0);
+    if (expiresAt.getTime() <= floor) {
+      return {
+        ok: false,
+        error: 'expires_at_too_early',
+        message: scheduledAt ? 'The expiry date must be after the scheduled start.' : 'The expiry date must be in the future.'
+      };
     }
   }
-  return [];
+  return { ok: true, scheduledAt, expiresAt };
+}
+
+/**
+ * Target hosts (of `hostIds`) that are outside the policy set scope of the version: TAG = host has the scope tag,
+ * VLAN = host is in the scope VLAN, HOST_LIST = host is in the set's host list. An unknown scope type or a scope
+ * without its tag/VLAN puts every host outside. Such deployments need a deployment approval (second person).
+ */
+async function hostsOutsideScope(
+  policyVersionId: string,
+  hostIds: string[]
+): Promise<{ scopeType: string | null; policySetName: string | null; outside: Array<{ id: string; hostname: string }> }> {
+  const setRes = await pool.query(
+    `SELECT ps.id, ps.name, ps.scope_type, ps.scope_tag_id, ps.scope_vlan_id
+       FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id = $1`,
+    [policyVersionId]
+  );
+  const set = setRes.rows[0];
+  if (!set || hostIds.length === 0) return { scopeType: set?.scope_type ?? null, policySetName: set?.name ?? null, outside: [] };
+  const { rows } = await pool.query(
+    `SELECT h.id, h.hostname FROM hosts h
+      WHERE h.id = ANY($1::uuid[])
+        AND NOT (CASE $2::text
+                   WHEN 'TAG' THEN EXISTS (SELECT 1 FROM host_tags ht WHERE ht.host_id = h.id AND ht.tag_id = $3::uuid)
+                   WHEN 'VLAN' THEN COALESCE(h.vlan_id = $4::uuid, false)
+                   WHEN 'HOST_LIST' THEN EXISTS (SELECT 1 FROM policy_set_hosts psh WHERE psh.policy_set_id = $5 AND psh.host_id = h.id)
+                   ELSE false
+                 END)
+      ORDER BY h.hostname`,
+    [hostIds, set.scope_type, set.scope_tag_id ?? null, set.scope_vlan_id ?? null, set.id]
+  );
+  return { scopeType: set.scope_type, policySetName: set.name, outside: rows.map((r: any) => ({ id: String(r.id), hostname: String(r.hostname) })) };
+}
+
+function outOfScopeReason(scope: { scopeType: string | null; policySetName: string | null; outside: Array<{ hostname: string }> }): string {
+  const names = scope.outside.map((h) => h.hostname);
+  const shown = names.slice(0, 10).join(', ') + (names.length > 10 ? ` and ${names.length - 10} more` : '');
+  return `${names.length} target host(s) outside the ${scope.scopeType ?? 'unknown'} scope of policy set "${scope.policySetName ?? '?'}": ${shown}`;
+}
+
+/**
+ * Re-check, right before a deployment starts, that its remaining hosts are still within the policy set scope (the scope
+ * or the hosts' tags/VLAN may have changed since creation). An unapproved deployment that now has hosts outside the
+ * scope is switched to "requires approval" with the reason recorded. Automatic expiry reverts are exempt (they put back
+ * what was deployed before). Returns the reason when the start must wait for an approval, null otherwise.
+ */
+async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string | null> {
+  const depRes = await pool.query(
+    `SELECT policy_version_id, requires_approval, approved_by, revert_of_deployment_id FROM deployments WHERE id=$1`,
+    [deploymentId]
+  );
+  const dep = depRes.rows[0];
+  if (!dep || dep.revert_of_deployment_id || dep.approved_by) return null;
+  const hostRes = await pool.query(
+    `SELECT host_id FROM deployment_hosts WHERE deployment_id=$1 AND status='PENDING'`,
+    [deploymentId]
+  );
+  const scope = await hostsOutsideScope(dep.policy_version_id, hostRes.rows.map((r: any) => String(r.host_id)));
+  if (scope.outside.length === 0) return null;
+  const reason = outOfScopeReason(scope);
+  const upd = await pool.query(
+    `UPDATE deployments SET requires_approval=true,
+            approval_reason = CASE WHEN approval_reason IS NULL OR approval_reason = '' THEN $2
+                                   WHEN position($2 in approval_reason) > 0 THEN approval_reason
+                                   ELSE approval_reason || E'\n' || $2 END
+      WHERE id=$1 AND approved_by IS NULL
+      RETURNING requires_approval`,
+    [deploymentId, reason]
+  );
+  if (upd.rows[0] && !dep.requires_approval) {
+    await createAuditEvent({
+      actorUserId: null,
+      action: 'DEPLOYMENT_APPROVAL_REQUIRED',
+      entityType: 'DEPLOYMENT',
+      entityId: deploymentId,
+      metadata: { reason, outOfScopeHosts: scope.outside.map((h) => h.hostname), scopeType: scope.scopeType }
+    }).catch(() => undefined);
+  }
+  return reason;
 }
 
 async function resolveTargets(q: { tags: string[]; vlans: string[]; hosts: string[] }) {
@@ -424,11 +770,25 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
     });
   }
 
+  const times = validateDeploymentTimes({ scheduledAt: b.scheduledAt, expiresAt: b.expiresAt });
+  if (!times.ok) return res.status(400).json({ error: times.error, message: times.message });
+
+  // A dangling management VLAN setting would widen the baseline SSH rule to any source: refuse up front.
+  try {
+    await getManagementVlanCidrs();
+  } catch (e) {
+    if (isManagementVlanError(e)) return res.status(409).json({ error: e.code, message: e.message });
+    throw e;
+  }
+
   const targetIds = await resolveTargets(b.targetQuery);
   
   if (targetIds.length === 0) {
     return res.status(400).json({ error: 'no_targets', message: 'No enabled hosts match the target query' });
   }
+
+  // Targets outside the policy set's scope are allowed, but need a deployment approval by a second person.
+  const scope = await hostsOutsideScope(b.policyVersionId, targetIds);
 
   // Evaluate high-risk status based on policy version and target count
   // Note: This re-evaluates in case target count changes the risk level
@@ -515,29 +875,28 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   if (targetNames.hosts.length > 0) targetTypes.push('Hosts');
   const targetType = targetTypes.join(', ') || 'Unknown';
 
-  const scheduledAt = b.scheduledAt ? new Date(b.scheduledAt) : null;
-  const expiresAt = b.expiresAt ? new Date(b.expiresAt) : null;
-  if (scheduledAt && isNaN(scheduledAt.getTime())) {
-    return res.status(400).json({ error: 'invalid_scheduled_at', message: 'Invalid scheduled date' });
-  }
-  if (expiresAt && isNaN(expiresAt.getTime())) {
-    return res.status(400).json({ error: 'invalid_expires_at', message: 'Invalid expiry date' });
-  }
+  const { scheduledAt, expiresAt } = times;
   const expiryAction = b.expiryAction ?? 'NOTIFY_ONLY';
-  const status = scheduledAt && scheduledAt > new Date() ? 'SCHEDULED' : 'QUEUED';
+  // A schedule (even "now", within the clock skew) is run by the scheduler; without one the deployment waits for Start.
+  const status = scheduledAt ? 'SCHEDULED' : 'QUEUED';
 
-  // High-risk deployments need a second person (approver/admin) to approve before they can start.
-  const requiresApproval = isHighRisk;
+  // High-risk deployments, and deployments to hosts outside the policy set scope, need a second person
+  // (approver/admin) to approve before they can start.
+  const approvalReasons: string[] = [];
+  if (isHighRisk) approvalReasons.push('High-risk policy version or target count');
+  if (scope.outside.length > 0) approvalReasons.push(outOfScopeReason(scope));
+  const requiresApproval = approvalReasons.length > 0;
+  const approvalReason = requiresApproval ? approvalReasons.join('\n') : null;
 
   const client = await pool.connect();
   let deployment: any;
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, requires_approval)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, requires_approval, approval_reason)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
        RETURNING *`,
-      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval]
+      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason]
     );
     deployment = rows[0];
     await client.query(
@@ -573,11 +932,16 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
       canarySize: b.canarySize || null,
       batchSize: b.batchSize || null,
       isHighRisk,
-      requiresApproval
+      requiresApproval,
+      ...(approvalReason ? { approvalReason } : {}),
+      ...(scope.outside.length ? { outOfScopeHosts: scope.outside.map((h) => h.hostname), policySetScopeType: scope.scopeType } : {}),
+      ...(scheduledAt ? { scheduledAt: scheduledAt.toISOString() } : {}),
+      ...(expiresAt ? { expiresAt: expiresAt.toISOString(), expiryAction } : {})
     }
   });
 
-  res.status(201).json({ deployment });
+  // The lockout analysis (warnings included) is returned so the UI can show it; FULL refuses on errors above.
+  res.status(201).json({ deployment, safetyCheck });
 });
 
 // Who created deployments: feeds the "Created by" filter.
@@ -753,6 +1117,7 @@ deploymentsRouter.get('/deployments/:deploymentId/hosts', requireRole('viewer', 
 });
 
 deploymentsRouter.get('/deployments/:deploymentId/artifacts', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
+  // No server filesystem paths in API responses: only the bundle's name (its deployment id) is returned.
   const { rows } = await pool.query(
     `SELECT id, bundle_path, bundle_hash, manifest, created_at
      FROM deployment_artifacts
@@ -760,7 +1125,9 @@ deploymentsRouter.get('/deployments/:deploymentId/artifacts', requireRole('viewe
      ORDER BY created_at DESC`,
     [req.params.deploymentId]
   );
-  res.json({ artifacts: rows });
+  res.json({
+    artifacts: rows.map(({ bundle_path, ...r }: any) => ({ ...r, bundle_name: bundle_path ? path.basename(String(bundle_path)) : null }))
+  });
 });
 
 deploymentsRouter.get('/executions/:executionId/logs', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
@@ -816,6 +1183,35 @@ export class AnsibleSecrets {
   /** Passphrase-protected keys to load into the run's ssh-agent (runner paths). */
   agentKeys(): AnsibleAgentKey[] {
     return [...this.agentKeyList];
+  }
+
+  private readonly planned = new Map<string, { id: string; inventoryName: string; port: number }>();
+
+  /**
+   * Check, without decrypting or writing anything, that the host has a usable credential (bundle generation). The
+   * secrets are written only by materializeAll(), right before the playbook runs (after the host locks are held), so
+   * they are on disk for as short a time as possible.
+   */
+  async prepare(host: { id: string; inventoryName: string; port: number }): Promise<void> {
+    const cred = await loadSshCredential(host.id);
+    if (!cred) throw new Error('missing_ssh_credential');
+    if (!isSafeAnsibleUsername(String(cred.username ?? ''))) throw new Error('invalid_ssh_username');
+    if (!Number.isInteger(host.port) || host.port < 1 || host.port > 65535) throw new Error('invalid_ssh_port');
+    this.planned.set(host.inventoryName, host);
+  }
+
+  /** Write the secrets of every prepared host. Per-host errors are returned (those hosts must not run). */
+  async materializeAll(): Promise<{ vars: Map<string, string>; errors: Map<string, string> }> {
+    const vars = new Map<string, string>();
+    const errors = new Map<string, string>();
+    for (const [name, host] of this.planned) {
+      try {
+        vars.set(name, await this.connectionVarsFor(host));
+      } catch (e: any) {
+        errors.set(name, e?.message ?? String(e));
+      }
+    }
+    return { vars, errors };
   }
 
   /** Returns the inventory connection vars for the host (no secrets inline). Throws missing_ssh_credential. */
@@ -883,6 +1279,26 @@ export class AnsibleSecrets {
   }
 }
 
+/** Bundle files are only for the API and the runner: 0600 files in 0700 directories. */
+function writeBundleFile(file: string, content: string) {
+  fs.writeFileSync(file, content, { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
+}
+
+/**
+ * Integrity hash of a bundle: SHA-256 over the manifest and every rule file (name + content, sorted by name), so it
+ * changes when any deployed rule text does, not only the manifest.
+ */
+export function computeBundleHash(manifestJson: string, files: Array<{ name: string; content: string }>): string {
+  const h = crypto.createHash('sha256');
+  h.update(`manifest\0${manifestJson}\0`, 'utf8');
+  for (const f of [...files].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    h.update(`file\0${f.name}\0${Buffer.byteLength(f.content, 'utf8')}\0`, 'utf8');
+    h.update(f.content, 'utf8');
+  }
+  return h.digest('hex');
+}
+
 async function generateBundle(deploymentId: string, opts: { ansible: boolean } = { ansible: true }) {
   // Validate deploymentId to prevent path traversal
   if (!/^[0-9a-f-]+$/i.test(deploymentId)) {
@@ -896,7 +1312,12 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
     throw new Error('Invalid bundle path');
   }
   const hostRulesDir = path.join(bundleDir, 'host_rules');
-  fs.mkdirSync(hostRulesDir, { recursive: true });
+  fs.mkdirSync(hostRulesDir, { recursive: true, mode: 0o700 });
+  for (const d of [bundleDir, hostRulesDir]) {
+    try { fs.chmodSync(d, 0o700); } catch { /* best effort */ }
+  }
+  // Fails the run (with its message) before anything is compiled when the management VLAN setting is dangling.
+  const mgmtSshCidrs = await getManagementVlanCidrs();
 
   const depRes = await pool.query(`SELECT * FROM deployments WHERE id=$1`, [deploymentId]);
   const dep = depRes.rows[0];
@@ -931,11 +1352,12 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
   if (!v) throw new Error('policy_version_not_found');
 
   const rRes = await pool.query(
-    `SELECT order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment,
+    `SELECT id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment,
             use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
             destination_type, destination_value
      FROM policy_rules
-     WHERE policy_version_id=$1`,
+     WHERE policy_version_id=$1
+     ORDER BY order_index ASC, id ASC`,
     [dep.policy_version_id]
   );
 
@@ -961,13 +1383,14 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
       const q = await pool.query(
         `SELECT h.mgmt_ip FROM hosts h
          JOIN host_tags ht ON ht.host_id=h.id
-         WHERE ht.tag_id=$1 AND h.mgmt_ip IS NOT NULL AND h.enabled=true`,
+         WHERE ht.tag_id=$1 AND h.mgmt_ip IS NOT NULL AND h.enabled=true
+         ORDER BY h.mgmt_ip`,
         [rule.source_value]
       );
       ips = q.rows.map((x) => String(x.mgmt_ip));
     } else if (rule.source_type === 'VLAN') {
       const q = await pool.query(
-        `SELECT mgmt_ip FROM hosts WHERE vlan_id=$1 AND mgmt_ip IS NOT NULL AND enabled=true`,
+        `SELECT mgmt_ip FROM hosts WHERE vlan_id=$1 AND mgmt_ip IS NOT NULL AND enabled=true ORDER BY mgmt_ip`,
         [rule.source_value]
       );
       ips = q.rows.map((x) => String(x.mgmt_ip));
@@ -983,14 +1406,15 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
     interface_scope: policyInterfaceScope,
     target_count: dep.target_count
   };
-  fs.writeFileSync(path.join(bundleDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  writeBundleFile(path.join(bundleDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
 
-  const inventoryLines: string[] = ['[all]'];
+  // Inventory lines without the connection vars: those (and the secret files) are added by writeInventory().
+  const inventoryEntries: Array<{ hostId: string; name: string; head: string; tail: string }> = [];
+  const ruleFiles: Array<{ name: string; content: string }> = [];
   const hostPolicyHashes: Map<string, string> = new Map(); // host_id -> policy hash
   const hostPolicyFiles: Map<string, { path: string; ip6Path?: string; backend: FirewallBackend }> = new Map();
-  fs.writeFileSync(path.join(bundleDir, 'segmentra-manager.py'), SEGMENTRA_MANAGER_PY, { mode: 0o600 });
+  writeBundleFile(path.join(bundleDir, 'segmentra-manager.py'), SEGMENTRA_MANAGER_PY);
   const ansibleSecrets = opts.ansible ? new AnsibleSecrets(bundleDir, deploymentId) : null;
-  const mgmtSshCidrs = await getManagementVlanCidrs();
 
   const totalHosts = hostRows.rows.length;
   await updateProgress(deploymentId, { phase: 'checking', checked: 0, totalToCheck: totalHosts, deployed: 0, totalToDeploy: totalHosts, warnings: [] });
@@ -1059,6 +1483,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
           ? ({ kind: 'CIDR' as const })
           : ({ kind: 'SET' as const, setName: `src_${r.source_type.toLowerCase()}_${String(r.source_value).replace(/-/g, '')}` });
         return {
+          id: r.id, // compiler tie-break key (same order as ORDER BY order_index, id)
           orderIndex: Number(r.order_index),
           direction: (r.direction ?? 'IN') as RuleDirection,
           action: r.action,
@@ -1108,8 +1533,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
         continue;
       }
 
-      // Ansible connection vars (host-scoped credential first, KEY or PASSWORD)
-      let connectionVars = '';
+      // Ansible credential check (host-scoped credential first, KEY or PASSWORD); secrets are written later.
       if (ansibleSecrets) {
         if (!SAFE_INVENTORY_NAME.test(String(h.hostname))) {
           const message = `Hostname "${h.hostname}" cannot be used as an Ansible inventory name`;
@@ -1122,7 +1546,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
           continue;
         }
         try {
-          connectionVars = await ansibleSecrets.connectionVarsFor({ id: h.id, inventoryName: h.hostname, port: Number(h.ssh_port) || 22 });
+          await ansibleSecrets.prepare({ id: h.id, inventoryName: h.hostname, port: Number(h.ssh_port) || 22 });
         } catch (credError: any) {
           const message = truncateMessage(`SSH credential error: ${credError?.message ?? String(credError)}`);
           warnings.push(`${h.hostname}: ${message}`);
@@ -1137,11 +1561,13 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
 
       const ext = compiled.backend === 'nftables' ? 'nft' : compiled.backend === 'iptables' ? 'iptables' : `${compiled.backend}.json`;
       const policyFileHostPath = path.join(hostRulesDir, `${h.hostname}.${ext}`);
-      fs.writeFileSync(policyFileHostPath, compiled.text, 'utf8');
+      writeBundleFile(policyFileHostPath, compiled.text);
+      ruleFiles.push({ name: `host_rules/${h.hostname}.${ext}`, content: compiled.text });
       let ip6PolicyFileHostPath: string | undefined;
       if (compiled.ip6tablesRules) {
         ip6PolicyFileHostPath = path.join(hostRulesDir, `${h.hostname}.ip6tables`);
-        fs.writeFileSync(ip6PolicyFileHostPath, compiled.ip6tablesRules, 'utf8');
+        writeBundleFile(ip6PolicyFileHostPath, compiled.ip6tablesRules);
+        ruleFiles.push({ name: `host_rules/${h.hostname}.ip6tables`, content: compiled.ip6tablesRules });
       }
       hostPolicyFiles.set(h.id, {
         path: policyFileHostPath,
@@ -1170,21 +1596,45 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
         continue;
       }
       const ip6Var = ip6PolicyFileHostPath ? ` segmentra_ip6_policy_file=/bundles/${deploymentId}/host_rules/${h.hostname}.ip6tables` : '';
-      inventoryLines.push(
-        `${h.hostname} ansible_host=${String(h.mgmt_ip)} ${connectionVars} ansible_become=yes ansible_become_method=sudo segmentra_backend=${compiled.backend} segmentra_manager_script=/bundles/${deploymentId}/segmentra-manager.py segmentra_policy_file=${policyFileRunnerPath}${ip6Var}`
-      );
+      inventoryEntries.push({
+        hostId: h.id,
+        name: String(h.hostname),
+        head: `${h.hostname} ansible_host=${String(h.mgmt_ip)}`,
+        tail: `ansible_become=yes ansible_become_method=sudo segmentra_backend=${compiled.backend} segmentra_manager_script=/bundles/${deploymentId}/segmentra-manager.py segmentra_policy_file=${policyFileRunnerPath}${ip6Var}`
+      });
   }
-
-  fs.writeFileSync(path.join(bundleDir, 'inventory.ini'), inventoryLines.join('\n') + '\n', 'utf8');
   } catch (e) {
     // Never leave decrypted credentials behind when bundle generation fails.
     ansibleSecrets?.cleanup();
     throw e;
   }
 
-  // Calculate bundle hash from manifest JSON (SHA-256)
+  // Bundle hash: manifest + every rule file of this run (see computeBundleHash).
   const manifestJson = JSON.stringify(manifest);
-  const bundleHash = crypto.createHash('sha256').update(manifestJson, 'utf8').digest('hex');
+  const bundleHash = computeBundleHash(manifestJson, ruleFiles);
+
+  /**
+   * Ansible only, called once the host locks are held: write the connection secrets and inventory.ini. Hosts whose
+   * secrets cannot be written are left out of the inventory and returned (the caller fails them).
+   */
+  const writeInventory = async (hostIds: string[]): Promise<{ failed: Map<string, string> }> => {
+    const failed = new Map<string, string>();
+    if (!ansibleSecrets) return { failed };
+    const { vars, errors } = await ansibleSecrets.materializeAll();
+    const lines = ['[all]'];
+    for (const e of inventoryEntries) {
+      if (!hostIds.includes(e.hostId)) continue;
+      const err = errors.get(e.name);
+      const v = vars.get(e.name);
+      if (err || v === undefined) {
+        failed.set(e.hostId, truncateMessage(`SSH credential error: ${err ?? 'no connection settings'}`));
+        continue;
+      }
+      lines.push(`${e.head} ${v} ${e.tail}`);
+    }
+    writeBundleFile(path.join(bundleDir, 'inventory.ini'), lines.join('\n') + '\n');
+    return { failed };
+  };
 
   // artifacts row
   await pool.query(
@@ -1200,7 +1650,8 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean } =
     hostRows: hostRows.rows as any[],
     warnings,
     cleanupSecrets: () => ansibleSecrets?.cleanup(),
-    ansibleAgentKeys: () => ansibleSecrets?.agentKeys() ?? []
+    ansibleAgentKeys: () => ansibleSecrets?.agentKeys() ?? [],
+    writeInventory
   };
 }
 
@@ -1224,8 +1675,18 @@ export async function claimDeploymentForStart(deploymentId: string, fromStatuses
   );
   // Owned by this process from the claim on (every caller goes on to executeDeploymentStart, which removes it when the
   // run ends), so the stale-host job, restart recovery, /start and /retry-failed never see it as orphaned.
-  if (rows[0]) activeExecutions.add(deploymentId);
+  if (rows[0]) {
+    activeExecutions.add(deploymentId);
+    // Visible to other API processes: they must not treat this run as orphaned (see instance-lock.ts).
+    await claimOwnership('deployment', deploymentId);
+  }
   return rows[0] ?? null;
+}
+
+/** Undo the in-process ownership of a claimed deployment that will not be executed (see claimDeploymentForStart). */
+async function abandonClaim(deploymentId: string): Promise<void> {
+  activeExecutions.delete(deploymentId);
+  await releaseOwnership('deployment', deploymentId);
 }
 
 /**
@@ -1243,10 +1704,12 @@ export async function executeDeploymentStart(
   ipAddress?: string
 ): Promise<{ ok: boolean; exitCode: number; executionId: string | null }> {
   activeExecutions.add(deploymentId);
+  await claimOwnership('deployment', deploymentId);
   try {
     return await executeDeploymentStartInner(deploymentId, ipAddress);
   } finally {
     activeExecutions.delete(deploymentId);
+    await releaseOwnership('deployment', deploymentId);
   }
 }
 
@@ -1274,7 +1737,7 @@ async function executeDeploymentStartInner(
     const executor = executorRes.rows[0]?.value ?? 'ansible';
 
     // Hosts stay PENDING until their own deployment begins (so the stale-timeout only applies to hosts actually running)
-    const { bundleDir, hostPolicyHashes, hostPolicyFiles, hostRows, warnings, cleanupSecrets, ansibleAgentKeys } =
+    const { bundleDir, hostPolicyHashes, hostPolicyFiles, hostRows, warnings, cleanupSecrets, ansibleAgentKeys, writeInventory } =
       await generateBundle(deploymentId, { ansible: executor !== 'ssh' });
     try {
 
@@ -1282,8 +1745,15 @@ async function executeDeploymentStartInner(
     const deployHostCount = deployableHosts.length;
     await updateProgress(deploymentId, { phase: 'deploying', checked: deployHostCount, totalToCheck: deployHostCount, deployed: 0, totalToDeploy: deployHostCount, warnings });
 
-    const stdoutPath = path.join(bundleDir, executor === 'ssh' ? 'ssh.stdout.log' : 'ansible.stdout.log');
-    const stderrPath = path.join(bundleDir, executor === 'ssh' ? 'ssh.stderr.log' : 'ansible.stderr.log');
+    // One pair of log files per run (execution_runs row), so a retry never overwrites an earlier run's logs.
+    const logBase = executor === 'ssh' ? 'ssh' : 'ansible';
+    let stdoutPath = path.join(bundleDir, `${logBase}.stdout.log`);
+    let stderrPath = path.join(bundleDir, `${logBase}.stderr.log`);
+    const useRunLogs = (runId: string) => {
+      stdoutPath = path.join(bundleDir, `${logBase}.${runId}.stdout.log`);
+      stderrPath = path.join(bundleDir, `${logBase}.${runId}.stderr.log`);
+      for (const f of [stdoutPath, stderrPath]) writeBundleFile(f, '');
+    };
 
     let ok = false;
     let exitCode = 1;
@@ -1302,6 +1772,7 @@ async function executeDeploymentStartInner(
       [deploymentId, 'ssh/scp direct execution']
     );
     executionId = executionIdRes.rows[0].id;
+    useRunLogs(String(executionId));
 
     const allStdout: string[] = [];
     const allStderr: string[] = [];
@@ -1339,6 +1810,10 @@ async function executeDeploymentStartInner(
       for (const h of deployableHosts) {
         // Stop between hosts if the deployment was paused/stopped/cancelled
         const statusCheck = await pool.query(`SELECT status FROM deployments WHERE id = $1`, [deploymentId]);
+        if (shuttingDown) {
+          allStdout.push(`=== ${h.hostname} ===\nNot processed (API shutting down)\n`);
+          continue; // recorded by interruptActiveDeployments
+        }
         if (statusCheck.rows[0]?.status !== 'RUNNING') {
           allStdout.push(`=== ${h.hostname} ===\nNot processed (deployment ${statusCheck.rows[0]?.status ?? 'missing'})\n`);
           continue; // remaining hosts stay PENDING (resume) or were SKIPPED by /stop
@@ -1350,7 +1825,7 @@ async function executeDeploymentStartInner(
         // outcome is recorded, so a session restoring an older backup can tell whether this deployment succeeded.
         // Taken BEFORE the host is claimed: the wait (up to SEGMENTRA_HOST_LOCK_TIMEOUT_MS) must not count towards the
         // stale-host timeout, which starts with started_at.
-        let result: { success: boolean; stdout: string; stderr: string; exitCode: number; liveRulesHash?: string; skipped?: boolean; persistence?: PersistenceResult };
+        let result: { success: boolean; stdout: string; stderr: string; exitCode: number; liveRulesHash?: string; skipped?: boolean; persistence?: PersistenceResult; rolledBack?: boolean };
         let releaseHostLock: () => Promise<void> = async () => {};
         let lockError: string | null = null;
         try {
@@ -1382,7 +1857,8 @@ async function executeDeploymentStartInner(
         try {
           if (lockError) throw new Error(lockError);
           if (!h.mgmt_ip) throw new Error('Host has no management IP');
-          cred = await getSshCredentialForHost(h.id, bundleDir);
+          // Private temp dir (os.tmpdir(), removed by cleanup()), never the shared bundles volume.
+          cred = await getSshCredentialForHost(h.id);
           const sshHost: SshHost = {
             hostname: h.hostname,
             ip: String(h.mgmt_ip),
@@ -1413,9 +1889,9 @@ async function executeDeploymentStartInner(
         await pool.query(
           `UPDATE deployment_hosts
            SET status=$2, finished_at=now(), message=$3, applied_hash=$5, applied_live_hash=$6,
-               persistence_status=$7, persistence_method=$8, persistence_message=$9
+               persistence_status=$7, persistence_method=$8, persistence_message=$9, rollback_performed=$10
            WHERE deployment_id=$1 AND host_id=$4`,
-          [deploymentId, result.success ? 'SUCCEEDED' : 'FAILED', message, h.id, policyHash, liveHash, persistStatus, persistMethod, persistMessage]
+          [deploymentId, result.success ? 'SUCCEEDED' : 'FAILED', message, h.id, policyHash, liveHash, persistStatus, persistMethod, persistMessage, !result.success && result.rolledBack === true]
         );
         } finally {
           await releaseHostLock();
@@ -1435,9 +1911,18 @@ async function executeDeploymentStartInner(
           }
         }
       }
+      if (shuttingDown) {
+        // Hosts this run will not start any more: record them now, so the run finalizes before the process exits.
+        await pool.query(
+          `UPDATE deployment_hosts SET status='FAILED', finished_at=now(), message=$2
+           WHERE deployment_id=$1 AND status='PENDING' AND EXISTS (SELECT 1 FROM deployments WHERE id=$1 AND status='RUNNING')`,
+          [deploymentId, NOT_STARTED_HOST_MESSAGE.replace('API restart', 'API shutdown')]
+        );
+        anyFailed = true;
+      }
     } finally {
-      fs.writeFileSync(stdoutPath, allStdout.join('\n'), 'utf8');
-      fs.writeFileSync(stderrPath, allStderr.join('\n'), 'utf8');
+      writeBundleFile(stdoutPath, allStdout.join('\n'));
+      writeBundleFile(stderrPath, allStderr.join('\n'));
     }
 
     ok = !anyFailed;
@@ -1458,8 +1943,9 @@ async function executeDeploymentStartInner(
       [deploymentId, 'docker exec ... ansible-playbook']
     );
     executionId = executionIdRes.rows[0].id;
+    useRunLogs(String(executionId));
 
-    const bundleHostIds = deployableHosts.map((h: any) => h.id);
+    let bundleHostIds: string[] = deployableHosts.map((h: any) => h.id);
     const closeExecutionRun = () => pool.query(
       `UPDATE execution_runs SET exit_code=1, finished_at=now(), status='DONE' WHERE id=$1 AND finished_at IS NULL`,
       [executionId]
@@ -1477,6 +1963,18 @@ async function executeDeploymentStartInner(
     }
     let marked: { rows: any[] };
     try {
+      // Secrets only now, with the host locks held and right before the playbook (never during the lock wait).
+      const inv = await writeInventory(bundleHostIds);
+      for (const [hostId, message] of inv.failed) {
+        const hn = deployableHosts.find((h: any) => h.id === hostId)?.hostname ?? hostId;
+        warnings.push(`${hn}: ${message}`);
+        await pool.query(
+          `UPDATE deployment_hosts SET status='FAILED', finished_at=now(), message=$3
+           WHERE deployment_id=$1 AND host_id=$2 AND status='PENDING'`,
+          [deploymentId, hostId, message]
+        );
+      }
+      bundleHostIds = bundleHostIds.filter((id) => !inv.failed.has(id));
       marked = await pool.query(
         `UPDATE deployment_hosts SET status='RUNNING', started_at=now(), finished_at=NULL, message=NULL
          WHERE deployment_id=$1 AND host_id = ANY($2::uuid[]) AND status='PENDING'
@@ -1485,6 +1983,7 @@ async function executeDeploymentStartInner(
         [deploymentId, bundleHostIds]
       );
     } catch (e) {
+      cleanupSecrets();
       await releaseHostLocks();
       throw e;
     }
@@ -1549,12 +2048,12 @@ async function executeDeploymentStartInner(
           await recordPersistence(deploymentId, deployableHosts.find((h: any) => h.id === hostId), hostPolicyFiles.get(hostId)?.backend);
         }
         if (baseline.unreachable) {
-          // The Ansible executor has no automatic revert (see docs/guide.md): report the lockout
-          // instead of a success.
+          // The playbook verified a fresh SSH connection before cancelling its unattended revert, so this is a later
+          // loss of access: report the possible lockout instead of a success.
           await pool.query(
             `UPDATE deployment_hosts SET status='FAILED', message=$3
              WHERE deployment_id=$1 AND host_id=$2 AND status='SUCCEEDED'`,
-            [deploymentId, hostId, truncateMessage(`Policy applied, but the host is not reachable over a new SSH connection afterwards (possible lockout; the Ansible executor has no automatic revert, restore access on the host or with scripts/restore-previous-policy.sh): ${baseline.unreachable}`)]
+            [deploymentId, hostId, truncateMessage(`Policy applied, but the host is not reachable over a new SSH connection afterwards (possible lockout; the playbook's automatic revert was already cancelled after its own connection check). Check the host or restore access with scripts/restore-previous-policy.sh: ${baseline.unreachable}`)]
           );
         }
       } else {
@@ -1574,9 +2073,13 @@ async function executeDeploymentStartInner(
 
     // Finalize (same rule as the stale-host timeout and restart recovery). Don't finalize while hosts are still pending
     // (paused run) and never overwrite CANCELLED/PAUSED/EXPIRED.
-    const fin = await finalizeDeployment(deploymentId, { fromStatuses: ['RUNNING', 'FAILED', 'PARTIAL', 'SUCCEEDED'], ipAddress });
+    // PAUSED is included: a pause that arrived while the last host (or the whole Ansible run) was finishing must not
+    // leave a deployment PAUSED with nothing left to resume.
+    const fin = await finalizeDeployment(deploymentId, { fromStatuses: ['RUNNING', 'PAUSED', 'FAILED', 'PARTIAL', 'SUCCEEDED'], ipAddress });
 
     if (!fin.finalized) {
+      // A cancelled automatic revert: hosts that finished after the cancel get their outcome on the expired deployment.
+      await recordRevertOutcome(deploymentId);
       const cur = await pool.query(`SELECT status FROM deployments WHERE id=$1`, [deploymentId]);
       await updateProgress(deploymentId, { phase: String(cur.rows[0]?.status ?? 'stopped').toLowerCase(), checked: deployHostCount, totalToCheck: deployHostCount, deployed: fin.counts.succeeded + fin.counts.failed, totalToDeploy: deployHostCount, warnings });
       return { ok, exitCode, executionId };
@@ -1611,13 +2114,14 @@ export function runDeploymentInBackground(deploymentId: string, ipAddress?: stri
 
 /** Explain why a deployment could not be claimed for start. */
 async function explainNotStartable(deploymentId: string, res: import('express').Response, allowed: string[]) {
-  const depCheck = await pool.query(`SELECT status, requires_approval, approved_by FROM deployments WHERE id=$1`, [deploymentId]);
+  const depCheck = await pool.query(`SELECT status, requires_approval, approved_by, approval_reason FROM deployments WHERE id=$1`, [deploymentId]);
   const dep = depCheck.rows[0];
   if (!dep) return res.status(404).json({ error: 'not_found' });
   if (allowed.includes(dep.status) && dep.requires_approval && !dep.approved_by) {
     return res.status(409).json({
       error: 'deployment_requires_approval',
-      message: 'This is a high-risk deployment. An approver or admin (other than its creator) must approve it before it can start.'
+      message: `This deployment needs an approval: an approver or admin (other than its creator) must approve it before it can start.${dep.approval_reason ? ` Reason: ${dep.approval_reason}` : ''}`,
+      ...(dep.approval_reason ? { approvalReason: dep.approval_reason } : {})
     });
   }
   return res.status(409).json({ error: 'not_startable', message: `Deployment is ${dep.status}; expected one of ${allowed.join(', ')}` });
@@ -1649,6 +2153,23 @@ deploymentsRouter.post('/deployments/:deploymentId/start', requireRole('operator
     [deploymentId, ['QUEUED', 'SCHEDULED']]
   );
   if (!startable.rows[0]) return explainNotStartable(deploymentId, res, ['QUEUED', 'SCHEDULED']);
+
+  // Targets that left the policy set scope since creation (scope or host tags/VLAN changed) need an approval first.
+  const scopeReason = await scopeApprovalNeededAtStart(deploymentId);
+  if (scopeReason) {
+    return res.status(409).json({
+      error: 'deployment_requires_approval',
+      message: `This deployment now needs an approval by an approver or admin (other than its creator): ${scopeReason}`,
+      approvalReason: scopeReason
+    });
+  }
+
+  try {
+    await getManagementVlanCidrs();
+  } catch (e) {
+    if (isManagementVlanError(e)) return res.status(409).json({ error: e.code, message: e.message });
+    throw e;
+  }
 
   // Compulsory before a host's first policy; nothing has touched a host yet if this refuses.
   const readiness = await checkFirstDeploymentReadiness(deploymentId);
@@ -1727,7 +2248,7 @@ deploymentsRouter.post('/deployments/:deploymentId/approve', requireRole('approv
     entityType: 'DEPLOYMENT',
     entityId: deploymentId,
     ipAddress: req.ip,
-    metadata: { approvedBy: req.auth!.username }
+    metadata: { approvedBy: req.auth!.username, ...(rows[0].approval_reason ? { approvalReason: rows[0].approval_reason } : {}) }
   });
 
   res.json({ deployment: rows[0] });
@@ -1743,6 +2264,15 @@ deploymentsRouter.post('/deployments/:deploymentId/pause', requireRole('operator
     if (!depRes.rows[0]) return res.status(404).json({ error: 'deployment_not_found' });
     return res.status(409).json({ error: 'deployment_not_running', message: `Cannot pause deployment with status: ${depRes.rows[0].status}` });
   }
+
+  await createAuditEvent({
+    actorUserId: req.auth!.userId ?? null,
+    action: 'DEPLOYMENT_PAUSED',
+    entityType: 'DEPLOYMENT',
+    entityId: deploymentId,
+    ipAddress: req.ip,
+    metadata: { by: req.auth!.username }
+  });
 
   // Hosts not yet started stay PENDING (deployed on resume). A host currently being deployed
   // finishes and records its real result; the executor stops before the next host.
@@ -1771,13 +2301,26 @@ deploymentsRouter.post('/deployments/:deploymentId/resume', requireRole('operato
     return res.status(409).json({ error: 'deployment_not_paused', message: `Cannot resume deployment with status: ${depRes.rows[0].status}` });
   }
 
-  res.json({ ok: true });
-  runDeploymentInBackground(deploymentId, req.ip, '[Deployment Resume Error]');
+  try {
+    await createAuditEvent({
+      actorUserId: req.auth!.userId ?? null,
+      action: 'DEPLOYMENT_RESUMED',
+      entityType: 'DEPLOYMENT',
+      entityId: deploymentId,
+      ipAddress: req.ip,
+      metadata: { by: req.auth!.username }
+    });
+  } finally {
+    res.json({ ok: true });
+    runDeploymentInBackground(deploymentId, req.ip, '[Deployment Resume Error]');
+  }
 });
 
 /**
  * Stop/cancel a deployment. Works for SCHEDULED, QUEUED, RUNNING and PAUSED deployments.
- * Hosts that have not finished are marked SKIPPED; a host mid-deploy records its real result.
+ * Hosts that have not started (PENDING) are marked SKIPPED. A host being deployed right now (RUNNING; with the Ansible
+ * executor every host of the playbook run) is left alone: the executor records its real outcome, because the policy
+ * may already be applied. Nothing on a host is aborted.
  */
 async function cancelDeployment(req: import('express').Request, res: import('express').Response) {
   const deploymentId = req.params.deploymentId;
@@ -1794,9 +2337,14 @@ async function cancelDeployment(req: import('express').Request, res: import('exp
     return res.status(409).json({ error: 'deployment_not_stoppable', message: `Cannot stop deployment with status: ${depRes.rows[0].status}` });
   }
 
-  await pool.query(
+  const skipped = await pool.query(
     `UPDATE deployment_hosts SET status='SKIPPED', finished_at=now(), message='Deployment stopped by user'
-     WHERE deployment_id=$1 AND status IN ('PENDING', 'RUNNING', 'PAUSED')`,
+     WHERE deployment_id=$1 AND status IN ('PENDING', 'PAUSED')
+     RETURNING host_id`,
+    [deploymentId]
+  );
+  const stillRunning = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM deployment_hosts WHERE deployment_id=$1 AND status='RUNNING'`,
     [deploymentId]
   );
 
@@ -1806,10 +2354,13 @@ async function cancelDeployment(req: import('express').Request, res: import('exp
     entityType: 'DEPLOYMENT',
     entityId: deploymentId,
     ipAddress: req.ip,
-    metadata: { by: req.auth!.username }
+    metadata: { by: req.auth!.username, hostsSkipped: skipped.rowCount ?? skipped.rows.length, hostsStillRunning: stillRunning.rows[0]?.n ?? 0 }
   });
 
-  res.json({ ok: true });
+  // A cancelled automatic expiry REVERT: its skipped hosts must not stay REVERT_QUEUED on the expired deployment.
+  await recordRevertOutcome(deploymentId);
+
+  res.json({ ok: true, hostsSkipped: skipped.rowCount ?? skipped.rows.length, hostsStillRunning: stillRunning.rows[0]?.n ?? 0 });
 }
 
 deploymentsRouter.post('/deployments/:deploymentId/stop', requireRole('operator', 'admin'), cancelDeployment);
@@ -1829,12 +2380,14 @@ deploymentsRouter.post('/deployments/:deploymentId/retry-failed', requireRole('o
        SET status='QUEUED', finished_at=NULL, scheduled_at=NULL,
            progress=$2
        WHERE id=$1 AND status IN ('FAILED', 'PARTIAL')
+         AND COALESCE(expired, false) = false -- an expiry (REMOVE/REVERT) may be running on it
        RETURNING *`,
       [deploymentId, JSON.stringify({ phase: 'queued', checked: 0, totalToCheck: 0, deployed: 0, totalToDeploy: 0, warnings: [] })]
     );
     if (!upd.rows[0]) {
       await client.query('ROLLBACK');
-      const depRes = await pool.query(`SELECT status FROM deployments WHERE id=$1`, [deploymentId]);
+      // On the same client: never wait for a second pooled connection while holding one.
+      const depRes = await client.query(`SELECT status FROM deployments WHERE id=$1`, [deploymentId]);
       if (!depRes.rows[0]) return res.status(404).json({ error: 'deployment_not_found' });
       return res.status(409).json({ error: 'not_retryable', message: `Only FAILED or PARTIAL deployments can be retried (current status: ${depRes.rows[0].status}).` });
     }
@@ -1845,6 +2398,14 @@ deploymentsRouter.post('/deployments/:deploymentId/retry-failed', requireRole('o
        RETURNING host_id`,
       [deploymentId]
     );
+    await createAuditEvent({
+      actorUserId: req.auth!.userId ?? null,
+      action: 'DEPLOYMENT_RETRY_REQUESTED',
+      entityType: 'DEPLOYMENT',
+      entityId: deploymentId,
+      ipAddress: req.ip,
+      metadata: { by: req.auth!.username, hostsReset: hosts.rowCount ?? hosts.rows.length }
+    }, client);
     await client.query('COMMIT');
     res.json({ ok: true, deployment: upd.rows[0], hostsReset: hosts.rowCount ?? hosts.rows.length });
   } catch (e) {
@@ -1856,6 +2417,40 @@ deploymentsRouter.post('/deployments/:deploymentId/retry-failed', requireRole('o
 });
 
 /**
+ * Fail scheduled deployments that can no longer run as planned: more than the maximum lateness past their time (API
+ * outage, late approval), or whose creator is deactivated or deleted (A-12). Audited (system) and notified.
+ */
+async function failUnrunnableSchedules(): Promise<number> {
+  const latenessMs = scheduleMaxLatenessMs();
+  const { rows } = await pool.query(
+    `SELECT d.id, d.scheduled_at, d.created_by, u.username, u.is_active
+       FROM deployments d LEFT JOIN users u ON u.id = d.created_by
+      WHERE d.status IN ('SCHEDULED', 'QUEUED') AND d.scheduled_at IS NOT NULL AND d.scheduled_at <= now()
+        AND (u.id IS NULL OR u.is_active = false
+             OR ($1::bigint > 0 AND d.scheduled_at < now() - ($1::bigint * interval '1 millisecond')))
+      ORDER BY d.scheduled_at ASC
+      LIMIT 50`,
+    [latenessMs]
+  );
+  let failed = 0;
+  for (const r of rows) {
+    const creatorGone = !r.username || r.is_active === false;
+    const reason = creatorGone ? 'creator_inactive' : 'schedule_missed';
+    const message = creatorGone
+      ? `Scheduled deployment not started: its creator ${r.username ? `"${r.username}" is deactivated` : 'no longer exists'}. Create a new deployment or retry it as an active user.`
+      : `Scheduled deployment not started: it is more than ${Math.round(latenessMs / 60000)} minute(s) past its scheduled time (${new Date(r.scheduled_at).toISOString()}), for example after an API outage or a late approval. Retry it to run it now.`;
+    try {
+      await failDeployment(String(r.id), message, { fromStatuses: ['SCHEDULED', 'QUEUED'], reason });
+      failed++;
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error(`[Scheduled Deployments] could not fail deployment ${r.id}:`, (e as Error)?.message ?? e);
+    }
+  }
+  return failed;
+}
+
+/**
  * Process scheduled deployments that are ready to start.
  * Called periodically by background job.
  * Each candidate is atomically claimed right before it runs, so concurrent workers / a manual
@@ -1863,6 +2458,8 @@ deploymentsRouter.post('/deployments/:deploymentId/retry-failed', requireRole('o
  * Returns count of deployments processed.
  */
 export async function processScheduledDeployments(): Promise<number> {
+  await failUnrunnableSchedules();
+
   // Candidates only; the authoritative check is the per-row claim below.
   const scheduledRes = await pool.query(
     `SELECT id FROM deployments
@@ -1874,6 +2471,20 @@ export async function processScheduledDeployments(): Promise<number> {
 
   let processedCount = 0;
   for (const row of scheduledRes.rows) {
+    // Hosts that left the policy set scope since creation: the run waits for an approval instead.
+    try {
+      const scopeReason = await scopeApprovalNeededAtStart(row.id);
+      if (scopeReason) {
+        // eslint-disable-next-line no-console
+        console.warn(`[Scheduled Deployments] deployment ${row.id} now needs an approval: ${scopeReason}`);
+        continue;
+      }
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error(`[Scheduled Deployments] scope check failed for ${row.id}:`, (e as Error)?.message ?? e);
+      continue;
+    }
+
     const claimed = await claimDeploymentForStart(
       row.id,
       ['SCHEDULED', 'QUEUED'],
@@ -1882,6 +2493,16 @@ export async function processScheduledDeployments(): Promise<number> {
     if (!claimed) continue; // started, cancelled or changed by someone else meanwhile
 
     try {
+      await createAuditEvent({
+        actorUserId: null,
+        action: 'DEPLOYMENT_STARTED',
+        entityType: 'DEPLOYMENT',
+        entityId: row.id,
+        metadata: { startedBy: 'scheduler', onBehalfOfUserId: claimed.created_by ?? null }
+      }).catch((e) => {
+        // eslint-disable-next-line no-console
+        console.error(`[Scheduled Deployments] could not audit the start of ${row.id}:`, e?.message ?? e);
+      });
       // Nobody is there to answer at run time: a host that is not ready fails the run. Notes are recorded and accepted,
       // because a firewall change that was planned for a maintenance window should not silently not happen.
       const readiness = await checkFirstDeploymentReadiness(row.id);
@@ -1905,7 +2526,11 @@ export async function processScheduledDeployments(): Promise<number> {
       // eslint-disable-next-line no-console
       console.error(`[Scheduled Deployments] Failed to auto-start deployment ${row.id}:`, error.message);
       // Mark the deployment as FAILED so it doesn't remain in a stuck state
-      await failDeployment(row.id, error.message || 'Scheduled deployment start failed');
+      await failDeployment(row.id, error.message || 'Scheduled deployment start failed', { reason: 'scheduled_start_failed' });
+    } finally {
+      // The claim registered the run in this process; a failure before executeDeploymentStart (readiness) must not leave
+      // it there, or retry-failed answers "still running" until the API restarts.
+      await abandonClaim(row.id);
     }
 
     processedCount++;

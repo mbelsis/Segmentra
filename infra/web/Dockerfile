@@ -1,4 +1,5 @@
-FROM node:20-bookworm-slim AS builder
+# Explicit tags (not floating ones) so rebuilds are reproducible; bump them deliberately.
+FROM node:22.23.5-trixie-slim AS builder
 
 WORKDIR /app
 
@@ -18,7 +19,8 @@ COPY apps/web apps/web
 ENV VITE_API_URL=/api
 RUN npm run build -w web
 
-FROM nginx:alpine
+# nginx stable branch.
+FROM nginx:1.30.6-alpine
 
 COPY --from=builder /app/apps/web/dist /usr/share/nginx/html
 COPY infra/web/nginx.conf /etc/nginx/conf.d/default.conf

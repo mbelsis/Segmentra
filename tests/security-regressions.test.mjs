@@ -100,7 +100,9 @@ test('bootstrap requires a usable password, stores its hash, and locks before ch
   assert.ok(result.body.token);
   assert.notEqual(savedHash, credentials.password);
   assert.equal(await verifyPassword(credentials.password, savedHash), true);
-  assert.deepEqual(queries.slice(0, 3), ['BEGIN', 'LOCK TABLE users IN EXCLUSIVE MODE', 'SELECT COUNT(*)::int AS c FROM users']);
+  assert.deepEqual(queries.slice(0, 2), ['BEGIN', 'LOCK TABLE users IN EXCLUSIVE MODE']);
+  // audit round 6 (A-06): bootstrap is refused only while an ACTIVE LOCAL admin exists (checked after the lock)
+  assert.match(queries[2], /COUNT\(\*\)[\s\S]*is_active[\s\S]*password_hash IS NOT NULL[\s\S]*'admin'/);
   assert.equal((await bootstrap(credentials)).statusCode, 409);
   assert.equal(queries.at(-1), 'ROLLBACK');
   assert.equal(released, 2);

@@ -12,8 +12,21 @@ export type JwtClaims = {
   tv: number;
 };
 
-export function signJwt(claims: JwtClaims): string {
-  return jwt.sign(claims, env.JWT_SECRET, { algorithm: 'HS256', expiresIn: '12h' });
+/** Session lifetime of local accounts. */
+export const LOCAL_TOKEN_TTL_SECONDS = 12 * 60 * 60;
+
+/**
+ * Session lifetime of directory (LDAP) accounts: SEGMENTRA_LDAP_TOKEN_TTL_MINUTES, default 60. Roles and
+ * the account state are re-read from the directory only at login, so a user removed or disabled in the
+ * directory keeps access until the token expires; a short lifetime bounds that window.
+ */
+export function ldapTokenTtlSeconds(): number {
+  return env.SEGMENTRA_LDAP_TOKEN_TTL_MINUTES * 60;
+}
+
+export function signJwt(claims: JwtClaims, opts: { directory?: boolean } = {}): string {
+  const expiresIn = opts.directory ? ldapTokenTtlSeconds() : LOCAL_TOKEN_TTL_SECONDS;
+  return jwt.sign(claims, env.JWT_SECRET, { algorithm: 'HS256', expiresIn });
 }
 
 export function verifyJwt(token: string): JwtClaims {

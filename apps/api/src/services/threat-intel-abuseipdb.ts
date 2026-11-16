@@ -3,6 +3,7 @@ import net from 'node:net';
 import { pool } from '../db/pool.js';
 import { loadFullConfig } from './config-secrets.js';
 import { createDraftVersion, insertRule, loadVersionRules, lockPolicySetAndGetBase } from './policy-version-clone.js';
+import { lockEditableVersion, recordPolicyVersionEditor } from '../lib/policy-editors.js';
 
 interface AbuseIPDBEntry {
   ipAddress: string;
@@ -10,6 +11,25 @@ interface AbuseIPDBEntry {
   countryCode?: string;
   totalReports?: number;
   lastReportedAt?: string;
+}
+
+/**
+ * Validate the AbuseIPDB settings of a threat_intel integration config (before they go into the request URL).
+ * Returns an error message, or null when the config is acceptable. Missing values use the defaults.
+ */
+export function threatIntelConfigError(config: Record<string, any>): string | null {
+  const intIn = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+  if (config.confidenceMinimum !== undefined && !intIn(config.confidenceMinimum, 25, 100)) {
+    return '"confidenceMinimum" must be an integer between 25 and 100';
+  }
+  if (config.maxResults !== undefined && !intIn(config.maxResults, 1, 10000)) return '"maxResults" must be an integer between 1 and 10000';
+  if (config.expiryDays !== undefined && !intIn(config.expiryDays, 1, 365)) return '"expiryDays" must be an integer between 1 and 365';
+  if (config.autoBlock !== undefined && typeof config.autoBlock !== 'boolean') return '"autoBlock" must be true or false';
+  if (config.autoBlockPolicySetId !== undefined && config.autoBlockPolicySetId !== null && config.autoBlockPolicySetId !== ''
+      && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(config.autoBlockPolicySetId))) {
+    return '"autoBlockPolicySetId" must be a policy set id (uuid)';
+  }
+  return null;
 }
 
 /**
@@ -44,12 +64,15 @@ export async function syncAbuseIPDB(integrationId: string, actorUserId?: string 
     throw new Error('AbuseIPDB API key is required. Set it in config: {"apiKey": "your-key", "confidenceMinimum": 90}');
   }
 
-  const confidenceMin = config.confidenceMinimum ?? 90;
-  const maxResults = Math.min(config.maxResults ?? 100, 10000);
-  const expiryDays = config.expiryDays ?? 7;
+  const configError = threatIntelConfigError(config);
+  if (configError) throw new Error(`Invalid AbuseIPDB settings: ${configError}`);
+  const confidenceMin: number = config.confidenceMinimum ?? 90;
+  const maxResults: number = config.maxResults ?? 100;
+  const expiryDays: number = config.expiryDays ?? 7;
 
   // Call AbuseIPDB Blacklist API
-  const url = `https://api.abuseipdb.com/api/v2/blacklist?confidenceMinimum=${confidenceMin}&limit=${maxResults}`;
+  const query = new URLSearchParams({ confidenceMinimum: String(confidenceMin), limit: String(maxResults) });
+  const url = `https://api.abuseipdb.com/api/v2/blacklist?${query.toString()}`;
   const resp = await fetch(url, {
     headers: { 'Key': config.apiKey, 'Accept': 'application/json' },
     signal: AbortSignal.timeout(30000),
@@ -64,11 +87,7 @@ export async function syncAbuseIPDB(integrationId: string, actorUserId?: string 
   const entries = data.data || [];
   const expiresAt = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000);
 
-  // Ensure unique index for upsert
-  await pool.query(
-    `CREATE UNIQUE INDEX IF NOT EXISTS idx_threat_intel_unique ON threat_intel_entries (integration_id, entry_type, value)`
-  );
-
+  // The upsert below relies on the unique index idx_threat_intel_unique (migration 049).
   let newEntries = 0;
   let updatedEntries = 0;
 
@@ -166,14 +185,21 @@ async function createAutoBlockRules(
         ORDER BY version_number DESC`,
       [policySetId, base?.version_number ?? 0]
     );
+    let reusableDraft = openVersions.find(
+      (v: any) => v.status === 'DRAFT' && String(v.change_summary ?? '').startsWith(AUTO_BLOCK_SUMMARY_PREFIX)
+    );
+    if (reusableDraft) {
+      // Lock the draft like every other rule writer (a concurrent submit/approve or rule edit waits, or has
+      // already moved it out of DRAFT, in which case a new version is created instead).
+      const lock = await lockEditableVersion(client, reusableDraft.id);
+      if (!lock.ok || lock.version.status !== 'DRAFT') reusableDraft = undefined;
+      else reusableDraft = { ...reusableDraft, change_summary: lock.version.change_summary };
+    }
     for (const v of openVersions) {
       for (const r of await loadVersionRules(client, v.id)) {
         if (isInboundCidrDeny(r)) alreadyBlocked.add(normalizeExistingCidr(r.source_value));
       }
     }
-    const reusableDraft = openVersions.find(
-      (v: any) => v.status === 'DRAFT' && String(v.change_summary ?? '').startsWith(AUTO_BLOCK_SUMMARY_PREFIX)
-    );
 
     const maxRules = 100;
     const newRules: Array<{ cidr: string; entry: AbuseIPDBEntry }> = [];
@@ -225,6 +251,8 @@ async function createAutoBlockRules(
         comment: `Threat Intel: AbuseIPDB confidence ${entry.abuseConfidenceScore}%${entry.countryCode ? ` (${entry.countryCode})` : ''}`,
       });
     }
+    // Separation of duties: whoever ran the sync changed this version's content and may not approve it.
+    await recordPolicyVersionEditor(client, versionId, actorUserId);
     // New draft: keep all existing rules (all columns), shifted after the new DENY rules, preserving order.
     if (!reusableDraft) {
       for (const r of existingRules) {

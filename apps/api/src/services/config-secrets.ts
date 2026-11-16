@@ -12,7 +12,7 @@ import type { PoolClient } from 'pg';
 
 import { pool } from '../db/pool.js';
 import { decryptBlob, encryptBlob } from './crypto.js';
-import { MASK_PREFIX, maskConfigSecrets, maskUrlSecrets, mergeConfigSecrets } from './secret-mask.js';
+import { MASK_PREFIX, isMaskedValue, isSensitiveKey, maskConfigSecrets, maskUrlSecrets, mergeConfigSecrets } from './secret-mask.js';
 
 export type ConfigKind = 'integration' | 'notification_channel';
 
@@ -181,4 +181,65 @@ export async function migratePlaintextConfigs(): Promise<{ integrations: number;
     }
   }
   return result;
+}
+
+// ---- Destination changes (F-10) ------------------------------------------------------------------------------------
+
+const DESTINATION_KEYS: Record<ConfigKind, readonly string[]> = {
+  notification_channel: ['url', 'webhookUrl'],
+  integration: ['host', 'url', 'webhookUrl', 'baseUrl', 'endpoint', 'apiUrl'],
+};
+
+function destinationHostOf(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const v = value.trim();
+  try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) return new URL(v).hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  } catch {
+    return v.toLowerCase();
+  }
+  return v.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+}
+
+/** The destination hosts of a config ("url=hooks.example.com"), or null when it has none. */
+export function configDestination(kind: ConfigKind, config: Record<string, any> | null | undefined): string | null {
+  const parts: string[] = [];
+  for (const k of DESTINATION_KEYS[kind]) {
+    const h = destinationHostOf(config?.[k]);
+    if (h) parts.push(`${k}=${h}`);
+  }
+  return parts.length ? parts.join(' ') : null;
+}
+
+/**
+ * When an update sends a config to a different destination host, secrets that the update did not re-enter
+ * (omitted or sent back masked) must not follow it: an admin who only sees masked values could otherwise point
+ * the channel at a server of their choice and receive the stored Authorization header or API key.
+ * Returns the secret keys that would be kept for the new destination (empty: fine) and the old/new destination.
+ */
+export function secretsKeptForNewDestination(
+  kind: ConfigKind,
+  existing: Record<string, any>,
+  incoming: Record<string, any>,
+  merged: Record<string, any>
+): { from: string | null; to: string | null; changed: boolean; keptSecrets: string[] } {
+  const from = configDestination(kind, existing);
+  const to = configDestination(kind, merged);
+  const changed = from !== null && from !== to;
+  const keptSecrets: string[] = [];
+  if (!changed) return { from, to, changed, keptSecrets };
+  for (const [k, v] of Object.entries(merged)) {
+    if (!isSensitiveKey(k) || v === undefined || v === null || v === '') continue;
+    const reEntered = k in incoming && !isMaskedValue(incoming[k]);
+    if (!reEntered && existing[k] === v) keptSecrets.push(k);
+  }
+  const prevHeaders = existing.customHeaders && typeof existing.customHeaders === 'object' ? existing.customHeaders : {};
+  const inHeaders = incoming.customHeaders && typeof incoming.customHeaders === 'object' ? incoming.customHeaders : null;
+  const mergedHeaders = merged.customHeaders && typeof merged.customHeaders === 'object' ? merged.customHeaders : {};
+  for (const [h, v] of Object.entries(mergedHeaders)) {
+    if (typeof v !== 'string' || !v) continue;
+    const reEntered = inHeaders !== null && h in inHeaders && !isMaskedValue(inHeaders[h]);
+    if (!reEntered && prevHeaders[h] === v) keptSecrets.push(`customHeaders.${h}`);
+  }
+  return { from, to, changed, keptSecrets };
 }

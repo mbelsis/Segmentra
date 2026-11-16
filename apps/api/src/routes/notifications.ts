@@ -3,12 +3,15 @@ import { z } from 'zod';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
-import { sendTestToChannel, validateWebhookUrl } from '../services/notifications.js';
+import { auditRequest } from '../services/audit.js';
+import { NOTIFICATION_EVENT_TYPES, sendTestToChannel, validateWebhookUrl } from '../services/notifications.js';
 import {
+  configDestination,
   deleteConfigSecret,
   loadFullConfig,
   maskChannelConfig,
   mergeChannelConfig,
+  secretsKeptForNewDestination,
   storeFullConfig,
 } from '../services/config-secrets.js';
 
@@ -97,11 +100,14 @@ notificationsRouter.post('/channels', requireRole('admin'), async (req, res) => 
     throw e;
   }
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ($1, 'NOTIFICATION_CHANNEL_CREATE', 'notification_channel', $2, $3)`,
-    [userId, rows[0].id, JSON.stringify({ name: b.name, type: b.type })]
-  );
+  await auditRequest(req, {
+    actorUserId: userId,
+    action: 'NOTIFICATION_CHANNEL_CREATE',
+    entityType: 'notification_channel',
+    entityId: rows[0].id,
+    // Destination host only: the URL path/query and headers may carry tokens.
+    metadata: { name: b.name, type: b.type, enabled: b.enabled, destination: configDestination('notification_channel', b.config) },
+  });
 
   res.status(201).json({ channel: redactChannel(rows[0]) });
 });
@@ -112,16 +118,28 @@ notificationsRouter.put('/channels/:id', requireRole('admin'), async (req, res) 
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
-  const existingRes = await pool.query(`SELECT name, type, config, config_secret_id FROM notification_channels WHERE id = $1`, [req.params.id]);
+  const existingRes = await pool.query(`SELECT name, type, enabled, config, config_secret_id FROM notification_channels WHERE id = $1`, [req.params.id]);
   if (!existingRes.rows[0]) return res.status(404).json({ error: 'not_found' });
+  const before = existingRes.rows[0];
   let displayConfig: Record<string, any> | null = null;
   let configSecretId: string | null = null;
+  let destination: { from: string | null; to: string | null; changed: boolean } | null = null;
   if (b.config) {
-    const mergedConfig = mergeChannelConfig(await loadFullConfig(existingRes.rows[0]), b.config);
-    const configError = await validateChannelConfig(b.type ?? existingRes.rows[0].type, mergedConfig);
+    const existingConfig = await loadFullConfig(before);
+    const mergedConfig = mergeChannelConfig(existingConfig, b.config);
+    const configError = await validateChannelConfig(b.type ?? before.type, mergedConfig);
     if (configError) return res.status(400).json({ error: 'invalid_webhook_url', message: configError });
+    const dest = secretsKeptForNewDestination('notification_channel', existingConfig, b.config, mergedConfig);
+    if (dest.keptSecrets.length > 0) {
+      return res.status(400).json({
+        error: 'secrets_required_for_new_destination',
+        message: `The destination changed (${dest.from} -> ${dest.to ?? 'none'}): re-enter ${dest.keptSecrets.join(', ')} (or send an empty value to clear it). Stored secrets are never sent to a new destination.`,
+        fields: dest.keptSecrets,
+      });
+    }
+    destination = { from: dest.from, to: dest.to, changed: dest.changed };
     const stored = await storeFullConfig(
-      'notification_channel', b.name ?? existingRes.rows[0].name, mergedConfig, existingRes.rows[0].config_secret_id
+      'notification_channel', b.name ?? before.name, mergedConfig, before.config_secret_id
     );
     displayConfig = stored.displayConfig;
     configSecretId = stored.secretId;
@@ -137,25 +155,43 @@ notificationsRouter.put('/channels/:id', requireRole('admin'), async (req, res) 
      configSecretId]
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  const changes: Record<string, { old: unknown; new: unknown }> = {};
+  for (const [k, col] of [['name', 'name'], ['type', 'type'], ['enabled', 'enabled']] as const) {
+    if (before[col] !== rows[0][col]) changes[k] = { old: before[col], new: rows[0][col] };
+  }
+  await auditRequest(req, {
+    action: 'NOTIFICATION_CHANNEL_UPDATE',
+    entityType: 'notification_channel',
+    entityId: req.params.id,
+    metadata: {
+      name: rows[0].name,
+      changes,
+      configChanged: Boolean(b.config),
+      ...(destination?.changed ? { destinationChanged: true, oldDestination: destination.from, newDestination: destination.to } : {}),
+    },
+  });
   res.json({ channel: redactChannel(rows[0]) });
 });
 
 // Delete channel
 notificationsRouter.delete('/channels/:id', requireRole('admin'), async (req, res) => {
-  const { rows: deleted } = await pool.query(`DELETE FROM notification_channels WHERE id = $1 RETURNING config_secret_id`, [req.params.id]);
+  const { rows: deleted } = await pool.query(
+    `DELETE FROM notification_channels WHERE id = $1 RETURNING name, type, config, config_secret_id`, [req.params.id]
+  );
   if (!deleted[0]) return res.status(404).json({ error: 'not_found' });
   await deleteConfigSecret(deleted[0].config_secret_id);
+  await auditRequest(req, {
+    action: 'NOTIFICATION_CHANNEL_DELETE',
+    entityType: 'notification_channel',
+    entityId: req.params.id,
+    metadata: { name: deleted[0].name, type: deleted[0].type, destination: configDestination('notification_channel', maskChannelConfig(deleted[0].config)) },
+  });
   res.json({ ok: true });
 });
 
 // Add notification rule to channel
 const ruleSchema = z.object({
-  eventType: z.enum([
-    'POLICY_SUBMITTED', 'POLICY_APPROVED', 'POLICY_REJECTED',
-    'DEPLOYMENT_STARTED', 'DEPLOYMENT_COMPLETED', 'DEPLOYMENT_FAILED',
-    'COMPLIANCE_DRIFT', 'POLICY_EXPIRING_SOON', 'POLICY_EXPIRED',
-    'EXCESSIVE_RULES_DETECTED', 'AUDIT_RESTORE_FAILED',
-  ]),
+  eventType: z.enum(NOTIFICATION_EVENT_TYPES),
   enabled: z.boolean().default(true),
   // Field-equality filter on the event payload (see notificationFilterMatches in services/notifications.ts):
   // { "field": value | [value, ...] }, all keys must match.
@@ -172,7 +208,7 @@ notificationsRouter.post('/channels/:id/rules', requireRole('admin'), async (req
 
   const filterJson = b.filter && Object.keys(b.filter).length > 0 ? JSON.stringify(b.filter) : null;
 
-  const channel = await pool.query(`SELECT 1 FROM notification_channels WHERE id::text = $1`, [req.params.id]);
+  const channel = await pool.query(`SELECT name FROM notification_channels WHERE id::text = $1`, [req.params.id]);
   if (!channel.rows[0]) return res.status(404).json({ error: 'not_found' });
 
   // Same channel + event type + filter would only send the same message twice.
@@ -191,6 +227,12 @@ notificationsRouter.post('/channels/:id/rules', requireRole('admin'), async (req
        VALUES ($1, $2, $3, $4) RETURNING *`,
       [req.params.id, b.eventType, b.enabled, filterJson]
     );
+    await auditRequest(req, {
+      action: 'NOTIFICATION_RULE_ADD',
+      entityType: 'notification_rule',
+      entityId: rows[0].id,
+      metadata: { channelId: req.params.id, channelName: channel.rows[0].name, eventType: b.eventType, enabled: b.enabled, filter: b.filter ?? null },
+    });
     res.status(201).json({ rule: rows[0] });
   } catch (e: any) {
     if (e?.code === '23505') {
@@ -202,8 +244,19 @@ notificationsRouter.post('/channels/:id/rules', requireRole('admin'), async (req
 
 // Delete notification rule
 notificationsRouter.delete('/rules/:ruleId', requireRole('admin'), async (req, res) => {
-  const { rowCount } = await pool.query(`DELETE FROM notification_rules WHERE id = $1`, [req.params.ruleId]);
-  if (!rowCount) return res.status(404).json({ error: 'not_found' });
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.ruleId)) return res.status(404).json({ error: 'not_found' });
+  const { rows: deleted } = await pool.query(
+    `DELETE FROM notification_rules nr WHERE nr.id = $1
+     RETURNING nr.channel_id, nr.event_type, nr.filter, (SELECT name FROM notification_channels WHERE id = nr.channel_id) AS channel_name`,
+    [req.params.ruleId]
+  );
+  if (!deleted[0]) return res.status(404).json({ error: 'not_found' });
+  await auditRequest(req, {
+    action: 'NOTIFICATION_RULE_DELETE',
+    entityType: 'notification_rule',
+    entityId: req.params.ruleId,
+    metadata: { channelId: deleted[0].channel_id, channelName: deleted[0].channel_name, eventType: deleted[0].event_type, filter: deleted[0].filter ?? null },
+  });
   res.json({ ok: true });
 });
 

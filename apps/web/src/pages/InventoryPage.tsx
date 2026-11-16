@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 
-import { api } from '../lib/api';
+import { api, errorMessage } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
 
 /** "web-creds (tag web)", "demo-boxes (global)", ... for a host's effective_credential. */
@@ -118,6 +118,9 @@ export function InventoryPage() {
   const [evaluatingAll, setEvaluatingAll] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
+  // VLAN create/edit/delete errors, shown next to the VLAN form (e.g. 403 management_vlan_admin_only,
+  // 409 management_vlan_in_use, 400 management_vlan_subnet_too_wide).
+  const [vlanError, setVlanError] = useState<string | null>(null);
 
   useEffect(() => {
     loadData();
@@ -688,15 +691,16 @@ export function InventoryPage() {
 
   async function saveVlan() {
     if (!vlanName.trim()) {
-      setError('VLAN name is required');
+      setVlanError('VLAN name is required');
       return;
     }
     const tagNum = parseInt(vlanTag.trim());
     if (isNaN(tagNum) || tagNum < 1 || tagNum > 4094) {
-      setError('VLAN tag must be a number between 1 and 4094');
+      setVlanError('VLAN tag must be a number between 1 and 4094');
       return;
     }
     setError(null);
+    setVlanError(null);
     try {
       if (editingVlan) {
         const r = await api.updateVlan(editingVlan, {
@@ -718,19 +722,20 @@ export function InventoryPage() {
       resetVlanForm();
       loadData(); // Reload to get fresh data from database
     } catch (e: any) {
-      setError(String(e?.message ?? e));
+      setVlanError(errorMessage(e));
     }
   }
 
   async function deleteVlan(id: string) {
     if (!confirm('Are you sure you want to delete this VLAN?')) return;
     setError(null);
+    setVlanError(null);
     try {
       await api.deleteVlan(id);
       setVlans((prev) => prev.filter(v => v.id !== id));
       loadData(); // Reload to get fresh data from database
     } catch (e: any) {
-      setError(String(e?.message ?? e));
+      setVlanError(errorMessage(e));
     }
   }
 
@@ -860,19 +865,20 @@ export function InventoryPage() {
                 <div className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
                   <div className="form-group">
                     <label>Swarm name</label>
-                    <input value={hostSwarmCluster} onChange={(e) => setHostSwarmCluster(e.target.value)} placeholder="empty = not a Swarm node" />
+                    <input value={hostSwarmCluster} onChange={(e) => setHostSwarmCluster(e.target.value)} placeholder="empty = not a Swarm node" disabled={!isAdmin} />
                     <small>Nodes with the same name are peers: their Swarm ports (2377, 7946, 4789) are always allowed.</small>
+                    {!isAdmin && <small style={{ display: 'block' }}>Only admins can set or change the Swarm name, role and address (they open the Swarm ports to this node on its peers).</small>}
                   </div>
                   <div className="form-group">
                     <label>Swarm role</label>
-                    <select value={hostSwarmRole} onChange={(e) => setHostSwarmRole(e.target.value === 'manager' ? 'manager' : 'worker')} disabled={!hostSwarmCluster.trim()}>
+                    <select value={hostSwarmRole} onChange={(e) => setHostSwarmRole(e.target.value === 'manager' ? 'manager' : 'worker')} disabled={!isAdmin || !hostSwarmCluster.trim()}>
                       <option value="worker">Worker</option>
                       <option value="manager">Manager (also accepts 2377/tcp)</option>
                     </select>
                   </div>
                   <div className="form-group">
                     <label>Swarm address</label>
-                    <input value={hostSwarmAddr} onChange={(e) => setHostSwarmAddr(e.target.value)} placeholder="defaults to the management IP" disabled={!hostSwarmCluster.trim()} />
+                    <input value={hostSwarmAddr} onChange={(e) => setHostSwarmAddr(e.target.value)} placeholder="defaults to the management IP" disabled={!isAdmin || !hostSwarmCluster.trim()} />
                     <small>The node's --advertise-addr, as its peers see it.</small>
                   </div>
                 </div>
@@ -954,6 +960,11 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                   <li><strong>firewall_backend</strong> (optional) - auto, nftables, iptables, firewalld, or ufw (default: auto)</li>
                   <li><strong>enabled</strong> (optional) - true/false (default: true)</li>
                 </ul>
+                <div style={{ marginTop: 4 }}>
+                  Header names must be exactly these column names (case, spaces and <code>-</code> vs <code>_</code> do not matter);
+                  any other column is ignored and listed after the import. A row for an existing hostname updates that host:
+                  missing columns and <strong>empty cells keep the existing value</strong>. Defaults apply to new hosts only.
+                </div>
               </div>
             </div>
             <div className="form-group">
@@ -975,6 +986,9 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                 <div style={{ fontWeight: 'bold', marginBottom: 8 }}>
                   Import Complete: {importResults.imported} imported, {importResults.failed} failed
                 </div>
+                {Array.isArray(importResults.ignoredColumns) && importResults.ignoredColumns.length > 0 && (
+                  <div style={{ marginBottom: 8 }}>Ignored column(s) (not a known header): {importResults.ignoredColumns.join(', ')}</div>
+                )}
                 {importResults.failed > 0 && (
                   <div style={{ marginTop: 8 }}>
                     <strong>Failed imports:</strong>
@@ -1169,11 +1183,17 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                       {complianceStatuses.has(h.id) ? (
                         (() => {
                           const status = complianceStatuses.get(h.id);
-                          const color = status.status === 'compliant' ? '#4caf50' : status.status === 'drifted' ? '#ff9800' : status.status === 'unknown' ? '#9e9e9e' : '#f44336';
-                          const label = status.status === 'compliant' ? 'Compliant' : status.status === 'drifted' ? 'Drifted' : status.status === 'unknown' ? 'Unknown' : 'Error';
+                          // Known statuses get their colour; anything newer (not_assessed, ...) a neutral grey with its own name.
+                          const known: Record<string, [string, string]> = {
+                            compliant: ['#4caf50', 'Compliant'], drifted: ['#ff9800', 'Drifted'], unknown: ['#9e9e9e', 'Unknown'], error: ['#f44336', 'Error'],
+                          };
+                          const [color, label] = known[status.status] ?? ['#9e9e9e', String(status.status ?? 'unknown').replace(/_/g, ' ')];
+                          const why = status.reason === 'bypass_possible'
+                            ? 'Rules ahead of the Segmentra jump can accept traffic before Segmentra sees it'
+                            : status.reason ? String(status.reason).replace(/_/g, ' ') : (status.message || status.error || undefined);
                           return (
-                            <span style={{ color, fontWeight: 500, fontSize: '0.9em' }}>
-                              {label}
+                            <span style={{ color, fontWeight: 500, fontSize: '0.9em' }} title={why}>
+                              {label}{status.reason === 'bypass_possible' ? ' (bypass possible)' : ''}
                             </span>
                           );
                         })()
@@ -1336,6 +1356,12 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
       {/* VLANs Tab */}
       {activeTab === 'vlans' && (
         <>
+          {vlanError && (
+            <div className="error-banner" role="alert" style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+              <span>{vlanError}</span>
+              <button type="button" className="btn-small btn-secondary" onClick={() => setVlanError(null)}>Dismiss</button>
+            </div>
+          )}
           {canEdit && (
           <div className="card">
             <h3>{editingVlan ? 'Edit VLAN' : 'Create VLAN'}</h3>

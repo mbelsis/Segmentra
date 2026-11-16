@@ -111,12 +111,27 @@ async function main() {
     console.log('  SKIP  tamper detection (no segmentra database container found)');
   } else {
     const id = base.json.id;
-    psql(`UPDATE compliance_reports SET content = jsonb_set(content, '{generatedBy}', '"mallory"') WHERE id = '${id}'`);
-    const tampered = await get(op, id);
-    const tamperedHtml = await get(op, id, '?format=html');
-    check('a stored report that was altered is reported as not intact (JSON and HTML)', tampered.json.integrity.verified === false && /MISMATCH/.test(tamperedHtml.text));
-    psql(`UPDATE compliance_reports SET content = jsonb_set(content, '{generatedBy}', to_jsonb('${c0.generatedBy}'::text)) WHERE id = '${id}'`);
-    check('restoring the original content makes it verify again', (await get(op, id)).json.integrity.verified === true);
+    const refused = psql(`UPDATE compliance_reports SET title = 'x' WHERE id = '${id}'`);
+    const refusedDelete = psql(`DELETE FROM compliance_reports WHERE id = '${id}'`);
+    check('the database refuses UPDATE and DELETE of a stored report (trigger)', refused.status !== 0 && /immutable/.test(refused.stderr) && refusedDelete.status !== 0 && (await get(op, id)).status === 200);
+    check('a new report is protected by a keyed HMAC (not legacy)', baseRead.json.integrity.algorithm === 'hmac-sha256' && baseRead.json.integrity.legacy === false);
+    // Tampering needs the table owner to disable the trigger; the check must still notice it.
+    psql(`ALTER TABLE compliance_reports DISABLE TRIGGER compliance_reports_immutable`);
+    try {
+      psql(`UPDATE compliance_reports SET content = jsonb_set(content, '{generatedBy}', '"mallory"') WHERE id = '${id}'`);
+      const tampered = await get(op, id);
+      const tamperedHtml = await get(op, id, '?format=html');
+      check('a stored report that was altered is reported as not intact (JSON and HTML)', tampered.json.integrity.verified === false && /MISMATCH/.test(tamperedHtml.text));
+      // Recomputing the unkeyed SHA-256 (all a database writer can do) does not make it verify: the HMAC needs the KEK.
+      const forged = await (async () => { const { createHash } = await import('node:crypto'); const canon = (v) => v === undefined ? 'null' : Array.isArray(v) ? `[${v.map(canon).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}` : JSON.stringify(v); return createHash('sha256').update(canon({ ...c0, generatedBy: 'mallory' }), 'utf8').digest('hex'); })();
+      psql(`UPDATE compliance_reports SET content_sha256 = '${forged}' WHERE id = '${id}'`);
+      const rehashed = await get(op, id);
+      check('re-hashing the altered content with SHA-256 is still detected (keyed HMAC)', rehashed.json.integrity.sha256Matches === true && rehashed.json.integrity.verified === false);
+      psql(`UPDATE compliance_reports SET content = jsonb_set(content, '{generatedBy}', to_jsonb('${c0.generatedBy}'::text)), content_sha256 = '${base.json.sha256}' WHERE id = '${id}'`);
+      check('restoring the original content makes it verify again', (await get(op, id)).json.integrity.verified === true);
+    } finally {
+      psql(`ALTER TABLE compliance_reports ENABLE TRIGGER compliance_reports_immutable`);
+    }
   }
 
   console.log(`\n(created ${Date.now() - ts} ms of fixture; test data stays in the development database)`);

@@ -3,10 +3,11 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 
 import { pool } from '../db/pool.js';
-import { recordPolicyVersionEditor } from '../lib/policy-editors.js';
+import { MAX_ORDER_INDEX, RULE_ORDER_SQL, containsNul, recordPolicyVersionEditor } from '../lib/policy-editors.js';
 import {
   INTERFACE_NAME_REGEX,
   INTERFACE_ROLE_REGEX,
+  normalizePorts,
   ruleCommentSchema,
   validateRuleSemantics,
 } from '../lib/rule-validation.js';
@@ -56,7 +57,7 @@ const interfaceScopeSchema = z
 
 const ruleDocSchema = z
   .object({
-    order: z.number().int().min(0).optional(),
+    order: z.number().int().min(0).max(MAX_ORDER_INDEX).optional(),
     direction: z.enum(['IN', 'OUT', 'BOTH', 'FORWARD']).default('IN'),
     action: z.enum(['ALLOW', 'DENY']),
     // Either protocol (+ ports) or a service from the IoT/OT protocol catalog (docs/iot.md), which expands to one rule per transport.
@@ -252,6 +253,7 @@ function pathOf(base: string, issuePath: Array<string | number>): string {
 
 /** Validate a parsed document and resolve every name to an id. Collects all problems. */
 export async function normalizeDocument(raw: unknown, db: Pick<PoolClient, 'query'> = pool): Promise<{ policy?: NormalizedPolicy; problems: Problem[] }> {
+  if (containsNul(raw)) return { problems: [{ path: '(document)', message: 'the document must not contain NUL characters' }] };
   const parsed = policyDocumentSchema.safeParse(raw);
   if (!parsed.success) {
     return { problems: parsed.error.issues.map((i) => ({ path: pathOf('', i.path) || '(document)', message: i.message })) };
@@ -295,7 +297,7 @@ export async function normalizeDocument(raw: unknown, db: Pick<PoolClient, 'quer
     const baseOrder = r.order ?? (i + 1) * 10;
 
     // protocol/ports, or a catalog service (one rule per transport: DNP3 is tcp and udp, so it becomes two rules)
-    const explicitPorts = r.ports === undefined || r.ports === null || String(r.ports).trim() === '' ? null : String(r.ports).replace(/\s+/g, '');
+    const explicitPorts = r.ports === undefined || r.ports === null || String(r.ports).trim() === '' ? null : normalizePorts(String(r.ports).replace(/\s+/g, ''));
     let variants: Array<{ protocol: string; ports: string | null }> = [];
     if (r.service !== undefined) {
       if (r.protocol !== undefined || explicitPorts !== null) {
@@ -327,6 +329,10 @@ export async function normalizeDocument(raw: unknown, db: Pick<PoolClient, 'quer
 
     for (const [vi, variant] of variants.entries()) {
       const orderIndex = baseOrder + vi;
+      if (orderIndex > MAX_ORDER_INDEX) {
+        problems.push({ path: `${p}.order`, message: `order must be at most ${MAX_ORDER_INDEX}` });
+        continue;
+      }
       if (seenOrders.has(orderIndex)) {
         problems.push({ path: `${p}.order`, message: `order ${orderIndex} is used more than once${r.service && vi > 0 ? ' (a service with several transports uses consecutive order numbers)' : ''}` });
       }
@@ -490,8 +496,15 @@ export async function applyPolicy(
   const summary = policy.changeSummary ?? `Imported from ${opts.source}`;
   const warnings: string[] = interfaceScopeWarnings(policy);
 
-  const existing = (await client.query(`SELECT * FROM policy_sets WHERE name = $1 ORDER BY created_at`, [policy.name])).rows;
-  if (existing.length > 1) throw new ImportError(409, 'ambiguous_policy_set', `${existing.length} policy sets are named "${policy.name}"; rename them so the name is unique`);
+  // Serialise imports of one name (two concurrent first imports must not both create the policy set). Names are
+  // unique case-insensitively: a set whose name differs only in case is a conflict, not a match.
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`segmentra-policy-set-name:${policy.name.trim().toLowerCase()}`]);
+  const sameName = (await client.query(`SELECT * FROM policy_sets WHERE lower(name) = lower($1) ORDER BY created_at`, [policy.name])).rows;
+  if (sameName.length > 1) throw new ImportError(409, 'ambiguous_policy_set', `${sameName.length} policy sets are named "${policy.name}" (compared case-insensitively); rename them so the name is unique`);
+  if (sameName.length === 1 && sameName[0].name !== policy.name) {
+    throw new ImportError(409, 'policy_set_name_taken', `A policy set named "${sameName[0].name}" already exists; policy set names are compared case-insensitively. Use the exact name "${sameName[0].name}" to update it, or choose another name.`);
+  }
+  const existing = sameName;
 
   const addRules = async (versionId: string) => {
     for (const r of policy.rules) await insertRule(client, versionId, r.orderIndex, r);
@@ -626,7 +639,7 @@ function nameOrId(type: string, value: string, refs: Refs): any {
 export async function buildExportDocument(policySetId: string, version: { id: string; version_number: number; interface_scope_type: string; interface_scope_roles: string[] | null; interface_scope_names: string[] | null; change_summary: string | null }) {
   const refs = await loadRefs();
   const set = (await pool.query(`SELECT * FROM policy_sets WHERE id = $1`, [policySetId])).rows[0];
-  const rules = (await pool.query(`SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`, [version.id])).rows;
+  const rules = (await pool.query(`SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY ${RULE_ORDER_SQL}`, [version.id])).rows;
 
   const scope: any = { type: set.scope_type };
   if (set.scope_type === 'TAG') scope.tag = refs.tagName.get(set.scope_tag_id) ?? set.scope_tag_id;

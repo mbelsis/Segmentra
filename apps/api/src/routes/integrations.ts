@@ -3,14 +3,33 @@ import { z } from 'zod';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { auditRequest } from '../services/audit.js';
 import {
+  configDestination,
   deleteConfigSecret,
   loadFullConfig,
   maskIntegrationConfig,
   mergeIntegrationConfig,
+  secretsKeptForNewDestination,
   storeFullConfig,
 } from '../services/config-secrets.js';
-import { invalidateSiemIntegrationCache } from '../services/siem-forwarder.js';
+import { invalidateSiemIntegrationCache, siemDestinationError } from '../services/siem-forwarder.js';
+import { threatIntelConfigError } from '../services/threat-intel-abuseipdb.js';
+
+/** Type-specific checks of a (merged) integration config. Returns an error message or null. */
+function integrationConfigError(type: string, config: Record<string, any>): string | null {
+  if (type === 'siem') {
+    if (config.host === undefined && config.port === undefined) return null; // not configured yet
+    const hostError = siemDestinationError(config.host);
+    if (hostError) return hostError;
+    const port = Number(config.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return 'SIEM "port" must be an integer between 1 and 65535';
+    if (config.protocol !== undefined && config.protocol !== 'udp' && config.protocol !== 'tcp') return 'SIEM "protocol" must be "udp" or "tcp"';
+    return null;
+  }
+  if (type === 'threat_intel') return threatIntelConfigError(config);
+  return null;
+}
 
 /**
  * Never return API keys / tokens. The full config lives encrypted in secret_store
@@ -92,6 +111,8 @@ integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
   const parsed = integrationSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
+  const configError = integrationConfigError(b.type, b.config);
+  if (configError) return res.status(400).json({ error: 'invalid_config', message: configError });
 
   const userRes = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [req.auth!.username]);
   const userId = userRes.rows[0]?.id ?? null;
@@ -111,11 +132,13 @@ integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
     throw e;
   }
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ($1, 'INTEGRATION_CREATE', 'integration', $2, $3)`,
-    [userId, rows[0].id, JSON.stringify({ type: b.type, provider: b.provider, name: b.name })]
-  );
+  await auditRequest(req, {
+    actorUserId: userId,
+    action: 'INTEGRATION_CREATE',
+    entityType: 'integration',
+    entityId: rows[0].id,
+    metadata: { type: b.type, provider: b.provider, name: b.name, enabled: b.enabled, destination: configDestination('integration', b.config) },
+  });
 
   invalidateSiemIntegrationCache();
   res.status(201).json({ integration: redactIntegration(rows[0]) });
@@ -127,13 +150,27 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
-  // Masked secrets ("••••1234") or omitted secret keys keep the stored value.
+  // Masked secrets ("••••1234") or omitted secret keys keep the stored value, but never for a new destination.
+  const existing = await pool.query(`SELECT type, name, provider, enabled, config, config_secret_id FROM integrations WHERE id = $1`, [req.params.id]);
+  if (!existing.rows[0]) return res.status(404).json({ error: 'not_found' });
+  const before = existing.rows[0];
   let displayConfig: Record<string, unknown> | null = null;
   let configSecretId: string | null = null;
+  let destination: { from: string | null; to: string | null; changed: boolean } | null = null;
   if (b.config) {
-    const existing = await pool.query(`SELECT name, config, config_secret_id FROM integrations WHERE id = $1`, [req.params.id]);
-    if (!existing.rows[0]) return res.status(404).json({ error: 'not_found' });
-    const merged = mergeIntegrationConfig(await loadFullConfig(existing.rows[0]), b.config);
+    const existingConfig = await loadFullConfig(existing.rows[0]);
+    const merged = mergeIntegrationConfig(existingConfig, b.config);
+    const configError = integrationConfigError(b.type ?? before.type, merged);
+    if (configError) return res.status(400).json({ error: 'invalid_config', message: configError });
+    const dest = secretsKeptForNewDestination('integration', existingConfig, b.config, merged);
+    if (dest.keptSecrets.length > 0) {
+      return res.status(400).json({
+        error: 'secrets_required_for_new_destination',
+        message: `The destination changed (${dest.from} -> ${dest.to ?? 'none'}): re-enter ${dest.keptSecrets.join(', ')} (or send an empty value to clear it). Stored secrets are never sent to a new destination.`,
+        fields: dest.keptSecrets,
+      });
+    }
+    destination = { from: dest.from, to: dest.to, changed: dest.changed };
     const stored = await storeFullConfig('integration', b.name ?? existing.rows[0].name, merged, existing.rows[0].config_secret_id);
     displayConfig = stored.displayConfig;
     configSecretId = stored.secretId;
@@ -157,11 +194,21 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-    [req.auth!.username, 'INTEGRATION_UPDATE', 'integration', req.params.id, JSON.stringify({ name: rows[0].name })]
-  );
+  const changes: Record<string, { old: unknown; new: unknown }> = {};
+  for (const col of ['type', 'provider', 'name', 'enabled'] as const) {
+    if (before[col] !== rows[0][col]) changes[col] = { old: before[col], new: rows[0][col] };
+  }
+  await auditRequest(req, {
+    action: 'INTEGRATION_UPDATE',
+    entityType: 'integration',
+    entityId: req.params.id,
+    metadata: {
+      name: rows[0].name,
+      changes,
+      configChanged: Boolean(b.config),
+      ...(destination?.changed ? { destinationChanged: true, oldDestination: destination.from, newDestination: destination.to } : {}),
+    },
+  });
 
   invalidateSiemIntegrationCache();
   res.json({ integration: redactIntegration(rows[0]) });
@@ -169,16 +216,22 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
 
 // Delete integration
 integrationsRouter.delete('/:id', requireRole('admin'), async (req, res) => {
-  const { rows: deleted } = await pool.query(`DELETE FROM integrations WHERE id = $1 RETURNING config_secret_id`, [req.params.id]);
+  const { rows: deleted } = await pool.query(
+    `DELETE FROM integrations WHERE id = $1 RETURNING type, provider, name, config, config_secret_id`, [req.params.id]
+  );
   if (!deleted[0]) return res.status(404).json({ error: 'not_found' });
   await deleteConfigSecret(deleted[0].config_secret_id);
   invalidateSiemIntegrationCache();
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-    [req.auth!.username, 'INTEGRATION_DELETE', 'integration', req.params.id, JSON.stringify({ integrationId: req.params.id })]
-  );
+  await auditRequest(req, {
+    action: 'INTEGRATION_DELETE',
+    entityType: 'integration',
+    entityId: req.params.id,
+    metadata: {
+      integrationId: req.params.id, type: deleted[0].type, provider: deleted[0].provider, name: deleted[0].name,
+      destination: configDestination('integration', maskIntegrationConfig(deleted[0].config)),
+    },
+  });
 
   res.json({ ok: true });
 });
@@ -280,11 +333,7 @@ integrationsRouter.post('/:id/sync', requireRole('admin'), async (req, res) => {
       const actor = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [req.auth!.username]);
       const result = await syncAbuseIPDB(req.params.id, actor.rows[0]?.id ?? null);
 
-      await pool.query(
-        `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-         VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-        [req.auth!.username, 'INTEGRATION_SYNC', 'integration', req.params.id, JSON.stringify(result)]
-      );
+      await auditRequest(req, { action: 'INTEGRATION_SYNC', entityType: 'integration', entityId: req.params.id, metadata: result });
 
       res.json({
         success: true,

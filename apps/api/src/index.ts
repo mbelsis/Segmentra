@@ -1,6 +1,9 @@
 import 'dotenv/config';
 import './lib/async-errors.js';
 
+import fs from 'node:fs';
+import http from 'node:http';
+
 import cors from 'cors';
 import express from 'express';
 
@@ -8,6 +11,7 @@ import { ZodError } from 'zod';
 
 import { env, parseTrustProxy } from './lib/env.js';
 import { corsOptions } from './lib/cors.js';
+import { pool } from './db/pool.js';
 import { warnIfKekDerivedFromJwtSecret } from './services/crypto.js';
 import { authRouter } from './routes/auth.js';
 import { adminRouter } from './routes/admin.js';
@@ -91,6 +95,8 @@ function mapError(err: any): { status: number; body: Record<string, unknown> } |
   }
   const code = typeof err?.code === 'string' ? err.code : null;
   switch (code) {
+    case 'secret_decrypt_failed': // services/crypto.ts SecretDecryptError: the message is safe and tells the admin what to fix
+      return { status: 500, body: { error: 'secret_decrypt_failed', message: String(err.message ?? 'A stored secret could not be decrypted.') } };
     case '22P02': // invalid_text_representation (e.g. malformed uuid)
     case '22007': // invalid_datetime_format
     case '22008': // datetime_field_overflow
@@ -151,21 +157,79 @@ process.on('uncaughtException', (error: Error) => {
   process.exit(1);
 });
 
-// Deployments left RUNNING by a previous process: fail their unfinished hosts and finalize. This runs
-// BEFORE the server accepts requests, so a new deployment or a status read cannot race the recovery.
-async function recoverBeforeListen(): Promise<void> {
-  try {
-    const { recoverInterruptedDeployments } = await import('./routes/deployments.js');
-    await recoverInterruptedDeployments();
-  } catch (e) {
-    // eslint-disable-next-line no-console
-    console.error('[Deployments] Restart recovery failed:', e);
-  }
+type AnyModule = Record<string, any>;
+/** Call an optional startup/shutdown hook of another module (no-op when the module does not export it). */
+async function callHook(load: () => Promise<AnyModule>, name: string, ...args: unknown[]): Promise<unknown> {
+  const mod = await load();
+  return typeof mod[name] === 'function' ? mod[name](...args) : undefined;
 }
 
-void recoverBeforeListen().then(() => app.listen(env.PORT, () => {
+// Decrypt one stored secret now, so a wrong SEGMENTRA_KEK_B64 shows up at startup, not at the first deployment.
+void callHook(() => import('./services/crypto.js'), 'verifyKekAtStartup').catch((e) => {
   // eslint-disable-next-line no-console
-  console.log(`Segmentra API listening on :${env.PORT}`);
+  console.error('[Secrets] KEK check failed:', e);
+});
+
+/**
+ * Restart recovery, run by the primary instance only (at startup, before the HTTP server accepts requests, so a new
+ * deployment or a status read cannot race it; or when this process takes over from a dead primary).
+ */
+async function runPrimaryRecovery(): Promise<void> {
+  const step = async (label: string, fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error(`[Recovery] ${label} failed:`, e);
+    }
+  };
+  // Decrypted keys / passwords a crashed process left on the bundles volume or in temp dirs.
+  await step('secret sweep', async () => {
+    const { sweepStaleSecrets } = await import('./routes/deployments.js');
+    const r = await sweepStaleSecrets();
+    // eslint-disable-next-line no-console
+    if (r.removed > 0) console.warn(`[Recovery] Removed ${r.removed} leftover secret file(s)/dir(s) of interrupted runs`);
+  });
+  // Deployments left RUNNING by a process that is gone: fail their unfinished hosts ("outcome unknown") and finalize.
+  await step('deployment recovery', async () => {
+    const { recoverInterruptedDeployments } = await import('./routes/deployments.js');
+    await recoverInterruptedDeployments();
+  });
+  // Expiry actions claimed but never finished (REMOVE/REVERT resumed, outcome + audit + notification recorded).
+  await step('expiry recovery', async () => {
+    const { recoverInterruptedExpiries } = await import('./services/deployment-expiry.js');
+    const n = await recoverInterruptedExpiries();
+    // eslint-disable-next-line no-console
+    if (n > 0) console.log(`[Policy Expiry] Finished ${n} expiry action(s) interrupted by an API restart`);
+  });
+  await step('learning-session restore leases', () => callHook(() => import('./services/audit-scheduler.js'), 'clearStaleAuditRestoreLeases'));
+  await step('discovery runs', async () => {
+    const { failStaleDiscoveryRuns } = await import('./services/discovery.js');
+    const n = await failStaleDiscoveryRuns({ all: true });
+    // eslint-disable-next-line no-console
+    if (n > 0) console.log(`[Discovery] Marked ${n} interrupted run(s) as FAILED`);
+  });
+}
+
+/** Interval jobs of the primary instance (stopped when this process loses the primary lock or shuts down). */
+let jobTimers: NodeJS.Timeout[] = [];
+let siemStarted = false;
+
+function every(ms: number, label: string, fn: () => Promise<unknown>, runNow = false) {
+  const run = async () => {
+    try {
+      await fn();
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error(`[${label}] Error:`, e);
+    }
+  };
+  if (runNow) void run();
+  jobTimers.push(setInterval(run, ms));
+}
+
+function startPrimaryTasks(): void {
+  if (jobTimers.length > 0) return;
 
   // One-time (idempotent) encryption of integration / notification channel configs stored in
   // plaintext by versions before migration 031. Then start forwarding audit events to SIEM:
@@ -182,123 +246,192 @@ void recoverBeforeListen().then(() => app.listen(env.PORT, () => {
       // eslint-disable-next-line no-console
       console.error('[Secrets] Error encrypting plaintext integration/notification configs:', e);
     });
-  void import('./services/siem-audit-listener.js')
-    .then(({ startSiemAuditListener }) => startSiemAuditListener())
-    .catch((e) => {
-      // eslint-disable-next-line no-console
-      console.error('[SIEM] Error starting audit forwarder:', e);
-    });
-
-  // Start periodic timeout check for stale host deployments (every 2 minutes)
-  setInterval(async () => {
-    try {
-      // Import the function dynamically to avoid circular dependencies
-      const { checkAndTimeoutStaleHosts } = await import('./routes/deployments.js');
-      const timeoutCount = await checkAndTimeoutStaleHosts();
-      if (timeoutCount > 0) {
+  if (!siemStarted) {
+    siemStarted = true;
+    void import('./services/siem-audit-listener.js')
+      .then(({ startSiemAuditListener }) => startSiemAuditListener())
+      .catch((e) => {
+        siemStarted = false;
         // eslint-disable-next-line no-console
-        console.log(`[Timeout Check] Timed out ${timeoutCount} stale host deployment(s)`);
-      }
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error('[Timeout Check] Error checking stale hosts:', e);
-    }
-  }, 2 * 60 * 1000); // Check every 2 minutes
+        console.error('[SIEM] Error starting audit forwarder:', e);
+      });
+  }
 
-  // Start periodic scheduled deployment processor (every 1 minute)
-  setInterval(async () => {
-    try {
-      const { processScheduledDeployments } = await import('./routes/deployments.js');
-      const processedCount = await processScheduledDeployments();
-      if (processedCount > 0) {
-        // eslint-disable-next-line no-console
-        console.log(`[Scheduled Deployments] Processed ${processedCount} scheduled deployment(s)`);
-      }
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error('[Scheduled Deployments] Error processing scheduled deployments:', e);
-    }
-  }, 60 * 1000); // Check every 1 minute
+  // Stale host deployments (every 2 minutes)
+  every(2 * 60 * 1000, 'Timeout Check', async () => {
+    const { checkAndTimeoutStaleHosts } = await import('./routes/deployments.js');
+    const timeoutCount = await checkAndTimeoutStaleHosts();
+    // eslint-disable-next-line no-console
+    if (timeoutCount > 0) console.log(`[Timeout Check] Timed out ${timeoutCount} stale host deployment(s)`);
+  });
 
-  // Start periodic audit session processor (every 1 minute)
-  setInterval(async () => {
-    try {
-      const { processExpiredAuditSessions } = await import('./services/audit-scheduler.js');
-      await processExpiredAuditSessions();
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error('[Audit Scheduler] Error processing expired audit sessions:', e);
-    }
-  }, 60 * 1000); // Check every 1 minute
+  // Scheduled deployments (every minute)
+  every(60 * 1000, 'Scheduled Deployments', async () => {
+    const { processScheduledDeployments } = await import('./routes/deployments.js');
+    const processedCount = await processScheduledDeployments();
+    // eslint-disable-next-line no-console
+    if (processedCount > 0) console.log(`[Scheduled Deployments] Processed ${processedCount} scheduled deployment(s)`);
+  });
 
-  // Start periodic tag rule evaluation (every 5 minutes)
-  setInterval(async () => {
-    try {
-      const { evaluateAllRules } = await import('./services/tag-rule-engine.js');
-      const result = await evaluateAllRules();
-      if (result.rulesEvaluated > 0) {
-        // eslint-disable-next-line no-console
-        console.log(`[Tag Rules] Evaluated ${result.rulesEvaluated} rule(s), ${result.totalMatches} match(es)`);
-      }
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error('[Tag Rules] Error evaluating tag rules:', e);
-    }
-  }, 5 * 60 * 1000); // Check every 5 minutes
+  // Expired firewall learning sessions (every minute)
+  every(60 * 1000, 'Audit Scheduler', async () => {
+    const { processExpiredAuditSessions } = await import('./services/audit-scheduler.js');
+    await processExpiredAuditSessions();
+  });
 
-  // Start periodic deployment expiry processor (every 1 minute).
-  // Expired deployments are claimed atomically, then their expiry action runs:
-  // NOTIFY_ONLY notifies, REMOVE strips Segmentra rules from the hosts, REVERT redeploys the
-  // previous successfully deployed version. Also sends 24h "expiring soon" warnings.
-  setInterval(async () => {
-    try {
-      const { processExpiredDeployments } = await import('./services/deployment-expiry.js');
-      await processExpiredDeployments();
-    } catch (e) {
+  // Tag rule evaluation (every 5 minutes)
+  every(5 * 60 * 1000, 'Tag Rules', async () => {
+    const { evaluateAllRules } = await import('./services/tag-rule-engine.js');
+    const result = await evaluateAllRules();
+    if (result.rulesEvaluated > 0) {
       // eslint-disable-next-line no-console
-      console.error('[Policy Expiry] Error processing expired deployments:', e);
+      console.log(`[Tag Rules] Evaluated ${result.rulesEvaluated} rule(s), ${result.totalMatches} match(es)`);
     }
-  }, 60 * 1000); // Check every 1 minute
+  });
 
-  // Inventory discovery scheduler (every 1 minute). Runs left RUNNING by a previous process
-  // are marked FAILED once at startup; due profiles are claimed atomically (SKIP LOCKED) and
-  // each run executes in the background.
-  void import('./services/discovery.js')
-    .then(({ failStaleDiscoveryRuns }) => failStaleDiscoveryRuns({ all: true }))
-    .then((n) => {
-      // eslint-disable-next-line no-console
-      if (n > 0) console.log(`[Discovery] Marked ${n} interrupted run(s) as FAILED`);
-    })
-    .catch((e) => {
-      // eslint-disable-next-line no-console
-      console.error('[Discovery] Error cleaning up interrupted runs:', e);
-    });
-  setInterval(async () => {
-    try {
-      const { processScheduledDiscovery } = await import('./services/discovery.js');
-      const started = await processScheduledDiscovery();
-      if (started > 0) {
-        // eslint-disable-next-line no-console
-        console.log(`[Discovery] Started ${started} scheduled discovery run(s)`);
-      }
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error('[Discovery] Error processing scheduled discovery:', e);
-    }
-  }, 60 * 1000); // Check every 1 minute
+  // Deployment expiry (every minute). Expired deployments are claimed atomically, then their expiry action runs:
+  // NOTIFY_ONLY notifies, REMOVE strips Segmentra rules from the hosts, REVERT redeploys the previously applied
+  // version. Interrupted actions are resumed after their lease. Also sends 24h "expiring soon" warnings.
+  every(60 * 1000, 'Policy Expiry', async () => {
+    const { processExpiredDeployments } = await import('./services/deployment-expiry.js');
+    await processExpiredDeployments();
+  });
 
-  // Policy test session expiry (startup + every 1 minute): restores the original rules of expired tests and collects
+  // Inventory discovery scheduler (every minute): due profiles are claimed atomically (SKIP LOCKED) and each run
+  // executes in the background.
+  every(60 * 1000, 'Discovery', async () => {
+    const { processScheduledDiscovery } = await import('./services/discovery.js');
+    const started = await processScheduledDiscovery();
+    // eslint-disable-next-line no-console
+    if (started > 0) console.log(`[Discovery] Started ${started} scheduled discovery run(s)`);
+  });
+
+  // Policy test session expiry (now + every minute): restores the original rules of expired tests and collects
   // their logs, retries failed restores (sessions stay RUNNING with scheduled_end_at pulled forward), and restores tests
   // whose start was interrupted (API stopped while DEPLOYING). Passes never overlap (see processExpiredTestSessions).
-  const runTestSessionExpiry = async () => {
-    try {
-      const { processExpiredTestSessions } = await import('./lib/policy-test-session.js');
-      await processExpiredTestSessions();
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error('[Policy Test] Error processing expired test sessions:', e);
+  every(60 * 1000, 'Policy Test', async () => {
+    const { processExpiredTestSessions } = await import('./lib/policy-test-session.js');
+    await processExpiredTestSessions();
+  }, true);
+
+  // Retention of operational logs (notification log, integration events, security-audit results): daily.
+  every(24 * 60 * 60 * 1000, 'Log Retention', () => callHook(() => import('./services/notifications.js'), 'pruneOperationalLogs'), true);
+}
+
+function stopPrimaryTasks(): void {
+  for (const t of jobTimers) clearInterval(t);
+  jobTimers = [];
+  if (siemStarted) {
+    siemStarted = false;
+    void callHook(() => import('./services/siem-audit-listener.js'), 'stopSiemAuditListener').catch(() => undefined);
+  }
+}
+
+/**
+ * Where the API listens. Production (the container) and any process running inside a container: all interfaces.
+ * Elsewhere (development on a workstation, with the default admin/admin123): loopback only. HOST overrides both.
+ */
+function listenHosts(): string[] {
+  const explicit = (process.env.HOST ?? '').trim();
+  if (explicit) return [explicit];
+  const inContainer = fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv');
+  if (isProduction || inContainer) return [''];
+  // Both loopbacks: tools that resolve "localhost" to ::1 (Vite's proxy, curl) keep working.
+  return ['127.0.0.1', '::1'];
+}
+
+const servers: http.Server[] = [];
+let shuttingDown = false;
+const SHUTDOWN_GRACE_MS = (() => {
+  const n = Number(process.env.SEGMENTRA_SHUTDOWN_GRACE_MS);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 5000; // docker stop waits 10 s by default
+})();
+
+/**
+ * SIGTERM / SIGINT (docker stop, systemd, Ctrl+C): stop accepting requests and jobs, give in-flight deployment hosts a
+ * short grace period (no new host is started), record the runs that could not finish ("outcome unknown"), remove their
+ * decrypted secrets, stop the SIEM listener and close the pools. A second signal or the hard timeout exits at once.
+ */
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) {
+    process.exit(1);
+  }
+  shuttingDown = true;
+  // eslint-disable-next-line no-console
+  console.log(`[Shutdown] ${signal} received: stopping (grace ${SHUTDOWN_GRACE_MS} ms)`);
+  const hardExit = setTimeout(() => process.exit(1), SHUTDOWN_GRACE_MS + 20_000);
+  hardExit.unref();
+  for (const srv of servers) srv.close();
+  stopPrimaryTasks();
+  try {
+    const deployments = await import('./routes/deployments.js');
+    deployments.beginDeploymentShutdown();
+    const deadline = Date.now() + SHUTDOWN_GRACE_MS;
+    while (deployments.activeDeploymentIds().length > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 250));
     }
-  };
-  void runTestSessionExpiry();
-  setInterval(runTestSessionExpiry, 60 * 1000); // Check every 1 minute
-}));
+    const ids = deployments.activeDeploymentIds();
+    if (ids.length > 0) {
+      // eslint-disable-next-line no-console
+      console.warn(`[Shutdown] ${ids.length} deployment run(s) still executing: recording them as interrupted`);
+      await deployments.interruptActiveDeployments();
+    }
+    await deployments.sweepStaleSecrets({ onlyDeployments: ids, ownTempFiles: true });
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('[Shutdown] Could not finish deployment bookkeeping:', e);
+  }
+  // Collapsed LOGIN_FAILED / LOGIN_RATE_LIMITED counts live in memory: write them before the pool closes (best effort).
+  await callHook(() => import('./routes/auth.js'), 'flushCollapsedLoginAudit', Date.now(), { all: true }).catch(() => undefined);
+  await callHook(() => import('./services/siem-audit-listener.js'), 'stopSiemAuditListener').catch(() => undefined);
+  try {
+    const { stopInstanceLock } = await import('./services/instance-lock.js');
+    await stopInstanceLock();
+    const { endHostLockPool } = await import('./services/host-lock.js');
+    await endHostLockPool().catch(() => undefined);
+    await pool.end().catch(() => undefined);
+  } catch { /* exiting anyway */ }
+  process.exit(0);
+}
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));
+
+async function main(): Promise<void> {
+  const { startInstanceLock } = await import('./services/instance-lock.js');
+  let listening = false;
+  const primary = await startInstanceLock({
+    // Takeover (the previous primary died) or the lock regained after a lost connection.
+    onAcquired: async () => {
+      if (!listening || shuttingDown) return;
+      await runPrimaryRecovery();
+      startPrimaryTasks();
+    },
+    onLost: stopPrimaryTasks
+  });
+  if (primary) await runPrimaryRecovery();
+
+  const hosts = listenHosts();
+  for (const host of hosts) {
+    const srv = http.createServer(app);
+    srv.on('error', (e: NodeJS.ErrnoException) => {
+      // The IPv6 loopback is optional (hosts without IPv6); anything else is fatal.
+      if (host === '::1' && hosts.length > 1 && (e.code === 'EADDRNOTAVAIL' || e.code === 'EAFNOSUPPORT')) return;
+      // eslint-disable-next-line no-console
+      console.error(`[Startup] Cannot listen on ${host || '*'}:${env.PORT}:`, e.message);
+      process.exit(1);
+    });
+    if (host) srv.listen(env.PORT, host);
+    else srv.listen(env.PORT);
+    servers.push(srv);
+  }
+  listening = true;
+  // eslint-disable-next-line no-console
+  console.log(`Segmentra API listening on ${hosts.map((h) => (h ? (h.includes(':') ? `[${h}]` : h) : '*')).join(', ')}:${env.PORT}`);
+  if (primary) startPrimaryTasks();
+}
+
+void main().catch((e) => {
+  // eslint-disable-next-line no-console
+  console.error('[Startup] Failed:', e);
+  process.exit(1);
+});

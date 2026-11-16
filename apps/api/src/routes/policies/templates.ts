@@ -3,8 +3,12 @@ import { z } from 'zod';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
-import { instantiateTemplate, previewInstantiation } from '../../services/template-engine.js';
+import { instantiateTemplate, previewInstantiation, TemplateInstantiateError } from '../../services/template-engine.js';
+import { PolicySetNameTakenError, RULE_ORDER_SQL } from '../../lib/policy-editors.js';
+import { ScopeError } from '../../lib/policy-scope.js';
+import { auditRequest } from '../../services/audit.js';
 import {
+  orderIndexSchema,
   interfaceNamesSchema,
   interfaceRolesSchema,
   interfaceScopeTypeSchema,
@@ -57,7 +61,7 @@ templatesRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admin
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
 
   const { rows: rules } = await pool.query(
-    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY order_index ASC`,
+    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
     [req.params.id]
   );
 
@@ -117,11 +121,12 @@ templatesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
          interface_scope_type = COALESCE($7, interface_scope_type),
          interface_scope_roles = COALESCE($8, interface_scope_roles),
          interface_scope_names = COALESCE($9, interface_scope_names),
-         updated_at = now()
+         updated_at = now(),
+         updated_by = COALESCE($10, updated_by)
      WHERE id = $1 RETURNING *`,
     [req.params.id, b.name ?? null, b.description ?? null, b.category ?? null,
      b.targetTagId ?? null, b.autoApply ?? null, b.interfaceScopeType ?? null,
-     b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null]
+     b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null, req.auth!.userId ?? null]
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
 
@@ -150,7 +155,7 @@ templatesRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res
 
 // Template rules CRUD
 const templateRuleSchema = z.object({
-  orderIndex: z.number().int().min(0).default(0),
+  orderIndex: orderIndexSchema.default(0),
   direction: directionSchema.default('IN'),
   action: z.enum(['ALLOW', 'DENY']).default('ALLOW'),
   protocol: protocolSchema.default('tcp'),
@@ -169,7 +174,7 @@ const templateRuleSchema = z.object({
 
 // Partial (no defaults) for updates, so omitted fields are not overwritten with defaults
 const templateRuleUpdateSchema = z.object({
-  orderIndex: z.number().int().min(0),
+  orderIndex: orderIndexSchema,
   direction: directionSchema,
   action: z.enum(['ALLOW', 'DENY']),
   protocol: protocolSchema,
@@ -203,6 +208,17 @@ const TEMPLATE_RULE_COLUMNS: Record<string, { column: string; nullable: boolean 
   interfaceScopeRoles: { column: 'interface_scope_roles', nullable: true },
   interfaceScopeNames: { column: 'interface_scope_names', nullable: true },
 };
+
+function templateRuleSnapshot(r: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, { column }] of Object.entries(TEMPLATE_RULE_COLUMNS)) out[k] = r?.[column] ?? null;
+  return out;
+}
+
+/** The template's rules changed: remember who (recorded as an editor of versions instantiated from it). */
+async function touchTemplate(templateId: string, userId: string | null | undefined) {
+  await pool.query(`UPDATE policy_templates SET updated_at = now(), updated_by = COALESCE($2, updated_by) WHERE id = $1`, [templateId, userId ?? null]);
+}
 
 /** Validate stored template rules (DB rows) before they are instantiated into a policy. */
 function validateStoredTemplateRules(rules: any[]): string[] {
@@ -241,7 +257,7 @@ function validateStoredTemplateRules(rules: any[]): string[] {
 
 templatesRouter.get('/:id/rules', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY order_index ASC`,
+    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
     [req.params.id]
   );
   res.json({ rules: rows });
@@ -262,6 +278,8 @@ templatesRouter.post('/:id/rules', requireRole('operator', 'admin'), async (req,
   });
   if (problems.length) return res.status(400).json({ error: 'invalid_rule', message: problems.join('; '), details: problems });
   const isForward = b.direction === 'FORWARD';
+  const tpl = await pool.query(`SELECT id FROM policy_templates WHERE id = $1`, [req.params.id]);
+  if (!tpl.rows[0]) return res.status(404).json({ error: 'not_found' });
 
   const { rows } = await pool.query(
     `INSERT INTO policy_template_rules
@@ -275,6 +293,11 @@ templatesRouter.post('/:id/rules', requireRole('operator', 'admin'), async (req,
      b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null,
      isForward ? b.destinationType : null, isForward ? b.destinationValue : null]
   );
+  await touchTemplate(req.params.id, req.auth!.userId);
+  await auditRequest(req, {
+    action: 'TEMPLATE_RULE_CREATE', entityType: 'policy_template', entityId: req.params.id,
+    metadata: { templateId: req.params.id, ruleId: rows[0].id, ...templateRuleSnapshot(rows[0]) }
+  });
   res.status(201).json({ rule: rows[0] });
 });
 
@@ -320,26 +343,43 @@ templatesRouter.put('/rules/:ruleId', requireRole('operator', 'admin'), async (r
     params
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  await touchTemplate(rows[0].policy_template_id, req.auth!.userId);
+  const before = templateRuleSnapshot(cur);
+  const after = templateRuleSnapshot(rows[0]);
+  const changed = Object.keys(after).filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+  await auditRequest(req, {
+    action: 'TEMPLATE_RULE_UPDATE', entityType: 'policy_template', entityId: rows[0].policy_template_id,
+    metadata: {
+      templateId: rows[0].policy_template_id, ruleId: rows[0].id, fields: presentKeys,
+      old: Object.fromEntries(changed.map((k) => [k, before[k]])),
+      new: Object.fromEntries(changed.map((k) => [k, after[k]]))
+    }
+  });
   res.json({ rule: rows[0] });
 });
 
 templatesRouter.delete('/rules/:ruleId', requireRole('operator', 'admin'), async (req, res) => {
-  const { rowCount } = await pool.query(`DELETE FROM policy_template_rules WHERE id = $1`, [req.params.ruleId]);
-  if (!rowCount) return res.status(404).json({ error: 'not_found' });
+  const { rows } = await pool.query(`DELETE FROM policy_template_rules WHERE id = $1 RETURNING *`, [req.params.ruleId]);
+  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  await touchTemplate(rows[0].policy_template_id, req.auth!.userId);
+  await auditRequest(req, {
+    action: 'TEMPLATE_RULE_DELETE', entityType: 'policy_template', entityId: rows[0].policy_template_id,
+    metadata: { templateId: rows[0].policy_template_id, ruleId: rows[0].id, old: templateRuleSnapshot(rows[0]) }
+  });
   res.json({ ok: true });
 });
 
 // Instantiate template
 templatesRouter.post('/:id/instantiate', requireRole('operator', 'admin'), async (req, res) => {
   const bodySchema = z.object({
-    name: z.string().optional(),
+    name: z.string().trim().min(1).max(200).optional(),
     scopeType: z.enum(['TAG', 'VLAN', 'HOST_LIST']).optional(),
     scopeTagId: z.string().uuid().optional(),
     scopeVlanId: z.string().uuid().optional(),
     hostIds: z.array(z.string().uuid()).optional(),
   });
   const parsed = bodySchema.safeParse(req.body ?? {});
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
 
   const userId = req.auth!.userId;
 
@@ -347,7 +387,7 @@ templatesRouter.post('/:id/instantiate', requireRole('operator', 'admin'), async
   const tpl = await pool.query(`SELECT id FROM policy_templates WHERE id = $1`, [req.params.id]);
   if (!tpl.rows[0]) return res.status(404).json({ error: 'not_found' });
   const { rows: tplRules } = await pool.query(
-    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY order_index ASC`,
+    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
     [req.params.id]
   );
   const problems = validateStoredTemplateRules(tplRules);
@@ -359,7 +399,12 @@ templatesRouter.post('/:id/instantiate', requireRole('operator', 'admin'), async
     const result = await instantiateTemplate(req.params.id, userId, parsed.data);
     res.status(201).json(result);
   } catch (e: any) {
-    res.status(400).json({ error: e.message });
+    // Known validation problems only; anything else (incl. PostgreSQL errors) goes to the global handler, which
+    // never returns raw database text.
+    if (e instanceof ScopeError) return res.status(400).json({ error: e.code, message: e.message });
+    if (e instanceof PolicySetNameTakenError) return res.status(409).json({ error: e.code, message: e.message });
+    if (e instanceof TemplateInstantiateError) return res.status(e.status).json({ error: e.code, message: e.message });
+    throw e;
   }
 });
 
@@ -369,6 +414,7 @@ templatesRouter.post('/:id/preview', requireRole('viewer', 'operator', 'approver
     const result = await previewInstantiation(req.params.id);
     res.json(result);
   } catch (e: any) {
-    res.status(400).json({ error: e.message });
+    if (e instanceof TemplateInstantiateError) return res.status(e.status).json({ error: e.code, message: e.message });
+    throw e;
   }
 });

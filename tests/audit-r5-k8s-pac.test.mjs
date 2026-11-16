@@ -222,7 +222,8 @@ async function applyDoc(doc, updateScope) {
       sql = String(sql);
       const r = refsHandler(sql);
       if (r) return r;
-      if (/SELECT \* FROM policy_sets WHERE name/.test(sql)) return { rows: [{ id: SET, name: 'p', description: 'old', scope_type: 'TAG', scope_tag_id: TAG_A, scope_vlan_id: null }] };
+      // (audit r6: the name is matched case-insensitively, lower(name) = lower($1))
+      if (/SELECT \* FROM policy_sets WHERE (lower\()?name/.test(sql)) return { rows: [{ id: SET, name: 'p', description: 'old', scope_type: 'TAG', scope_tag_id: TAG_A, scope_vlan_id: null }] };
       if (/FOR UPDATE/.test(sql)) return { rows: [{ id: SET }] };
       if (/FROM policy_versions[\s\S]*LIMIT 1/.test(sql)) return { rows: [{ id: BASE, version_number: 1, status: 'APPROVED', interface_scope_type: 'ALL_INTERFACES', interface_scope_roles: null, interface_scope_names: null }] };
       if (/MAX\(version_number\)/.test(sql)) return { rows: [{ v: 1 }] };

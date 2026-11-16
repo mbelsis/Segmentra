@@ -53,6 +53,17 @@ export interface ExecResult {
   timedOut?: boolean;
   /** Set by runSshSudo when sudo itself refused to run the command (see SudoErrorKind). */
   sudoError?: SudoErrorKind;
+  /**
+   * stdout or stderr exceeded the collection limit (maxOutputBytes, default SEGMENTRA_SSH_MAX_OUTPUT_BYTES or 32 MiB per
+   * stream): only its beginning is returned. Output that must be complete (rulesets to hash) is then not usable.
+   */
+  outputTruncated?: boolean;
+}
+
+/** Bytes of stdout and of stderr a child process may return (the rest is discarded); see ExecResult.outputTruncated. */
+export function maxOutputBytes(): number {
+  const n = Number(process.env.SEGMENTRA_SSH_MAX_OUTPUT_BYTES);
+  return Number.isFinite(n) && n >= 1024 ? Math.floor(n) : 32 * 1024 * 1024;
 }
 
 /**
@@ -240,12 +251,23 @@ const CLOSE_GRACE_MS = 2_000;
 export function spawnWithTimeout(
   cmd: string,
   args: string[],
-  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; input?: string; detached?: boolean } = {}
+  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; input?: string; detached?: boolean; maxOutputBytes?: number } = {}
 ): Promise<ExecResult> {
   const timeoutMs = opts.timeoutMs ?? defaultTimeout();
+  const limit = opts.maxOutputBytes ?? maxOutputBytes();
   return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
+    // Raw chunks, decoded once at the end (a multi-byte character split across chunks stays intact), at most `limit`
+    // bytes per stream.
+    const out = { chunks: [] as Buffer[], bytes: 0, truncated: false };
+    const err = { chunks: [] as Buffer[], bytes: 0, truncated: false };
+    const collect = (s: typeof out, d: Buffer) => {
+      if (s.bytes >= limit) { s.truncated = true; return; }
+      const part = s.bytes + d.length > limit ? d.subarray(0, limit - s.bytes) : d;
+      if (part.length < d.length) s.truncated = true;
+      s.chunks.push(part);
+      s.bytes += part.length;
+    };
+    const text = (s: typeof out) => Buffer.concat(s.chunks).toString('utf8');
     let settled = false;
     let timedOut = false;
     let exitCode: number | null | undefined;
@@ -262,10 +284,17 @@ export function spawnWithTimeout(
       child.stderr?.destroy();
       resolve(r);
     };
-    const result = (code: number | null | undefined): ExecResult =>
-      timedOut
-        ? { exitCode: 124, stdout, stderr: stderr + `\nCommand timed out after ${timeoutMs}ms\n`, timedOut: true }
-        : { exitCode: code ?? 1, stdout, stderr };
+    const output = (): { stdout: string; stderr: string; outputTruncated?: boolean } => {
+      const truncated = out.truncated || err.truncated;
+      const note = truncated ? `\n[output truncated: more than ${limit} bytes on ${out.truncated ? 'stdout' : 'stderr'}]\n` : '';
+      return { stdout: text(out), stderr: text(err) + note, ...(truncated ? { outputTruncated: true } : {}) };
+    };
+    const result = (code: number | null | undefined): ExecResult => {
+      const o = output();
+      return timedOut
+        ? { exitCode: 124, ...o, stderr: o.stderr + `\nCommand timed out after ${timeoutMs}ms\n`, timedOut: true }
+        : { exitCode: code ?? 1, ...o };
+    };
     const child = spawn(cmd, args, {
       env: opts.env ?? process.env,
       stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -286,9 +315,9 @@ export function spawnWithTimeout(
       killTimer = setTimeout(() => kill('SIGKILL'), 5000);
     }, timeoutMs);
 
-    child.stdout?.on('data', (d) => { stdout += d.toString(); });
-    child.stderr?.on('data', (d) => { stderr += d.toString(); });
-    child.on('error', (err) => finish({ exitCode: 1, stdout, stderr: stderr + err.message, timedOut }));
+    child.stdout?.on('data', (d: Buffer) => collect(out, d));
+    child.stderr?.on('data', (d: Buffer) => collect(err, d));
+    child.on('error', (e) => { const o = output(); finish({ exitCode: 1, ...o, stderr: o.stderr + e.message, timedOut }); });
     child.on('exit', (code) => {
       exitCode = code;
       // A descendant (e.g. ssh under sshpass) may still hold stdout/stderr open.

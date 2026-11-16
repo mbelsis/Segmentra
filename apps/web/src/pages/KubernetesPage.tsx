@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
-import { api } from '../lib/api';
+import { api, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
-import { K8S_AUTH_TYPES, K8sCredentialFields } from '../components/K8sCredentialFields';
+import { K8sCredentialFields } from '../components/K8sCredentialFields';
+import { K8S_AUTH_TYPES } from '../lib/k8s-auth-types';
 
 export function KubernetesPage() {
   const { roles } = useAuth();
@@ -198,14 +199,20 @@ export function KubernetesPage() {
     setBusyPolicy(np.id); setPolicyMsg(null);
     try {
       const r = await api.k8s.applyPolicy(selectedCluster.id, np.id, opts);
-      setPolicyMsg({ ok: true, text: opts.dryRun ? `Dry run OK: ${r.message}` : `Applied ${np.policy_name}${r.replaced ? ' (updated the existing policy)' : ' (created)'}` });
+      setPolicyMsg({
+        ok: true,
+        text: opts.dryRun
+          ? `Dry run OK: ${r.message}`
+          // reconciled: the apply call failed but reading the policy back showed it was applied from this manifest.
+          : `Applied ${np.policy_name}${r.replaced ? ' (updated the existing policy)' : ' (created)'}${r.reconciled ? `. ${r.message ?? 'Confirmed by reading the policy back from the cluster.'}` : ''}`
+      });
     } catch (e: any) {
       if (/not created by Segmentra/i.test(e.message) && !opts.overwrite && !opts.dryRun
           && confirm(`${e.message}\n\nOverwrite it with the Segmentra policy?`)) {
         setBusyPolicy(null);
         return applyPolicy(np, { ...opts, overwrite: true });
       }
-      setPolicyMsg({ ok: false, text: e.message });
+      setPolicyMsg({ ok: false, text: isApiError(e) && e.code === 'busy' ? `${e.message}. Wait for it to finish, then try again.` : e.message });
     }
     await refreshPolicies(selectedCluster.id).catch(() => {});
     setBusyPolicy(null);
@@ -228,7 +235,7 @@ export function KubernetesPage() {
     try {
       const r = await api.k8s.removePolicy(selectedCluster.id, np.id);
       setPolicyMsg({ ok: true, text: r.alreadyAbsent ? `${np.policy_name} was already absent from the cluster` : `Removed ${np.policy_name} from the cluster` });
-    } catch (e: any) { setPolicyMsg({ ok: false, text: e.message }); }
+    } catch (e: any) { setPolicyMsg({ ok: false, text: isApiError(e) && e.code === 'busy' ? `${e.message}. Wait for it to finish, then try again.` : e.message }); }
     await refreshPolicies(selectedCluster.id).catch(() => {});
     setBusyPolicy(null);
   };
@@ -404,7 +411,8 @@ export function KubernetesPage() {
                 <span style={{ fontSize: '12px', padding: '1px 8px', borderRadius: 4, background: selectedCluster.has_credentials ? '#eef4e8' : '#f0ebe2', color: selectedCluster.has_credentials ? '#5a7a3a' : '#97846c' }}>
                   {selectedCluster.has_credentials ? 'Credentials stored (encrypted)' : 'No credentials: manifests can only be applied manually'}
                 </span>
-                {selectedCluster.tls_skip_verify && <span style={{ fontSize: '12px', color: '#a63d2f' }}>TLS verification disabled</span>}
+                {/* effective: the cluster setting OR insecure-skip-tls-verify in the stored kubeconfig */}
+                {(selectedCluster.effective_tls_skip_verify ?? selectedCluster.tls_skip_verify) && <span style={{ fontSize: '12px', color: '#a63d2f' }} title={!selectedCluster.tls_skip_verify ? 'The stored kubeconfig sets insecure-skip-tls-verify' : undefined}>TLS verification disabled (not verified)</span>}
                 {selectedCluster.last_sync_status && <span style={{ fontSize: '11.5px', color: '#97846c' }}>last test: {selectedCluster.last_sync_status}</span>}
                 <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
                   {canGenerate && selectedCluster.has_credentials && <button onClick={testConnection} disabled={testing} className="btn-small btn-secondary">{testing ? 'Testing...' : 'Test connection'}</button>}

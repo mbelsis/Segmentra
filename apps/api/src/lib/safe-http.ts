@@ -57,23 +57,54 @@ export function isBlockedHostname(host: string): boolean {
   return BLOCKED_HOSTNAMES.has(h) || h.endsWith('.localhost');
 }
 
-/** True for loopback / link-local / unspecified / metadata addresses (incl. IPv4-mapped IPv6 forms). */
+/** Expand an IPv6 address (optionally with a dotted IPv4 tail) to its eight 16-bit groups, or null. */
+export function ipv6Groups(addr: string): number[] | null {
+  if (!net.isIPv6(addr)) return null;
+  let a = addr.toLowerCase();
+  const dotted = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(a);
+  if (dotted) {
+    const [b0, b1, b2, b3] = dotted.slice(1).map(Number);
+    a = `${a.slice(0, dotted.index)}${((b0 << 8) | b1).toString(16)}:${((b2 << 8) | b3).toString(16)}`;
+  }
+  const halves = a.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...tail].map((g) => parseInt(g, 16));
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+/**
+ * The IPv4 address embedded in an IPv6 address by a translation or tunnelling scheme, or null:
+ * IPv4-compatible ::a.b.c.d (::/96), IPv4-mapped ::ffff:a.b.c.d (::ffff:0:0/96), IPv4-translated
+ * ::ffff:0:a.b.c.d (::ffff:0:0:0/96), NAT64 64:ff9b::a.b.c.d (64:ff9b::/96) and 6to4 2002:AABB:CCDD::/16.
+ * A NAT64 or 6to4 gateway would deliver a packet for such an address to the IPv4 host, so the IPv4 rules apply.
+ */
+export function embeddedIpv4(addr: string): string | null {
+  const g = ipv6Groups(addr);
+  if (!g) return null;
+  const v4 = (hi: number, lo: number) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+  const zero = (from: number, to: number) => g.slice(from, to).every((x) => x === 0);
+  if (zero(0, 6)) return v4(g[6], g[7]); // ::/96 (IPv4-compatible; also :: and ::1, which map into 0.0.0.0/8)
+  if (zero(0, 5) && g[5] === 0xffff) return v4(g[6], g[7]); // ::ffff:0:0/96
+  if (zero(0, 4) && g[4] === 0xffff && g[5] === 0) return v4(g[6], g[7]); // ::ffff:0:0:0/96
+  if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4(g[6], g[7]); // 64:ff9b::/96
+  if (g[0] === 0x2002) return v4(g[1], g[2]); // 2002::/16 (6to4)
+  return null;
+}
+
+/** True for loopback / link-local / unspecified / metadata addresses (incl. IPv4 embedded in IPv6). */
 export function isBlockedAddress(ip: string): boolean {
   let addr = normalizeHost(ip);
   // Strip an IPv6 zone id (fe80::1%eth0)
   const pct = addr.indexOf('%');
   if (pct >= 0) addr = addr.slice(0, pct);
   if (!net.isIP(addr)) return true; // not an IP at all: refuse rather than guess
-  // IPv4-mapped / IPv4-compatible IPv6: ::ffff:a.b.c.d, ::ffff:7f00:1, ::a.b.c.d
-  const mappedDotted = addr.match(/^::(?:ffff:(?:0:)?)?(\d+\.\d+\.\d+\.\d+)$/i);
-  if (mappedDotted) addr = mappedDotted[1];
-  const mappedHex = addr.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-  if (mappedHex) {
-    const hi = parseInt(mappedHex[1], 16);
-    const lo = parseInt(mappedHex[2], 16);
-    addr = `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
-  }
-  return BLOCKED_CIDRS.some((cidr) => cidrContains(cidr, addr));
+  if (BLOCKED_CIDRS.some((cidr) => cidrContains(cidr, addr))) return true;
+  const v4 = net.isIPv6(addr) ? embeddedIpv4(addr) : null;
+  return v4 !== null && BLOCKED_CIDRS.some((cidr) => cidrContains(cidr, v4));
 }
 
 export class BlockedDestinationError extends Error {

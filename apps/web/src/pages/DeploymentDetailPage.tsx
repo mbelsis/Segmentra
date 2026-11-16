@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 
-import { api, errorMessage, isApiError } from '../lib/api';
+import { api, cancelResultText, errorMessage, isApiError } from '../lib/api';
 import { DeploymentReadinessDialog } from '../components/DeploymentReadinessDialog';
 import { readinessRefusal, type ReadinessRefusal } from '../lib/readiness-refusal';
 import { hasRole, useAuth } from '../lib/auth-context';
@@ -44,6 +44,7 @@ export function DeploymentDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>('');
   const [actionError, setActionError] = useState<string>('');
+  const [actionNotice, setActionNotice] = useState<string>('');
   const [readinessGate, setReadinessGate] = useState<ReadinessRefusal | null>(null);
   const { roles } = useAuth();
   const canOperate = hasRole(roles, 'operator', 'admin');
@@ -92,8 +93,13 @@ export function DeploymentDetailPage() {
   async function runAction(fn: () => Promise<unknown>, confirmText: string) {
     if (!confirm(confirmText)) return;
     setActionError('');
+    setActionNotice('');
     try {
-      await fn();
+      const result: any = await fn();
+      // Stop/cancel report how many hosts were skipped and how many were already running (they finish).
+      if (result && typeof result === 'object' && ('hostsSkipped' in result || 'hostsStillRunning' in result)) {
+        setActionNotice(cancelResultText(result));
+      }
     } catch (e: any) {
       const refusal = isApiError(e) ? readinessRefusal(deployment.id, e.code, e.body) : null;
       if (refusal) setReadinessGate(refusal);
@@ -262,7 +268,7 @@ export function DeploymentDetailPage() {
             <button
               className="btn-small"
               style={{ background: '#F44336', color: 'white' }}
-              onClick={() => runAction(() => api.stopDeployment(deployment.id), 'Stop this deployment? This will cancel all pending hosts and cannot be undone.')}
+              onClick={() => runAction(() => api.stopDeployment(deployment.id), 'Stop this deployment? Hosts that have not started are skipped; hosts already running finish. This cannot be undone.')}
             >
               Stop
             </button>
@@ -272,6 +278,11 @@ export function DeploymentDetailPage() {
 
       {error && <div className="error-banner">Refresh failed: {error}</div>}
       {actionError && <div className="error-banner">{actionError}</div>}
+      {actionNotice && (
+        <div role="status" style={{ padding: 10, marginBottom: 16, background: '#eef6ee', border: '1px solid #b9d8b9', borderRadius: 8, color: '#2f5d2f', fontSize: '13.5px' }}>
+          {actionNotice}
+        </div>
+      )}
 
       {/* Deployment Overview */}
       <div className="card" style={{ marginBottom: 24 }}>
@@ -291,6 +302,9 @@ export function DeploymentDetailPage() {
                 <span style={{ marginLeft: 8, fontSize: '12px', color: deployment.approved_by ? '#4CAF50' : '#8b6914', fontWeight: 600 }}>
                   {deployment.approved_by ? `Approved by ${deployment.approved_by_username || deployment.approved_by}` : 'Needs approval'}
                 </span>
+              )}
+              {deployment.requires_approval && deployment.approval_reason && (
+                <div style={{ marginTop: 4, fontSize: '12.5px', color: '#5c4633', whiteSpace: 'pre-wrap' }}>Why an approval is needed: {deployment.approval_reason}</div>
               )}
             </div>
           </div>

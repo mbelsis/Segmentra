@@ -116,35 +116,48 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
         : 0
   }));
 
-  // Success rate (SUCCEEDED / total finished)
+  // Success rate: SUCCEEDED over every deployment that reached a terminal outcome (SUCCEEDED, FAILED, PARTIAL,
+  // CANCELLED). PARTIAL and CANCELLED count as not successful and are returned separately so the UI can show them.
+  // EXPIRED is left out: it says the deployment's lifetime ended, not how the deployment went.
   const finishedRes = await pool.query(
-    `SELECT 
+    `SELECT
        COUNT(*) FILTER (WHERE status = 'SUCCEEDED') as succeeded,
-       COUNT(*) FILTER (WHERE status IN ('SUCCEEDED', 'FAILED')) as finished
+       COUNT(*) FILTER (WHERE status = 'FAILED') as failed,
+       COUNT(*) FILTER (WHERE status = 'PARTIAL') as partial,
+       COUNT(*) FILTER (WHERE status = 'CANCELLED') as cancelled
      FROM deployments`
   );
-  const succeeded = parseInt(finishedRes.rows[0].succeeded || 0, 10);
-  const finished = parseInt(finishedRes.rows[0].finished || 0, 10);
-  const successRate = finished > 0 ? Math.round((succeeded / finished) * 100) : 0;
+  const outcomes = {
+    succeeded: parseInt(finishedRes.rows[0].succeeded || 0, 10),
+    failed: parseInt(finishedRes.rows[0].failed || 0, 10),
+    partial: parseInt(finishedRes.rows[0].partial || 0, 10),
+    cancelled: parseInt(finishedRes.rows[0].cancelled || 0, 10),
+  };
+  const finished = outcomes.succeeded + outcomes.failed + outcomes.partial + outcomes.cancelled;
+  const successRate = computeSuccessRate(outcomes);
 
-  // Deployment activity over time (last 30 days)
+  // Deployment activity over time (last 30 days), one row per UTC day; date is a plain 'YYYY-MM-DD' string.
   const activityRes = await pool.query(
-    `SELECT 
-       DATE(created_at) as date,
+    `SELECT
+       to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') as date,
        COUNT(*) as total,
        COUNT(*) FILTER (WHERE status = 'SUCCEEDED') as succeeded,
        COUNT(*) FILTER (WHERE status = 'FAILED') as failed,
+       COUNT(*) FILTER (WHERE status = 'PARTIAL') as partial,
+       COUNT(*) FILTER (WHERE status = 'CANCELLED') as cancelled,
        COUNT(*) FILTER (WHERE status IN ('QUEUED', 'RUNNING')) as running
      FROM deployments
      WHERE created_at >= NOW() - INTERVAL '30 days'
-     GROUP BY DATE(created_at)
-     ORDER BY date ASC`
+     GROUP BY 1
+     ORDER BY 1 ASC`
   );
   const deploymentActivity = activityRes.rows.map((r) => ({
-    date: r.date,
+    date: String(r.date),
     total: parseInt(r.total, 10),
     succeeded: parseInt(r.succeeded || 0, 10),
     failed: parseInt(r.failed || 0, 10),
+    partial: parseInt(r.partial || 0, 10),
+    cancelled: parseInt(r.cancelled || 0, 10),
     running: parseInt(r.running || 0, 10)
   }));
 
@@ -205,6 +218,8 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
     totalDeployments,
     runningDeployments,
     successRate,
+    // Counts behind successRate (finished = all four).
+    deploymentOutcomes: { ...outcomes, finished },
     statusBreakdown,
     topDeployers,
     recentDeployments: recentRes.rows,
@@ -223,3 +238,9 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
 });
 
 
+
+/** Percentage of SUCCEEDED among deployments with a terminal outcome (SUCCEEDED, FAILED, PARTIAL, CANCELLED); 0 when none. */
+export function computeSuccessRate(o: { succeeded: number; failed: number; partial: number; cancelled: number }): number {
+  const finished = o.succeeded + o.failed + o.partial + o.cancelled;
+  return finished > 0 ? Math.round((o.succeeded / finished) * 100) : 0;
+}

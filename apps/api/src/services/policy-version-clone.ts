@@ -1,5 +1,7 @@
 import type { PoolClient } from 'pg';
 
+import { RULE_ORDER_SQL, lockPolicySetNextVersionNumber } from '../lib/policy-editors.js';
+
 /**
  * Helpers for creating a new policy version that builds on an existing one instead of
  * replacing the whole rule set with a partial snapshot.
@@ -24,8 +26,9 @@ export async function lockPolicySetAndGetBase(
   client: PoolClient,
   policySetId: string
 ): Promise<{ base: BaseVersion | null; nextVersionNumber: number } | null> {
-  const lock = await client.query(`SELECT id FROM policy_sets WHERE id = $1 FOR UPDATE`, [policySetId]);
-  if (!lock.rows[0]) return null;
+  // Locks the policy set row; numbers of deleted versions are never handed out again (migration 046).
+  const nextVersionNumber = await lockPolicySetNextVersionNumber(client, policySetId);
+  if (nextVersionNumber === null) return null;
 
   const { rows: baseRows } = await client.query(
     `SELECT id, version_number, status, interface_scope_type, interface_scope_roles, interface_scope_names
@@ -36,18 +39,13 @@ export async function lockPolicySetAndGetBase(
     [policySetId]
   );
 
-  const { rows: maxRows } = await client.query(
-    `SELECT COALESCE(MAX(version_number), 0)::int AS v FROM policy_versions WHERE policy_set_id = $1`,
-    [policySetId]
-  );
-
-  return { base: (baseRows[0] as BaseVersion) ?? null, nextVersionNumber: (maxRows[0]?.v ?? 0) + 1 };
+  return { base: (baseRows[0] as BaseVersion) ?? null, nextVersionNumber };
 }
 
-/** Load every rule (all columns) of a version ordered by order_index. */
+/** Load every rule (all columns) of a version in rule order (order_index, then id). */
 export async function loadVersionRules(client: PoolClient, versionId: string): Promise<any[]> {
   const { rows } = await client.query(
-    `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
+    `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
     [versionId]
   );
   return rows;

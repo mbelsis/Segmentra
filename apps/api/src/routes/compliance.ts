@@ -67,6 +67,31 @@ function compareHashes(
     : { status: 'drifted', message: 'live Segmentra rules differ from the last deployed ruleset' };
 }
 
+/**
+ * iptables: ACCEPT rules ahead of Segmentra's jump in INPUT/FORWARD bypass the whole Segmentra chain for what they
+ * match, although Segmentra's own chains are unchanged (G-03 / D-07). read-rules reports them as `bypassRules`; any of
+ * them makes the host `drifted` with reason `bypass_possible` (no new status value). nftables is not affected.
+ */
+export function applyBypassCheck<T extends { status: ComplianceStatus; message?: string }>(
+  cmp: T,
+  readResult: { bypassRules?: unknown; jumpPosition?: unknown }
+): T & { reason?: string; bypassRules?: string[] } {
+  const bypass = Array.isArray(readResult.bypassRules) ? readResult.bypassRules.map(String).filter(Boolean) : [];
+  if (bypass.length === 0 || cmp.status === 'unknown' || cmp.status === 'error') return cmp;
+  return {
+    ...cmp,
+    status: 'drifted',
+    reason: 'bypass_possible',
+    bypassRules: bypass.slice(0, 50),
+    message: `${bypass.length} ACCEPT rule${bypass.length === 1 ? '' : 's'} ahead of the Segmentra jump${typeof readResult.jumpPosition === 'number' ? ` (the jump is rule ${readResult.jumpPosition})` : ''} can let traffic bypass the deployed policy: ${bypass.slice(0, 5).join(' | ')}${cmp.status === 'drifted' && cmp.message ? `; also: ${cmp.message}` : ''}`,
+  };
+}
+
+function sessionNotice(active: { kind: string; id: string; status: string } | null): string | null {
+  if (!active) return null;
+  return `a ${active.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${active.status}) is active on this host: it runs log-only rules that enforce nothing, so the live rules differ from the deployment until the session ends`;
+}
+
 function lastDeploymentInfo(d: any) {
   return d
     ? {
@@ -101,19 +126,29 @@ async function checkHost(host: any, lastDeployment: any) {
   try {
     if (!host.mgmt_ip) throw new Error('host has no management IP');
     cred = await getSshCredentialForHost(host.id);
+    // G-15: a log-only session replaces the deployed rules while it runs; say so instead of a bare "drifted".
+    const active = await activeFirewallSession(host.id);
+    const activeSession = active ? { kind: active.kind, id: active.id, status: active.status } : null;
     const readResult = await readHostFirewallRules(sshHostInfo(host, cred));
     if (!readResult.success) {
       return {
         hostId: host.id,
         hostname: host.hostname,
         status: 'error' as ComplianceStatus,
+        activeSession,
         error: readResult.error,
         currentHash: null,
         expectedHash: lastDeployment?.applied_live_hash ?? null,
         lastDeployment: lastDeploymentInfo(lastDeployment)
       };
     }
-    const cmp = compareHashes(readResult.rulesHash, lastDeployment, readResult.segmentraPresent, readResult.backend ?? host.firewall_backend);
+    // `bypassRules` / `jumpPosition`: read-rules (iptables only; absent on other backends).
+    const cmp = applyBypassCheck(
+      compareHashes(readResult.rulesHash, lastDeployment, readResult.segmentraPresent, readResult.backend ?? host.firewall_backend),
+      readResult as { bypassRules?: unknown; jumpPosition?: unknown }
+    );
+    const notice = sessionNotice(activeSession);
+    if (notice) cmp.message = cmp.message ? `${cmp.message}; ${notice}` : notice;
     // Reboot persistence: does the distribution's boot configuration hold the same Segmentra
     // state as the running rules? (read-only; does not change the compliance status)
     const p = await checkHostPersistence(sshHostInfo(host, cred), readResult.backend);
@@ -133,6 +168,8 @@ async function checkHost(host: any, lastDeployment: any) {
       hostname: host.hostname,
       status: cmp.status,
       message: cmp.message ?? null,
+      ...(cmp.reason ? { reason: cmp.reason, bypassRules: cmp.bypassRules } : {}),
+      activeSession,
       currentHash: readResult.rulesHash,
       expectedHash: lastDeployment?.applied_live_hash ?? null,
       backend: readResult.backend,
@@ -302,7 +339,7 @@ complianceRouter.get('/hosts/:hostId/firewall-logs', async (req, res) => {
         timestamp: e.timestamp,
         action: e.action,
         // Log-only sessions never block. firewalld rules deployed by older versions also use the FW-AUDIT prefix, and those do enforce.
-        logOnly: e.rawLine.includes('FW-AUDIT') && !['firewalld', 'ufw'].includes(host.firewall_backend),
+        logOnly: e.logPrefix === 'FW-AUDIT' &&!['firewalld', 'ufw'].includes(host.firewall_backend),
         direction: e.direction,
         sourceIp: e.sourceIp,
         destinationIp: e.destinationIp,

@@ -35,11 +35,15 @@ for (const r of roles) {
 // re-create "admin" after an operator deleted or renamed it (hardening): the admin is only
 // created while the users table is completely empty. On any later run it is skipped, even if
 // no user called "admin" exists any more; recover a lost admin with SEGMENTRA_BOOTSTRAP_TOKEN
-// (POST /api/admin/bootstrap) instead.
+// (POST /api/admin/bootstrap, allowed while no active local admin exists) instead.
 // The password comes from SEGMENTRA_ADMIN_PASSWORD. Without it, development
 // falls back to the well-known default "admin123" (with a loud warning), while
 // production (NODE_ENV=production) refuses to create a user with a default password.
 const DEFAULT_ADMIN_PASSWORD = 'admin123';
+// Same values as apps/api/src/services/password.ts (SALT_ROUNDS, PASSWORD_MAX_BYTES): one bcrypt cost for
+// every local password, so login timing does not tell the seeded admin apart from other accounts.
+const BCRYPT_COST = 12;
+const PASSWORD_MAX_BYTES = 72;
 const isProduction = process.env.NODE_ENV === 'production';
 const providedPassword = process.env.SEGMENTRA_ADMIN_PASSWORD || '';
 
@@ -67,7 +71,13 @@ try {
   } else {
     let adminPassword = providedPassword;
 
-    if (adminPassword && isProduction && adminPassword.length < 12) {
+    if (adminPassword && Buffer.byteLength(adminPassword, 'utf8') > PASSWORD_MAX_BYTES) {
+      banner([
+        `ERROR: SEGMENTRA_ADMIN_PASSWORD must be at most ${PASSWORD_MAX_BYTES} bytes (bcrypt ignores the rest).`,
+        'The default admin user was NOT created.'
+      ]);
+      adminPassword = '';
+    } else if (adminPassword && isProduction && adminPassword.length < 12) {
       banner([
         'ERROR: SEGMENTRA_ADMIN_PASSWORD must be at least 12 characters in production.',
         'The default admin user was NOT created.'
@@ -92,7 +102,7 @@ try {
     const adminRole = await client.query('SELECT id FROM roles WHERE name=$1', ['admin']);
 
     if (adminPassword && adminRole.rows.length > 0) {
-      const passwordHash = await bcrypt.hash(adminPassword, 12);
+      const passwordHash = await bcrypt.hash(adminPassword, BCRYPT_COST);
       const userRes = await client.query(
         `INSERT INTO users (username, display_name, password_hash, is_active)
          VALUES ($1, $2, $3, true)

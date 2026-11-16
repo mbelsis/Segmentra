@@ -3,6 +3,8 @@ import { checkHostReadiness, type SshHostInfo } from '@segmentra/executor';
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential } from '../services/ssh-credentials.js';
+import { auditRequest } from '../services/audit.js';
+import { SecretDecryptError } from '../services/crypto.js';
 
 const hostReadinessRouter = Router();
 hostReadinessRouter.use(requireAuth, requireRole('operator', 'admin'));
@@ -37,6 +39,7 @@ hostReadinessRouter.post('/hosts/:hostId/check', async (req, res) => {
     cred = await getSshCredentialForHost(hostId);
   } catch (e: any) {
     if (e?.message === 'missing_ssh_credential') return res.status(400).json({ error: 'missing_ssh_credential' });
+    if (e instanceof SecretDecryptError) return res.status(500).json({ error: e.code, message: e.message });
     throw e;
   }
 
@@ -54,10 +57,21 @@ hostReadinessRouter.post('/hosts/:hostId/check', async (req, res) => {
     // Persist the auto-detected backend only for a host that is ready and still set to 'auto' (re-checked in
     // the UPDATE: an operator may have chosen a backend while the SSH check was running).
     if (result.ready && result.backend !== 'unknown' && host.firewall_backend === 'auto') {
-      await pool.query(
+      const { rowCount } = await pool.query(
         `UPDATE hosts SET firewall_backend=$1, updated_at=now() WHERE id=$2 AND firewall_backend='auto'`,
         [result.backend, hostId]
       );
+      if (rowCount) {
+        await auditRequest(req, {
+          action: 'HOST_BACKEND_AUTO_DETECTED',
+          entityType: 'host',
+          entityId: hostId,
+          metadata: { hostname: host.hostname, previous: 'auto', current: result.backend, source: 'readiness_check' }
+        }).catch((e) => {
+          // eslint-disable-next-line no-console
+          console.error('[Readiness] Failed to write audit event:', e);
+        });
+      }
     }
 
     return res.json(result);

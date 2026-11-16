@@ -1,4 +1,5 @@
-FROM python:3.12-slim
+# Explicit tag (not a floating one): rebuilds get the same Python and Debian release.
+FROM python:3.12.16-slim-trixie
 
 # openssh-client: Ansible's default "ssh" connection plugin shells out to ssh/scp/sftp.
 # sshpass:        required by Ansible for password-based SSH (ansible_password).
@@ -6,7 +7,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-client sshpass \
  && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir ansible-core==2.16.4
+# ansible-core 2.21: maintained until Nov 2027; controller Python 3.12-3.14 and managed hosts with
+# Python 3.9-3.14 (hosts with an older Python, e.g. RHEL/CentOS 8 platform-python 3.6 or Ubuntu
+# 20.04's 3.8, are not supported by this release: use the SSH Direct executor for them).
+RUN pip install --no-cache-dir ansible-core==2.21.6
 
 # Host key handling: keep host key checking ON, but trust-on-first-use (accept-new):
 # unknown hosts are added to the known_hosts file on first connect, while a CHANGED

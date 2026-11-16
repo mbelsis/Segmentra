@@ -11,6 +11,9 @@ import {
   removeRuleAssignedTags,
   validateCriteria,
 } from '../../services/tag-rule-engine.js';
+import { CREDENTIAL_SCOPE_CHANGE_FORBIDDEN, credentialScopedIds } from '../../services/ssh-credentials.js';
+
+const isAdmin = (req: any) => Boolean(req.auth?.roles?.includes('admin'));
 
 /** Re-apply rule-assigned tags now; returns an error message instead of failing the request. */
 async function reconcileNow(context: string): Promise<string | null> {
@@ -108,6 +111,10 @@ tagRulesRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
 
   const tagRes = await pool.query(`SELECT 1 FROM tags WHERE id = $1`, [b.tagId]);
   if (!tagRes.rows[0]) return res.status(400).json({ error: 'tag_not_found' });
+  // A rule assigning a tag an SSH credential is scoped to chooses that credential for the hosts it matches.
+  if (!isAdmin(req) && (await credentialScopedIds('TAG', [b.tagId])).size > 0) {
+    return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
+  }
 
   const userRes = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [req.auth!.username]);
   const userId = userRes.rows[0]?.id ?? null;
@@ -152,6 +159,10 @@ tagRulesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =>
     if (!before.rows[0]) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
+    }
+    if (!isAdmin(req) && (await credentialScopedIds('TAG', [before.rows[0].tag_id, b.tagId], client)).size > 0) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
     }
 
     const { rows } = await client.query(
@@ -208,6 +219,13 @@ tagRulesRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res)
   let removedTags = 0;
   try {
     await client.query('BEGIN');
+    if (!isAdmin(req)) {
+      const { rows: target } = await client.query(`SELECT tag_id FROM tag_rules WHERE id = $1 FOR UPDATE`, [req.params.id]);
+      if (target[0] && (await credentialScopedIds('TAG', [target[0].tag_id], client)).size > 0) {
+        await client.query('ROLLBACK');
+        return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
+      }
+    }
     // Remove auto-assigned tags from this rule first (FK is ON DELETE SET NULL, which would
     // otherwise orphan them as un-owned "rule" tags).
     removedTags = await removeRuleAssignedTags(req.params.id, client);

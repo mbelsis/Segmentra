@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 
-import { api, errorMessage } from '../lib/api';
+import { api, errorMessage, isApiError } from '../lib/api';
 import { Modal } from '../components/Modal';
 import { useAuth, hasRole } from '../lib/auth-context';
 
@@ -18,10 +18,15 @@ export function PolicySetDetailPage() {
   const [submitTarget, setSubmitTarget] = useState<any | null>(null);
   const [submitReason, setSubmitReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  // Set when the API refused the submission because the version has no rules (400 empty_version): the dialog then
+  // asks for an explicit confirmation and resubmits with allowEmpty: true.
+  const [emptyVersionWarning, setEmptyVersionWarning] = useState<string | null>(null);
 
+  // Reload when the policy set changes (loadData only reads policySetId).
   useEffect(() => {
     if (!policySetId) return;
     loadData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [policySetId]);
 
   async function exportVersion(v: any, format: 'yaml' | 'json') {
@@ -100,18 +105,27 @@ export function PolicySetDetailPage() {
     const v = versions.find((x) => x.id === versionId);
     setSubmitTarget(v ?? { id: versionId });
     setSubmitReason('');
+    setEmptyVersionWarning(null);
   }
 
   async function confirmSubmit() {
     if (!submitTarget) return;
     setSubmitting(true);
     try {
-      await api.submitApproval(submitTarget.id, submitReason);
+      await api.submitApproval(submitTarget.id, submitReason, { allowEmpty: emptyVersionWarning !== null });
       setSubmitTarget(null);
+      setEmptyVersionWarning(null);
       loadData();
     } catch (e: any) {
-      setError(errorMessage(e));
+      if (isApiError(e) && e.code === 'empty_version' && emptyVersionWarning === null) {
+        // Keep the dialog open and ask the user to confirm the empty version.
+        setEmptyVersionWarning(e.message);
+        return;
+      }
+      // version_not_submittable: the message already lists every problem (details repeats them).
+      setError(isApiError(e) && e.code === 'version_not_submittable' ? e.message : errorMessage(e));
       setSubmitTarget(null);
+      setEmptyVersionWarning(null);
     } finally {
       setSubmitting(false);
     }
@@ -315,11 +329,13 @@ export function PolicySetDetailPage() {
       {submitTarget && (
         <Modal
           title={submitTarget.version_number ? `Send version ${submitTarget.version_number} for approval` : 'Send for approval'}
-          onClose={() => setSubmitTarget(null)}
+          onClose={() => { setSubmitTarget(null); setEmptyVersionWarning(null); }}
           footer={
             <>
-              <button className="btn-secondary" onClick={() => setSubmitTarget(null)} disabled={submitting}>Cancel</button>
-              <button className="btn-primary" onClick={confirmSubmit} disabled={submitting}>{submitting ? 'Sending...' : 'Send for approval'}</button>
+              <button className="btn-secondary" onClick={() => { setSubmitTarget(null); setEmptyVersionWarning(null); }} disabled={submitting}>Cancel</button>
+              <button className="btn-primary" onClick={confirmSubmit} disabled={submitting}>
+                {submitting ? 'Sending...' : emptyVersionWarning !== null ? 'Send the empty version for approval' : 'Send for approval'}
+              </button>
             </>
           }
         >
@@ -343,6 +359,12 @@ export function PolicySetDetailPage() {
             autoFocus
           />
           <div style={{ fontSize: 12, color: '#97846c', textAlign: 'right' }}>{submitReason.length}/1000, optional</div>
+          {emptyVersionWarning !== null && (
+            <div role="alert" style={{ background: '#fff8e6', border: '1px solid #f0d58c', color: '#6b5310', borderRadius: 8, padding: '8px 12px', marginTop: 12, fontSize: 13 }}>
+              <strong>This version has no rules.</strong> {emptyVersionWarning || 'Deploying it leaves only the default deny and the SSH baseline on the hosts.'}
+              {' '}Click the button again only if that is what you want.
+            </div>
+          )}
         </Modal>
       )}
     </div>

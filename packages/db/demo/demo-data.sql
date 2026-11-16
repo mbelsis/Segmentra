@@ -237,7 +237,7 @@ INSERT INTO policy_rules (id, policy_version_id, order_index, direction, action,
   ('44444444-0000-4000-8000-000000000401', '33333333-0000-4000-8000-000000000041', 0, 'IN', 'ALLOW', 'tcp', '22',  'CIDR', '10.10.0.0/24',                         NULL, NULL, 'NONE',             'SSH within the management VLAN'),
   ('44444444-0000-4000-8000-000000000402', '33333333-0000-4000-8000-000000000041', 1, 'IN', 'ALLOW', 'udp', '161', 'HOST', '11111111-0000-4000-8000-000000000007', NULL, NULL, 'NONE',             'SNMP polling from mon-01'),
   ('44444444-0000-4000-8000-000000000403', '33333333-0000-4000-8000-000000000041', 2, 'IN', 'DENY',  'any', NULL,  'CIDR', '0.0.0.0/0',                            NULL, NULL, 'LOG_RATE_LIMITED', 'Default deny, logged')
-ON CONFLICT DO NOTHING;
+ON CONFLICT (id) DO NOTHING;
 
 -- ----------------------------------------------------------------------------
 -- Deployments

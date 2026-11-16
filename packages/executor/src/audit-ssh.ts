@@ -12,12 +12,11 @@ import {
   type ExecResult,
   type SshConnectionOptions
 } from './ssh-options.js';
-import { segmentraIptablesCommand } from './iptables-scripts.js';
-import { SEGMENTRA_BACKUP_DIR, persistSnippet, scopedBackupSnippet, scopedRestoreSnippet } from './firewall-backup.js';
+import { SEGMENTRA_IPTABLES_SH, segmentraIptablesCommand } from './iptables-scripts.js';
+import { SEGMENTRA_BACKUP_DIR, installHostScriptsSnippet, persistSnippet, scopedBackupSnippet, scopedRestoreSnippet } from './firewall-backup.js';
 import { parsePersistenceOutput, type PersistenceResult } from './persist-scripts.js';
 
 const writeFile = promisify(fs.writeFile);
-const readFile = promisify(fs.readFile);
 
 export interface AuditSshHost {
   hostname: string;
@@ -46,7 +45,14 @@ export interface AuditSessionResult {
   persistence?: PersistenceResult;
   /** Where this host's FW-AUDIT lines can be read from; 'none' means they cannot be collected at all. */
   logSource?: AuditLogSource;
+  /** retrieveAuditLogs: the host's log was larger than maxBytes; only its first maxBytes (whole lines) were downloaded. */
+  truncated?: boolean;
+  /** retrieveAuditLogs: size of the session log on the host (bytes), when it could be read. */
+  remoteLogBytes?: number;
 }
+
+/** Default download cap of retrieveAuditLogs (bytes). */
+export const AUDIT_LOG_MAX_BYTES = 50 * 1024 * 1024;
 
 export type AuditLogSource = 'rsyslog' | 'journald' | 'kernel-log-file' | 'dmesg' | 'none';
 const LOG_SOURCE_MARKER = 'segmentra-log-source:';
@@ -64,6 +70,31 @@ export function noLogSourceMessage(hostname: string): string {
 const BACKUP_DIR = SEGMENTRA_BACKUP_DIR;
 const RSYSLOG_CONF = '/etc/rsyslog.d/99-segmentra-audit.conf';
 const AUDIT_POLICY_PATH = '/etc/segmentra-audit.policy';
+/** iptables backend: the session's ip6tables log-only fragment. */
+const AUDIT_POLICY_PATH6 = '/etc/segmentra-audit.policy6';
+/** iptables backend: the session's IPv6 backup sits next to the IPv4 one. */
+export const auditBackupPath6 = (backupPath: string) => `${backupPath}.ip6`;
+/** Where the rsyslog self-test line goes (never into the audit log itself, see auditRsyslogDropIn). */
+const selftestPath = (logFilePath: string) => `${logFilePath}.selftest`;
+
+/**
+ * rsyslog drop-in of a session: only KERNEL messages (facility kern) containing FW-AUDIT go to the session log, so a
+ * local process cannot write flows into it with logger (rsyslog's socket input does not keep facility kern for
+ * messages of local processes; checked with rsyslog 8.2302). The self-test line is matched separately and written to
+ * its own file.
+ */
+export function auditRsyslogDropIn(logFilePath: string): string[] {
+  return [
+    `if $syslogfacility-text == 'kern' and $msg contains 'FW-AUDIT' then {`,
+    `  action(type="omfile" file="${logFilePath}" fileCreateMode="0600")`,
+    '  stop',
+    '}',
+    `if $programname == 'segmentra' and $msg contains 'segmentra-selftest-' then {`,
+    `  action(type="omfile" file="${selftestPath(logFilePath)}" fileCreateMode="0600")`,
+    '  stop',
+    '}'
+  ];
+}
 /**
  * Shell function that makes rsyslog read its configuration again. Service managers first; without
  * one (containers, chroots, minimal images) the daemon is restarted directly: rsyslog 8 only reopens
@@ -234,8 +265,8 @@ export async function startAuditSession(
     }
 
     // Step 1+2: Ensure backup directory exists and back up existing rules as root.
-    // The log-only policy is IPv4-only for iptables (apply-audit iptables), so only the
-    // IPv4 state is backed up / restored there.
+    // iptables: both families (IPv6 next to it, auditBackupPath6, when ip6tables-save exists); the log-only policy
+    // replaces IPv6 as well when deployLogOnlyPolicy gets the ip6tables fragment.
     const backupScript = [
       'set -e',
       'umask 077',
@@ -244,12 +275,15 @@ export async function startAuditSession(
       ...(host.backend === 'nftables'
         ? [`if [ -f /etc/nftables.conf ]; then cp /etc/nftables.conf ${shq(`${backupPath}.conf`)} || true; fi`]
         : []),
-      scopedBackupSnippet(host.backend, backupPath),
+      // The host scripts are installed once and called from there (both families + persistence inline would come
+      // close to the 128 KiB limit of a single command argument).
+      installHostScriptsSnippet(),
+      scopedBackupSnippet(host.backend, backupPath, host.backend === 'iptables' ? auditBackupPath6(backupPath) : undefined, 'installed'),
       `test -s ${shq(backupPath)}`,
       // Persist the current (enforced) policy before the log-only one replaces it, so a reboot
       // during the session comes back with the enforced policy. The log-only policy itself is
       // never persisted (the host scripts refuse to persist it).
-      persistSnippet(host.backend, 'persist')
+      persistSnippet(host.backend, 'persist', 'installed')
     ].join('\n');
     const backupResult = await sudo(backupScript);
     c.add(backupResult);
@@ -278,16 +312,17 @@ export async function startAuditSession(
  * nftables `log prefix` or iptables `-j LOG`) to logFilePath.
  */
 async function configureLogging(host: AuditSshHost, logFilePath: string, opts: SshConnectionOptions): Promise<ExecResult> {
-  // Property-based filter; "& stop" keeps these lines out of later rules.
-  const line1 = `:msg, contains, "FW-AUDIT" ${logFilePath}`;
-  const line2 = '& stop';
+  // Kernel lines only (see auditRsyslogDropIn); "stop" keeps them out of later rules.
+  const selftest = selftestPath(logFilePath);
   const script = [
     'set -e',
+    'umask 077',
     `mkdir -p "$(dirname ${shq(logFilePath)})"`,
-    `touch ${shq(logFilePath)}`,
-    `chmod 644 ${shq(logFilePath)}`,
-    // rsyslog drops privileges to "syslog" on Debian/Ubuntu; let it write the file
-    `if id syslog >/dev/null 2>&1; then chown syslog ${shq(logFilePath)} || true; fi`,
+    // The session log holds traffic metadata of the host: root (or rsyslog's user) only.
+    `touch ${shq(logFilePath)} ${shq(selftest)}`,
+    `chmod 600 ${shq(logFilePath)} ${shq(selftest)}`,
+    // rsyslog drops privileges to "syslog" on Debian/Ubuntu; let it write the files
+    `if id syslog >/dev/null 2>&1; then chown syslog ${shq(logFilePath)} ${shq(selftest)} || true; fi`,
     'if ! command -v rsyslogd >/dev/null 2>&1; then',
     '  echo "warning: rsyslogd not found; FW-AUDIT lines will be collected from journald, the kernel log file or dmesg instead" >&2',
     recordKernelLogOffsetsSnippet(logFilePath, 'missing'),
@@ -296,17 +331,17 @@ async function configureLogging(host: AuditSshHost, logFilePath: string, opts: S
     '  exit 0',
     'fi',
     `mkdir -p "$(dirname ${shq(RSYSLOG_CONF)})"`,
-    `printf '%s\\n' ${shq(line1)} ${shq(line2)} > ${shq(RSYSLOG_CONF)}`,
+    `printf '%s\\n' ${auditRsyslogDropIn(logFilePath).map((l) => shq(l)).join(' ')} > ${shq(RSYSLOG_CONF)}`,
     `chmod 644 ${shq(RSYSLOG_CONF)}`,
     RSYSLOG_RESTART,
-    // Self-test through the syslog socket: the drop-in matches on the message text, so a line
-    // logged with `logger` lands in the audit file only when rsyslog has read the new configuration.
+    // Self-test through the syslog socket: a line logged with `logger` lands in the self-test file only when rsyslog
+    // has read the new configuration (both rules of the drop-in are loaded together).
     'seg_mark="segmentra-selftest-$$-$(date +%s)"',
     'seg_state=inactive',
     'if command -v logger >/dev/null 2>&1; then',
     '  logger -t segmentra "FW-AUDIT selftest $seg_mark" 2>/dev/null || true',
-    `  seg_i=0; while [ "$seg_i" -lt 6 ] && ! grep -q "$seg_mark" ${shq(logFilePath)} 2>/dev/null; do sleep 0.5; seg_i=$((seg_i+1)); done`,
-    `  if grep -q "$seg_mark" ${shq(logFilePath)} 2>/dev/null; then seg_state=active; fi`,
+    `  seg_i=0; while [ "$seg_i" -lt 6 ] && ! grep -q "$seg_mark" ${shq(selftest)} 2>/dev/null; do sleep 0.5; seg_i=$((seg_i+1)); done`,
+    `  if grep -q "$seg_mark" ${shq(selftest)} 2>/dev/null; then seg_state=active; fi`,
     'fi',
     'if [ "$seg_state" = active ]; then',
     `  echo "rsyslog is writing FW-AUDIT lines to ${logFilePath}"`,
@@ -329,21 +364,38 @@ export async function deployLogOnlyPolicy(
   host: AuditSshHost,
   policyText: string,
   policyFilePath: string,
-  opts: SshConnectionOptions = {}
+  /**
+   * ip6PolicyText (iptables backend): the ip6tables log-only fragment (CompileOutput.ip6tablesRules). With it IPv6 is
+   * logged too (restored from auditBackupPath6 when the session ends); without it IPv6 keeps the enforced policy.
+   */
+  opts: SshConnectionOptions & { ip6PolicyText?: string } = {}
 ): Promise<AuditSessionResult> {
-  const remoteUpload = `.segmentra-audit-${crypto.randomBytes(6).toString('hex')}.policy`; // in SSH user's home
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const remoteUpload = `.segmentra-audit-${nonce}.policy`; // in SSH user's home
+  const remoteUpload6 = `.segmentra-audit-${nonce}.policy6`;
   const c = collector(host);
   const sudo = (script: string, o: { args?: string[] } = {}) => runSshSudo(host, script, { ...opts, args: o.args });
+  const withV6 = host.backend === 'iptables' && typeof opts.ip6PolicyText === 'string' && opts.ip6PolicyText.trim() !== '';
+  const policyFile6 = `${policyFilePath}6`;
 
   try {
     // Step 1: Write policy to local temp file
     await writeFile(policyFilePath, policyText, { encoding: 'utf8', mode: 0o600 });
     await promisify(fs.chmod)(policyFilePath, 0o600);
+    if (withV6) {
+      await writeFile(policyFile6, opts.ip6PolicyText!, { encoding: 'utf8', mode: 0o600 });
+      await promisify(fs.chmod)(policyFile6, 0o600);
+    }
 
     // Step 2: Copy policy file to remote host
     const scpResult = await scpUpload(host, policyFilePath, remoteUpload, opts);
     c.add(scpResult);
     if (scpResult.exitCode !== 0) return c.result(false, scpResult.exitCode);
+    if (withV6) {
+      const scp6 = await scpUpload(host, policyFile6, remoteUpload6, opts);
+      c.add(scp6);
+      if (scp6.exitCode !== 0) return c.result(false, scp6.exitCode);
+    }
 
     // Step 3: Install to a root-owned location and apply (redirects run as root)
     // iptables: chain-scoped --noflush fragment + jumps (other tools' rules untouched);
@@ -351,11 +403,20 @@ export async function deployLogOnlyPolicy(
     const applyCmd =
       host.backend === 'nftables'
         ? `nft -f ${shq(AUDIT_POLICY_PATH)}`
+        : withV6
+        ? [
+            `seg_is=$(mktemp) && printf '%s' ${shq(SEGMENTRA_IPTABLES_SH)} > "$seg_is"`,
+            `/bin/sh "$seg_is" apply-audit iptables ${shq(AUDIT_POLICY_PATH)}`,
+            // Only when the IPv6 state was backed up at the start (ip6tables-save present), so it can be restored.
+            `if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables-save >/dev/null 2>&1; then /bin/sh "$seg_is" apply-audit ip6tables ${shq(AUDIT_POLICY_PATH6)}; else echo "warning: ip6tables-restore not found; IPv6 traffic is not captured" >&2; fi`,
+            'rm -f "$seg_is"'
+          ].join('\n')
         : segmentraIptablesCommand(['apply-audit', 'iptables', AUDIT_POLICY_PATH]);
     const script = [
       'set -e',
       `install -m 600 -o root "$1/${remoteUpload}" ${shq(AUDIT_POLICY_PATH)}`,
       `rm -f "$1/${remoteUpload}"`,
+      ...(withV6 ? [`install -m 600 -o root "$1/${remoteUpload6}" ${shq(AUDIT_POLICY_PATH6)}`, `rm -f "$1/${remoteUpload6}"`] : []),
       applyCmd
     ].join('\n');
     const applyResult = await sudo(script, { args: ['segmentra', '"$HOME"'] });
@@ -366,6 +427,46 @@ export async function deployLogOnlyPolicy(
     }
 
     return c.result(true, 0);
+  } catch (error: any) {
+    c.err(`\nException: ${error.message}\n`);
+    return c.result(false, 1);
+  } finally {
+    if (withV6) { try { fs.unlinkSync(policyFile6); } catch { /* caller-owned path; best effort */ } }
+  }
+}
+
+/** Root script removing a session's host artefacts (without touching the firewall); see cleanupAuditSessionArtifacts. */
+function sessionCleanupScript(logFilePath?: string): string {
+  const files = [AUDIT_POLICY_PATH, AUDIT_POLICY_PATH6, RSYSLOG_CONF];
+  if (logFilePath) files.push(logFilePath, offsetsPath(logFilePath), selftestPath(logFilePath));
+  return [
+    `seg_had_conf=0; if [ -f ${shq(RSYSLOG_CONF)} ]; then seg_had_conf=1; fi`,
+    `rm -f ${files.map((f) => shq(f)).join(' ')}`,
+    // rsyslog keeps writing to the old session file until it reads its configuration again.
+    `if [ "$seg_had_conf" = 1 ]; then ${RSYSLOG_RELOAD_FN.split('\n').join('\n')}`,
+    'seg_reload_rsyslog || true; fi'
+  ].join('\n');
+}
+
+/**
+ * Remove a session's artefacts from the host WITHOUT restoring any rules: the rsyslog drop-in (rsyslog is reloaded),
+ * /etc/segmentra-audit.policy(6) and, with `logFilePath`, the session log with its .offsets / .selftest files. For
+ * sessions whose restore is skipped because a deployment already replaced the session rules (the deployed rules stay).
+ */
+export async function cleanupAuditSessionArtifacts(
+  target: AuditSshHost,
+  opts: SshConnectionOptions & { logFilePath?: string } = {}
+): Promise<AuditSessionResult> {
+  const c = collector(target);
+  try {
+    if (opts.logFilePath !== undefined && !isSafeAbsolutePath(opts.logFilePath)) {
+      c.err(`Invalid log file path: ${opts.logFilePath}\n`);
+      return c.result(false, 1);
+    }
+    const r = await runSshSudo(target, sessionCleanupScript(opts.logFilePath), opts);
+    c.add(r);
+    if (r.exitCode !== 0) c.err('\nError: removing the session files failed\n');
+    return c.result(r.exitCode === 0, r.exitCode);
   } catch (error: any) {
     c.err(`\nException: ${error.message}\n`);
     return c.result(false, 1);
@@ -399,11 +500,16 @@ export async function restoreAuditSession(
 
     const restoreScript = [
       'umask 077',
-      scopedRestoreSnippet(host.backend, backupPath),
+      // iptables: the IPv6 backup is restored too when it exists (sessions started by older versions have none).
+      // (Re)install the current host scripts first: they also repair backups older versions wrote (see SEGMENTRA_NFT_SH).
+      `mkdir -p ${shq(BACKUP_DIR)} && chmod 700 ${shq(BACKUP_DIR)} && {`,
+      installHostScriptsSnippet(),
+      '}',
+      scopedRestoreSnippet(host.backend, backupPath, host.backend === 'iptables' ? auditBackupPath6(backupPath) : undefined, 'installed'),
       'seg_restore_rc=$?',
       // Boot configuration follows the restored state (only after a successful restore).
       'if [ "$seg_restore_rc" = 0 ]; then',
-      persistSnippet(host.backend, 'persist'),
+      persistSnippet(host.backend, 'persist', 'installed'),
       'fi',
       'exit $seg_restore_rc'
     ].join('\n');
@@ -420,12 +526,8 @@ export async function restoreAuditSession(
     c.out(`Restored firewall rules from ${backupPath}\n`);
     const persistence = parsePersistenceOutput(restoreResult.stdout);
 
-    // Clean up audit policy file and rsyslog config
-    const cleanupScript = [
-      `rm -f ${shq(AUDIT_POLICY_PATH)} ${shq(RSYSLOG_CONF)}`,
-      RSYSLOG_RESTART
-    ].join('\n');
-    const cleanupResult = await sudo(cleanupScript);
+    // Clean up audit policy files and rsyslog config (the session log stays until retrieveAuditLogs collected it)
+    const cleanupResult = await sudo(sessionCleanupScript());
     c.add(cleanupResult);
     if (cleanupResult.exitCode !== 0) {
       c.err('\nWarning: cleanup of audit policy/rsyslog config failed\n');
@@ -438,14 +540,23 @@ export async function restoreAuditSession(
   }
 }
 
+const DOWNLOAD_MARKER = 'segmentra-audit-download:';
+
 /**
- * Retrieve audit log file from remote server
+ * Retrieve the session log from the host into `localLogPath`.
+ *
+ * The log (mode 0600, root / rsyslog only) is copied as root into a private temp file in the SSH user's home and
+ * downloaded from there; at most `maxBytes` (default AUDIT_LOG_MAX_BYTES, whole lines) are copied, `truncated` tells
+ * when the log was larger. `remove`: delete the log with its .offsets / .selftest files from the host after a
+ * successful download; 'auto' (default) does so only when the session is over (neither the session policy file nor
+ * the rsyslog drop-in exists any more, i.e. after restoreAuditSession or cleanupAuditSessionArtifacts), so a peek
+ * during a running session keeps them.
  */
 export async function retrieveAuditLogs(
   host: AuditSshHost,
   remoteLogPath: string,
   localLogPath: string,
-  opts: SshConnectionOptions = {}
+  opts: SshConnectionOptions & { maxBytes?: number; remove?: boolean | 'auto' } = {}
 ): Promise<AuditSessionResult> {
   const c = collector(host);
   try {
@@ -453,16 +564,52 @@ export async function retrieveAuditLogs(
       c.err(`Invalid log file path: ${remoteLogPath}\n`);
       return c.result(false, 1);
     }
-    // Hosts without a working rsyslog drop-in: pull this session's lines from journald / the kernel log first.
-    const fallback = await runSshSudo(host, collectKernelLogFallbackSnippet(remoteLogPath), opts);
-    c.add(fallback);
-    const scpResult = await scpDownload(host, remoteLogPath, localLogPath, opts);
-    c.add(scpResult);
-    if (scpResult.exitCode === 0 && fs.existsSync(localLogPath)) {
-      const content = await readFile(localLogPath, 'utf8');
-      c.out(`\nRetrieved ${content.length} bytes from ${remoteLogPath}\n`);
+    const maxBytes = Math.max(1, Math.floor(opts.maxBytes ?? AUDIT_LOG_MAX_BYTES));
+    const log = shq(remoteLogPath);
+    // Hosts without a working rsyslog drop-in: pull this session's lines from journald / the kernel log first, then
+    // copy (at most maxBytes, whole lines) into a fresh 0600 file owned by the SSH user ($2) in its home ($1).
+    const prepare = [
+      collectKernelLogFallbackSnippet(remoteLogPath),
+      `seg_dl=$(mktemp "$1/.segmentra-audit-dl-XXXXXXXX") || exit 1`,
+      `if [ -f ${log} ]; then seg_size=$(wc -c < ${log}); else seg_size=0; fi`,
+      'seg_trunc=0',
+      `if [ "$seg_size" -gt ${maxBytes} ]; then head -c ${maxBytes} ${log} | sed '$d' > "$seg_dl"; seg_trunc=1`,
+      `elif [ -f ${log} ]; then cat ${log} > "$seg_dl"; fi`,
+      'chown "$2" "$seg_dl" && chmod 600 "$seg_dl" || exit 1',
+      `echo "${DOWNLOAD_MARKER} $(basename "$seg_dl") $seg_size $seg_trunc"`
+    ].join('\n');
+    const prep = await runSshSudo(host, prepare, { ...opts, args: ['segmentra', '"$HOME"', '"$(id -u)"'] });
+    c.add(prep);
+    const m = new RegExp(`^${DOWNLOAD_MARKER} (\\.segmentra-audit-dl-[A-Za-z0-9]+) (\\d+) ([01])$`, 'm').exec(prep.stdout);
+    if (prep.exitCode !== 0 || !m) {
+      c.err('\nError: could not prepare the session log for download\n');
+      return c.result(false, prep.exitCode || 1, { logSource: parseLogSource(prep.stdout) });
     }
-    return c.result(scpResult.exitCode === 0, scpResult.exitCode, { logSource: parseLogSource(fallback.stdout) });
+    const [, dlName, size, trunc] = m;
+    // Relative to the SSH user's home (scp resolves it there).
+    const scpResult = await scpDownload(host, dlName, localLogPath, opts);
+    c.add(scpResult);
+    const ok = scpResult.exitCode === 0 && fs.existsSync(localLogPath);
+    const truncated = trunc === '1';
+    if (ok) {
+      const bytes = fs.statSync(localLogPath).size;
+      c.out(`\nRetrieved ${bytes} bytes from ${remoteLogPath}${truncated ? ` (log is ${size} bytes; only the first ${maxBytes} bytes were downloaded)` : ''}\n`);
+    }
+    const remove = opts.remove ?? 'auto';
+    const done = [
+      `rm -f "$1/${dlName}"`,
+      ...(ok && remove !== false
+        ? [
+            `if ${remove === 'auto' ? `[ ! -e ${shq(AUDIT_POLICY_PATH)} ] && [ ! -e ${shq(RSYSLOG_CONF)} ]` : 'true'}; then`,
+            `  rm -f ${log} ${shq(offsetsPath(remoteLogPath))} ${shq(selftestPath(remoteLogPath))} && echo "removed ${remoteLogPath} from the host"`,
+            'fi'
+          ]
+        : []),
+      'true'
+    ].join('\n');
+    const fin = await runSshSudo(host, done, { ...opts, args: ['segmentra', '"$HOME"'] });
+    c.add(fin);
+    return c.result(ok, scpResult.exitCode || 1, { logSource: parseLogSource(prep.stdout), truncated, remoteLogBytes: Number(size) });
   } catch (error: any) {
     c.err(`\nException: ${error.message}\n`);
     return c.result(false, 1);

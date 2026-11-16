@@ -7,7 +7,8 @@ import { pool } from '../db/pool.js';
 import { signJwt } from '../services/jwt.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { createSecret } from '../services/secrets.js';
-import { hashPassword } from '../services/password.js';
+import { hashPassword, verifyPassword, passwordSchema, firstIssueMessage } from '../services/password.js';
+import { auditIpFromRequest, createAuditEvent } from '../services/audit.js';
 
 export const adminRouter = Router();
 
@@ -16,14 +17,30 @@ adminRouter.get('/roles', requireAuth, requireRole('admin'), async (_req, res) =
   res.json({ roles: rows });
 });
 
+/** Placeholder entity id for audit events about settings (no row id of their own). */
+const SETTINGS_ENTITY = '00000000-0000-0000-0000-000000000000';
+
+/**
+ * Usernames of new local accounts (admin create and bootstrap): trimmed, ASCII letters, digits and . _ - @
+ * only, so look-alike names (trailing spaces, Cyrillic letters) cannot be created. Existing users are not
+ * touched and keep signing in under their stored name.
+ */
+export const usernameSchema = z
+  .string()
+  .trim()
+  .min(1, 'Username is required.')
+  .max(100, 'Username must be at most 100 characters.')
+  .regex(/^[A-Za-z0-9._@-]+$/, 'Username may contain only ASCII letters, digits and the characters . _ - @');
+
 const bootstrapSchema = z.object({
   token: z.string().min(1),
-  username: z.string().min(1).default('bootstrap_admin'),
-  password: z.string().min(12).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Password must be at most 72 UTF-8 bytes')
+  username: usernameSchema.default('bootstrap_admin'),
+  password: passwordSchema()
 });
 
-// One-time bootstrap for fresh installs: creates a local admin user record so LDAP settings
-// and group mappings can be configured. Disable by omitting SEGMENTRA_BOOTSTRAP_TOKEN.
+// Bootstrap for fresh installs and admin recovery: creates a local admin user when NO active local admin
+// exists (fresh database, every local admin deactivated, or only directory admins left during a directory
+// outage). Disable by omitting SEGMENTRA_BOOTSTRAP_TOKEN.
 // Rate limited: 3 attempts per IP per 15 minutes to prevent brute-force of the token.
 const bootstrapAttempts = new Map<string, { count: number; resetAt: number }>();
 setInterval(() => {
@@ -49,7 +66,7 @@ adminRouter.post('/bootstrap', async (req, res) => {
   }
 
   const parsed = bootstrapSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: firstIssueMessage(parsed.error) });
   const suppliedToken = Buffer.from(parsed.data.token);
   const expectedToken = Buffer.from(env.SEGMENTRA_BOOTSTRAP_TOKEN);
   if (suppliedToken.length !== expectedToken.length || !timingSafeEqual(suppliedToken, expectedToken)) {
@@ -60,12 +77,24 @@ adminRouter.post('/bootstrap', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Serialize first-user creation across API processes before checking initialization.
+    // Serialize bootstrap (and concurrent user changes) across API processes before checking.
     await client.query('LOCK TABLE users IN EXCLUSIVE MODE');
-    const existingUsers = await client.query('SELECT COUNT(*)::int AS c FROM users');
-    if (existingUsers.rows[0]?.c > 0) {
+    const activeLocalAdmins = await client.query(
+      `SELECT COUNT(*)::int AS c FROM users u
+       WHERE u.is_active AND u.password_hash IS NOT NULL
+         AND EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = u.id AND r.name = 'admin')`
+    );
+    if (activeLocalAdmins.rows[0]?.c > 0) {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'already_initialized' });
+      return res.status(409).json({
+        error: 'already_initialized',
+        message: 'An active local admin exists. Bootstrap is only possible when no active local admin is left.'
+      });
+    }
+    const taken = await client.query('SELECT id FROM users WHERE lower(username) = lower($1)', [parsed.data.username]);
+    if (taken.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'username_taken', message: `Username "${parsed.data.username}" is already in use. Choose another username.` });
     }
 
     const userRes = await client.query(
@@ -74,6 +103,7 @@ adminRouter.post('/bootstrap', async (req, res) => {
        RETURNING id, username, token_version`,
       [parsed.data.username, 'Bootstrap Admin', passwordHash]
     );
+    const usersBefore = await client.query('SELECT COUNT(*)::int AS c FROM users WHERE id <> $1', [userRes.rows[0].id]);
 
     const roleRes = await client.query(`SELECT id FROM roles WHERE name='admin' LIMIT 1`);
     if (!roleRes.rows[0]?.id) {
@@ -85,13 +115,25 @@ adminRouter.post('/bootstrap', async (req, res) => {
       roleRes.rows[0].id
     ]);
 
+    await createAuditEvent({
+      actorUserId: userRes.rows[0].id,
+      action: 'BOOTSTRAP_ADMIN_CREATED',
+      entityType: 'user',
+      entityId: userRes.rows[0].id,
+      ipAddress: auditIpFromRequest(req),
+      metadata: { username: userRes.rows[0].username, existingUsers: usersBefore.rows[0]?.c ?? 0 }
+    }, client);
+
     await client.query('COMMIT');
 
     const { token_version: tv, ...user } = userRes.rows[0];
     const token = signJwt({ sub: user.username, roles: ['admin'], uid: user.id, tv: Number(tv ?? 0) });
     return res.json({ token, user });
-  } catch (e) {
-    await client.query('ROLLBACK');
+  } catch (e: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (e?.code === '23505') {
+      return res.status(409).json({ error: 'username_taken', message: `Username "${parsed.data.username}" is already in use. Choose another username.` });
+    }
     // eslint-disable-next-line no-console
     console.error(e);
     return res.status(500).json({ error: 'bootstrap_failed' });
@@ -138,6 +180,12 @@ adminRouter.put('/ldap-settings', requireAuth, requireRole('admin'), async (req,
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
   const s = parsed.data;
+  // Previous settings (non-secret fields only) for the audit event.
+  const previous = await pool.query(
+    `SELECT enabled, url, bind_dn, base_dn, user_filter, group_filter, use_ldaps, start_tls,
+            (bind_password_secret_id IS NOT NULL) AS has_bind_password, (tls_ca_cert_secret_id IS NOT NULL) AS has_ca_cert
+     FROM ldap_settings ORDER BY created_at DESC LIMIT 1`
+  );
   let bindPasswordSecretId: string | null = null;
   if (s.bindPassword === undefined || s.bindPassword === '') {
     // Keep the existing bind password (settings are versioned: copy it from the latest row)
@@ -175,6 +223,7 @@ adminRouter.put('/ldap-settings', requireAuth, requireRole('admin'), async (req,
        start_tls, tls_ca_cert_secret_id)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
      RETURNING id, enabled, url, bind_dn, base_dn, user_filter, group_filter, use_ldaps, start_tls,
+               (bind_password_secret_id IS NOT NULL) AS has_bind_password,
                (tls_ca_cert_secret_id IS NOT NULL) AS has_ca_cert, created_at`,
     [
       s.enabled,
@@ -193,7 +242,26 @@ adminRouter.put('/ldap-settings', requireAuth, requireRole('admin'), async (req,
     // eslint-disable-next-line no-console
     console.warn('[LDAP] Settings use ldap:// without StartTLS: user and bind passwords will be sent in cleartext.');
   }
-  res.json({ ldapSettings: rows[0] });
+  const { has_bind_password: _hasBindPassword, ...saved } = rows[0];
+  const pick = (r: any) => r ? {
+    enabled: r.enabled, url: r.url, bindDn: r.bind_dn, baseDn: r.base_dn, userFilter: r.user_filter, groupFilter: r.group_filter,
+    useLdaps: r.use_ldaps, startTls: r.start_tls, hasBindPassword: r.has_bind_password, hasCaCert: r.has_ca_cert
+  } : null;
+  // No secrets: only whether the bind password / CA certificate was replaced or cleared.
+  await createAuditEvent({
+    actorUserId: req.auth!.userId,
+    action: 'LDAP_SETTINGS_UPDATE',
+    entityType: 'ldap_settings',
+    entityId: rows[0].id,
+    ipAddress: auditIpFromRequest(req),
+    metadata: {
+      old: pick(previous.rows[0]),
+      new: pick(rows[0]),
+      bindPassword: s.bindPassword === undefined || s.bindPassword === '' ? 'kept' : s.bindPassword === null ? 'cleared' : 'replaced',
+      caCert: s.caCert === undefined || s.caCert === '' ? 'kept' : s.caCert === null ? 'cleared' : 'replaced'
+    }
+  });
+  res.json({ ldapSettings: saved });
 });
 
 const groupMapSchema = z.object({
@@ -215,6 +283,14 @@ adminRouter.post('/ad-group-role-map', requireAuth, requireRole('admin'), async 
      RETURNING id, ad_group_dn, role_id`,
     [adGroupDn, roleRes.rows[0].id]
   );
+  await createAuditEvent({
+    actorUserId: req.auth!.userId,
+    action: 'AD_GROUP_ROLE_MAP_ADD',
+    entityType: 'ad_group_role_map',
+    entityId: rows[0].id,
+    ipAddress: auditIpFromRequest(req),
+    metadata: { adGroupDn, roleName }
+  });
   res.json({ map: rows[0] });
 });
 
@@ -229,8 +305,20 @@ adminRouter.get('/ad-group-role-map', requireAuth, requireRole('admin'), async (
 
 adminRouter.delete('/ad-group-role-map/:id', requireAuth, requireRole('admin'), async (req, res) => {
   if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
-  const { rowCount } = await pool.query(`DELETE FROM ad_group_role_map WHERE id=$1`, [req.params.id]);
-  if (!rowCount) return res.status(404).json({ error: 'not_found' });
+  const { rows } = await pool.query(
+    `DELETE FROM ad_group_role_map m WHERE m.id=$1
+     RETURNING m.id, m.ad_group_dn, (SELECT r.name FROM roles r WHERE r.id = m.role_id) AS role_name`,
+    [req.params.id]
+  );
+  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  await createAuditEvent({
+    actorUserId: req.auth!.userId,
+    action: 'AD_GROUP_ROLE_MAP_DELETE',
+    entityType: 'ad_group_role_map',
+    entityId: rows[0].id,
+    ipAddress: auditIpFromRequest(req),
+    metadata: { adGroupDn: rows[0].ad_group_dn, roleName: rows[0].role_name }
+  });
   res.json({ ok: true });
 });
 
@@ -251,12 +339,22 @@ adminRouter.put('/executor-setting', requireAuth, requireRole('admin'), async (r
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
   const { rows } = await pool.query(
-    `INSERT INTO system_settings (key, value, updated_at)
+    `WITH old AS (SELECT value FROM system_settings WHERE key='deployment_executor')
+     INSERT INTO system_settings (key, value, updated_at)
      VALUES ('deployment_executor', $1, now())
      ON CONFLICT (key) DO UPDATE SET value=$1, updated_at=now()
-     RETURNING value`,
+     RETURNING value, (SELECT value FROM old) AS old_value`,
     [parsed.data.executor]
   );
+  await createAuditEvent({
+    actorUserId: req.auth!.userId,
+    action: 'EXECUTOR_SETTING_UPDATE',
+    entityType: 'system_setting',
+    entityId: SETTINGS_ENTITY,
+    ipAddress: auditIpFromRequest(req),
+    // An unset setting means the default executor (ansible).
+    metadata: { key: 'deployment_executor', old: rows[0].old_value ?? null, new: rows[0].value }
+  });
   res.json({ executor: rows[0].value });
 });
 
@@ -284,20 +382,45 @@ adminRouter.put('/management-vlan-setting', requireAuth, requireRole('admin'), a
 
   // Validate VLAN exists if provided
   if (parsed.data.vlanId) {
-    const vlanCheck = await pool.query(`SELECT id FROM vlans WHERE id=$1`, [parsed.data.vlanId]);
+    const vlanCheck = await pool.query(
+      `SELECT id, btrim(coalesce(subnet, '')) AS subnet FROM vlans WHERE id=$1`,
+      [parsed.data.vlanId]
+    );
     if (!vlanCheck.rows[0]) {
       return res.status(404).json({ error: 'vlan_not_found' });
+    }
+    // The management VLAN's subnet becomes the source of the baseline SSH allow rule on every host.
+    if (!vlanCheck.rows[0].subnet) {
+      return res.status(400).json({ error: 'vlan_without_subnet', message: 'The management VLAN needs a subnet: set the VLAN subnet first.' });
+    }
+    if (/\/0+$/.test(vlanCheck.rows[0].subnet)) {
+      return res.status(400).json({ error: 'management_vlan_too_broad', message: 'A VLAN with subnet 0.0.0.0/0 or ::/0 cannot be the management VLAN.' });
     }
   }
 
   const value = parsed.data.vlanId || '';
   const { rows } = await pool.query(
-    `INSERT INTO system_settings (key, value, updated_at)
+    `WITH old AS (SELECT value FROM system_settings WHERE key='management_vlan_id')
+     INSERT INTO system_settings (key, value, updated_at)
      VALUES ('management_vlan_id', $1, now())
      ON CONFLICT (key) DO UPDATE SET value=$1, updated_at=now()
-     RETURNING value`,
+     RETURNING value, (SELECT value FROM old) AS old_value`,
     [value]
   );
+  const vlanSummary = async (id: string | null | undefined) => {
+    if (!id) return null;
+    if (!z.string().uuid().safeParse(id).success) return { id, missing: true };
+    const r = await pool.query(`SELECT id, vlan_tag, name, subnet FROM vlans WHERE id=$1`, [id]);
+    return r.rows[0] ? { id, vlanTag: r.rows[0].vlan_tag, name: r.rows[0].name, subnet: r.rows[0].subnet } : { id, missing: true };
+  };
+  await createAuditEvent({
+    actorUserId: req.auth!.userId,
+    action: 'MANAGEMENT_VLAN_UPDATE',
+    entityType: 'system_setting',
+    entityId: SETTINGS_ENTITY,
+    ipAddress: auditIpFromRequest(req),
+    metadata: { key: 'management_vlan_id', old: await vlanSummary(rows[0].old_value), new: await vlanSummary(rows[0].value) }
+  });
 
   if (rows[0].value) {
     const vlanRes = await pool.query(`SELECT id, vlan_tag, name, subnet FROM vlans WHERE id=$1`, [rows[0].value]);
@@ -352,10 +475,10 @@ adminRouter.get('/users/:id', requireAuth, requireRole('admin'), async (req, res
 });
 
 const createUserSchema = z.object({
-  username: z.string().min(1).max(100),
+  username: usernameSchema,
   displayName: z.string().min(1).max(200),
   email: z.string().email().optional().nullable(),
-  password: z.string().min(8),
+  password: passwordSchema(),
   roles: z.array(z.enum(['viewer', 'operator', 'approver', 'admin'])).min(1),
   isActive: z.boolean().default(true),
 });
@@ -363,7 +486,7 @@ const createUserSchema = z.object({
 // Create local user
 adminRouter.post('/users', requireAuth, requireRole('admin'), async (req, res) => {
   const parsed = createUserSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: firstIssueMessage(parsed.error), details: parsed.error.issues });
   const b = parsed.data;
 
   const client = await pool.connect();
@@ -379,6 +502,7 @@ adminRouter.post('/users', requireAuth, requireRole('admin'), async (req, res) =
       return res.status(409).json({ error: 'username_taken', message: `Username "${b.username}" is already in use.` });
     }
 
+    // Hashing holds no lock and needs no database: the unique index still catches a concurrent duplicate.
     const passwordHash = await hashPassword(b.password);
     const userRes = await client.query(
       `INSERT INTO users (username, display_name, email, password_hash, is_active)
@@ -398,11 +522,14 @@ adminRouter.post('/users', requireAuth, requireRole('admin'), async (req, res) =
       }
     }
 
-    await client.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), 'USER_CREATE', 'user', $2, $3)`,
-      [req.auth!.username, userId, JSON.stringify({ username: b.username, roles: b.roles })]
-    );
+    await createAuditEvent({
+      actorUserId: req.auth!.userId,
+      action: 'USER_CREATE',
+      entityType: 'user',
+      entityId: userId,
+      ipAddress: auditIpFromRequest(req),
+      metadata: { username: b.username, roles: b.roles }
+    }, client);
 
     await client.query('COMMIT');
     res.status(201).json({ user: { ...userRes.rows[0], roles: b.roles } });
@@ -476,11 +603,14 @@ adminRouter.put('/users/:id', requireAuth, requireRole('admin'), async (req, res
       return res.status(409).json({ error: 'last_admin', message: 'This change would leave no active admin. Promote or activate another admin first.' });
     }
 
-    await client.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ($1, 'USER_UPDATE', 'user', $2, $3)`,
-      [req.auth!.userId, req.params.id, JSON.stringify({ changes: b })]
-    );
+    await createAuditEvent({
+      actorUserId: req.auth!.userId,
+      action: 'USER_UPDATE',
+      entityType: 'user',
+      entityId: req.params.id,
+      ipAddress: auditIpFromRequest(req),
+      metadata: { username: rows[0].username, changes: b }
+    }, client);
 
     await client.query('COMMIT');
     res.json({ user: rows[0] });
@@ -494,11 +624,15 @@ adminRouter.put('/users/:id', requireAuth, requireRole('admin'), async (req, res
 
 // Reset password
 adminRouter.post('/users/:id/reset-password', requireAuth, requireRole('admin'), async (req, res) => {
-  const bodySchema = z.object({ newPassword: z.string().min(8) });
+  const bodySchema = z.object({ newPassword: passwordSchema() });
   const parsed = bodySchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: 'Password must be at least 8 characters.' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: firstIssueMessage(parsed.error) });
+  if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
 
-  const target = await pool.query('SELECT (password_hash IS NULL AND directory_subject IS NOT NULL) AS is_directory FROM users WHERE id = $1', [req.params.id]);
+  const target = await pool.query(
+    'SELECT username, password_hash, (password_hash IS NULL AND directory_subject IS NOT NULL) AS is_directory FROM users WHERE id = $1',
+    [req.params.id]
+  );
   if (!target.rows[0]) return res.status(404).json({ error: 'not_found' });
   // Setting a password on a directory (LDAP) user would turn it into a local account that
   // keeps working even after it is disabled or removed from its groups in the directory.
@@ -507,6 +641,10 @@ adminRouter.post('/users/:id/reset-password', requireAuth, requireRole('admin'),
       error: 'ldap_user_password',
       message: 'This user signs in through LDAP/Active Directory. Change the password in the directory instead.'
     });
+  }
+
+  if (target.rows[0].password_hash && (await verifyPassword(parsed.data.newPassword, target.rows[0].password_hash))) {
+    return res.status(400).json({ error: 'password_unchanged', message: 'The new password must differ from the current one.' });
   }
 
   const passwordHash = await hashPassword(parsed.data.newPassword);
@@ -518,17 +656,41 @@ adminRouter.post('/users/:id/reset-password', requireAuth, requireRole('admin'),
   );
   if (!rowCount) return res.status(404).json({ error: 'not_found' });
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), 'USER_PASSWORD_RESET', 'user', $2, $3)`,
-    [req.auth!.username, req.params.id, JSON.stringify({ resetBy: req.auth!.username })]
-  );
+  await createAuditEvent({
+    actorUserId: req.auth!.userId,
+    action: 'USER_PASSWORD_RESET',
+    entityType: 'user',
+    entityId: req.params.id,
+    ipAddress: auditIpFromRequest(req),
+    metadata: { username: target.rows[0].username, resetBy: req.auth!.username }
+  });
 
   res.json({ ok: true, message: 'Password reset successfully.' });
 });
 
-// Delete user
+/**
+ * Tables/columns that reference users(id), read from the catalog so new references are covered too.
+ * user_roles is membership, not history, and is removed with the user. Each entry carries a ready
+ * EXISTS query (identifiers quoted by PostgreSQL's format()).
+ */
+async function userReferenceChecks(client: Queryable): Promise<{ ref: string; sql: string }[]> {
+  const { rows } = await client.query(
+    `SELECT c.conrelid::regclass::text || '.' || a.attname AS ref,
+            format('SELECT EXISTS (SELECT 1 FROM %s WHERE %I = $1) AS used', c.conrelid::regclass, a.attname) AS sql
+     FROM pg_constraint c
+     JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+     WHERE c.contype = 'f' AND c.confrelid = 'users'::regclass AND array_length(c.conkey, 1) = 1
+       AND c.conrelid <> 'user_roles'::regclass
+     ORDER BY 1`
+  );
+  return rows;
+}
+
+// Delete user. Only users that left no trace can be deleted: every reference to users(id) is ON DELETE SET
+// NULL (or CASCADE for version editors), so deleting a user with history would erase who did, submitted,
+// approved or deployed what. Those users get 409 user_in_use: deactivate them instead.
 adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), async (req, res) => {
+  if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
   // Prevent self-deletion
   if (req.auth!.userId === req.params.id) {
     return res.status(400).json({ error: 'cannot_delete_self', message: 'You cannot delete your own account.' });
@@ -538,6 +700,28 @@ adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), async (req, 
   try {
     await client.query('BEGIN');
     await lockAdminChanges(client);
+
+    // Lock the row first: a concurrent insert referencing this user waits for us (FK check) and fails after
+    // the delete, while everything committed before is seen by the checks below.
+    const target = await client.query('SELECT id, username, (password_hash IS NOT NULL) AS is_local FROM users WHERE id = $1 FOR UPDATE', [req.params.id]);
+    if (!target.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
+    }
+
+    const referencedBy: string[] = [];
+    for (const check of await userReferenceChecks(client)) {
+      const r = await client.query(check.sql, [req.params.id]);
+      if (r.rows[0]?.used) referencedBy.push(check.ref);
+    }
+    if (referencedBy.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'user_in_use',
+        message: 'This user is referenced by audit records, policies or deployments and cannot be deleted without losing that history. Deactivate the user instead.',
+        referencedBy
+      });
+    }
 
     const { rowCount } = await client.query('DELETE FROM users WHERE id = $1', [req.params.id]);
     if (!rowCount) {
@@ -550,11 +734,14 @@ adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), async (req, 
       return res.status(409).json({ error: 'last_admin', message: 'You cannot delete the last active admin.' });
     }
 
-    await client.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ($1, 'USER_DELETE', 'user', $2, $3)`,
-      [req.auth!.userId, req.params.id, JSON.stringify({ deletedBy: req.auth!.username })]
-    );
+    await createAuditEvent({
+      actorUserId: req.auth!.userId,
+      action: 'USER_DELETE',
+      entityType: 'user',
+      entityId: req.params.id,
+      ipAddress: auditIpFromRequest(req),
+      metadata: { username: target.rows[0].username, authType: target.rows[0].is_local ? 'local' : 'ldap', deletedBy: req.auth!.username }
+    }, client);
     await client.query('COMMIT');
     res.json({ ok: true });
   } catch (e: any) {

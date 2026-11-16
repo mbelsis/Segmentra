@@ -126,6 +126,11 @@ if [ "$MODE" = "development" ]; then
       SEGMENTRA_KEK_B64="$(node packages/db/scripts/dev-env.js get SEGMENTRA_KEK_B64)"
       if [ -n "$SEGMENTRA_KEK_B64" ]; then export SEGMENTRA_KEK_B64; else unset SEGMENTRA_KEK_B64; fi
       export BUNDLES_DIR="${BUNDLES_DIR:-./data/bundles}"
+      # Development only: the demo lab's sample SIEM and local webhook listeners run on 127.0.0.1, which the API
+      # refuses as a notification/SIEM target unless SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true. Never set for production.
+      if [ "${NODE_ENV:-}" != "production" ] && [ -z "${SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS:-}" ]; then
+        export SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true
+      fi
       load_dev_jwt_secret
       mkdir -p "$BUNDLES_DIR"
 

@@ -1,4 +1,7 @@
 import { pool } from '../db/pool.js';
+import { PolicySetNameTakenError, assertPolicySetNameAvailable, recordPolicyVersionEditor } from '../lib/policy-editors.js';
+import { ruleReferenceExists } from '../lib/rule-references.js';
+import { normalizePorts, ruleCommentSchema, validateRuleSemantics } from '../lib/rule-validation.js';
 import { isValidCidr, isValidPortSpec } from './ip-utils.js';
 
 export class TopologyValidationError extends Error {
@@ -12,6 +15,11 @@ const ENDPOINT_TYPES = new Set(['CIDR', 'TAG', 'VLAN', 'HOST']);
 const PROTOCOLS = new Set(['tcp', 'udp', 'icmp', 'any']);
 const DIRECTIONS = new Set(['IN', 'OUT', 'BOTH']);
 const ACTIONS = new Set(['ALLOW', 'DENY']);
+
+/** Generated comments follow the rule-comment rules (no quotes/backslashes/$/backticks/line breaks, at most 255 chars). */
+export function topologyRuleComment(text: string): string {
+  return String(text).replace(/["\\\r\n`$']/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 255);
+}
 
 /** Re-validate stored flows (older rows may pre-date API validation). */
 function validateFlow(flow: any): string | null {
@@ -76,7 +84,13 @@ export async function generatePoliciesFromTopology(
     await client.query('BEGIN');
 
     // Create a single policy set for the entire topology — scope HOST_LIST (most flexible)
-    const setName = policySetName || `Topology: ${viewName}`;
+    const setName = (policySetName || `Topology: ${viewName}`).slice(0, 200);
+    try {
+      await assertPolicySetNameAvailable(client, setName);
+    } catch (e) {
+      if (e instanceof PolicySetNameTakenError) throw new TopologyValidationError(e.code, e.message);
+      throw e;
+    }
     const { rows: ps } = await client.query(
       `INSERT INTO policy_sets (name, description, scope_type, created_by)
        VALUES ($1, $2, 'HOST_LIST', $3) RETURNING *`,
@@ -91,8 +105,27 @@ export async function generatePoliciesFromTopology(
       [policySetId, `Generated from topology: ${flows.length} flows decomposed into firewall rules`, userId]
     );
     const versionId = v[0].id;
+    await recordPolicyVersionEditor(client, versionId, userId);
 
     let ruleIndex = 0;
+    // Every generated rule goes through the same validation as a rule created through the API.
+    const ruleProblems: Array<{ flowId: string; problems: string[] }> = [];
+    async function insertGeneratedRule(flow: any, direction: 'IN' | 'OUT', remoteType: string, remoteValue: string, ports: string | null, logMode: string, comment: string) {
+      const problems = validateRuleSemantics({
+        protocol: flow.protocol, ports, sourceType: remoteType, sourceValue: remoteValue, direction, destinationType: null, destinationValue: null
+      });
+      if (!ruleCommentSchema.safeParse(comment).success) problems.push('generated comment is not a valid rule comment');
+      if (!problems.length && !(await ruleReferenceExists(remoteType, remoteValue, client))) problems.push(`${remoteType} ${remoteValue} does not exist`);
+      if (problems.length) {
+        ruleProblems.push({ flowId: flow.id, problems });
+        return;
+      }
+      await client.query(
+        `INSERT INTO policy_rules (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [versionId, ruleIndex++, direction, flow.action, flow.protocol, ports, remoteType, remoteValue, logMode, comment]
+      );
+    }
 
     // Helper: resolve entity name for comments
     async function entityLabel(type: string, value: string): Promise<string> {
@@ -133,19 +166,14 @@ export async function generatePoliciesFromTopology(
     for (const flow of flows) {
       const srcLabel = await entityLabel(flow.source_type, flow.source_value);
       const tgtLabel = await entityLabel(flow.target_type, flow.target_value);
-      const ports = flow.ports ? String(flow.ports).trim() : null;
+      const ports = flow.ports ? normalizePorts(String(flow.ports).trim()) : null;
       const portDesc = ports ? `${flow.protocol.toUpperCase()}/${ports}` : flow.protocol.toUpperCase();
       const flowComment = flow.comment || `${srcLabel} → ${tgtLabel} (${portDesc})`;
       const logMode = flow.action === 'DENY' ? 'LOG' : 'NONE';
 
       if (flow.direction === 'IN' || flow.direction === 'BOTH') {
         // IN rule: traffic arriving at the target from the source
-        await client.query(
-          `INSERT INTO policy_rules (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment)
-           VALUES ($1, $2, 'IN', $3, $4, $5, $6, $7, $8, $9)`,
-          [versionId, ruleIndex++, flow.action, flow.protocol, ports, flow.source_type, flow.source_value,
-           logMode, `IN: ${flowComment}`]
-        );
+        await insertGeneratedRule(flow, 'IN', flow.source_type, flow.source_value, ports, logMode, topologyRuleComment(`IN: ${flowComment}`));
         const ids = await endpointHostIds(flow.target_type, flow.target_value);
         if (flow.target_type !== 'CIDR' && ids.length === 0) {
           warnings.push(`No managed hosts found for target ${tgtLabel}; inbound rule has no enforcing host yet`);
@@ -155,18 +183,17 @@ export async function generatePoliciesFromTopology(
 
       if (flow.direction === 'OUT' || flow.direction === 'BOTH') {
         // OUT rule: traffic leaving the source toward the target
-        await client.query(
-          `INSERT INTO policy_rules (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment)
-           VALUES ($1, $2, 'OUT', $3, $4, $5, $6, $7, $8, $9)`,
-          [versionId, ruleIndex++, flow.action, flow.protocol, ports, flow.target_type, flow.target_value,
-           logMode, `OUT: ${flowComment}`]
-        );
+        await insertGeneratedRule(flow, 'OUT', flow.target_type, flow.target_value, ports, logMode, topologyRuleComment(`OUT: ${flowComment}`));
         const ids = await endpointHostIds(flow.source_type, flow.source_value);
         if (flow.source_type !== 'CIDR' && ids.length === 0) {
           warnings.push(`No managed hosts found for source ${srcLabel}; outbound rule has no enforcing host yet`);
         }
         ids.forEach((id) => attachHosts.add(id));
       }
+    }
+
+    if (ruleProblems.length) {
+      throw new TopologyValidationError('invalid_flows', 'One or more flows produce rules the API would refuse; fix or delete them first', ruleProblems);
     }
 
     for (const hostId of attachHosts) {
@@ -188,7 +215,7 @@ export async function generatePoliciesFromTopology(
     await client.query('COMMIT');
     return { policySetId, versionId, rulesCreated: ruleIndex, hostsAttached: attachHosts.size, warnings };
   } catch (e) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();

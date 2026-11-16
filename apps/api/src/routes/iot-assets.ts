@@ -5,7 +5,33 @@ import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { countRuleReferences } from '../lib/rule-references.js';
 import { normalizeMac } from '../services/iot-discovery.js';
-import { isStrictIpOrCidr, normalizeIotAddress } from '../services/ip-utils.js';
+import { isAllAddressesCidr, isStrictIpOrCidr, normalizeIotAddress } from '../services/ip-utils.js';
+import { auditIpFromRequest } from '../services/audit.js';
+
+type Db = { query: (sql: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
+
+async function auditIot(db: Db, req: any, action: string, entityId: string, metadata: Record<string, any>) {
+  await db.query(
+    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, ip_address, metadata)
+     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, 'iot_asset', $3, $4, $5)`,
+    [req.auth!.username, action, entityId, auditIpFromRequest(req), JSON.stringify(metadata)]
+  );
+}
+
+/**
+ * Gateways must be existing, ENABLED hosts: an asset "protected" by a disabled host is protected by nothing.
+ * Returns the problem message, or null (with the gateways' hostnames for the audit event).
+ */
+async function gatewayProblem(db: Db, ids: string[]): Promise<{ message: string } | { hostnames: string[] }> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return { hostnames: [] };
+  const { rows } = await db.query(`SELECT id::text AS id, hostname, enabled FROM hosts WHERE id = ANY($1::uuid[])`, [unique]);
+  const missing = unique.filter((id) => !rows.some((r: any) => r.id === id));
+  if (missing.length) return { message: `Gateway host(s) not found: ${missing.join(', ')}` };
+  const disabled = rows.filter((r: any) => !r.enabled).map((r: any) => r.hostname);
+  if (disabled.length) return { message: `Gateway host(s) ${disabled.join(', ')} are disabled; enable them first.` };
+  return { hostnames: rows.map((r: any) => r.hostname) };
+}
 
 export const iotAssetsRouter = Router();
 iotAssetsRouter.use(requireAuth);
@@ -83,6 +109,7 @@ export const iotIpAddress = z
   .string()
   .trim()
   .refine((v) => v === '' || isStrictIpOrCidr(v), { message: 'must be an IP address or CIDR (e.g. 192.168.10.5 or 192.168.10.0/24)' })
+  .refine((v) => v === '' || !isAllAddressesCidr(v), { message: 'must not cover every address (/0)' })
   .transform((v) => (v === '' ? '' : normalizeIotAddress(v)!));
 
 /** MAC address: stored as lowercase colon form (aa:bb:cc:dd:ee:ff) whatever separator was typed; '' = none. */
@@ -115,6 +142,10 @@ iotAssetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => 
   const parsed = iotAssetSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
+  if (b.gatewayIds?.length) {
+    const gw = await gatewayProblem(pool, b.gatewayIds);
+    if ('message' in gw) return res.status(400).json({ error: 'invalid_gateway', message: gw.message });
+  }
 
   const client = await pool.connect();
   try {
@@ -184,7 +215,7 @@ iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
   await pool.query(
     `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
      VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), 'IOT_ASSET_UPDATE', 'iot_asset', $2, $3)`,
-    [req.auth!.username, req.params.id, JSON.stringify({ name: rows[0].name })]
+    [req.auth!.username, req.params.id, JSON.stringify({ name: rows[0].name, changes: b })]
   );
 
   res.json({ asset: rows[0] });
@@ -252,22 +283,29 @@ iotAssetsRouter.post('/:id/gateways', requireRole('operator', 'admin'), async (r
   const bodySchema = z.object({ gatewayIds: z.array(z.string().uuid()).min(1) });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  const gw = await gatewayProblem(pool, parsed.data.gatewayIds);
+  if ('message' in gw) return res.status(400).json({ error: 'invalid_gateway', message: gw.message });
 
+  const added: string[] = [];
   for (const gid of parsed.data.gatewayIds) {
-    await pool.query(
+    const r = await pool.query(
       `INSERT INTO iot_asset_gateways (asset_id, host_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
       [req.params.id, gid]
     );
+    if (r.rowCount) added.push(gid);
   }
+  if (added.length) await auditIot(pool, req, 'IOT_GATEWAY_ASSIGN', req.params.id, { gatewayIds: added, gatewayHostnames: gw.hostnames });
   res.json({ ok: true, assigned: parsed.data.gatewayIds.length });
 });
 
 // Remove gateway from IoT asset
 iotAssetsRouter.delete('/:id/gateways/:hostId', requireRole('operator', 'admin'), async (req, res) => {
-  await pool.query(
+  const r = await pool.query(
     `DELETE FROM iot_asset_gateways WHERE asset_id = $1 AND host_id = $2`,
     [req.params.id, req.params.hostId]
   );
+  // Removing the gateway drops the device's default-deny at the gateway's next deployment.
+  if (r.rowCount) await auditIot(pool, req, 'IOT_GATEWAY_REMOVE', req.params.id, { gatewayId: req.params.hostId });
   res.json({ ok: true });
 });
 
@@ -339,18 +377,20 @@ iotAssetsRouter.post('/:id/tags', requireRole('operator', 'admin'), async (req, 
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
-  await pool.query(
+  const r = await pool.query(
     `INSERT INTO iot_asset_tags (asset_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
     [req.params.id, parsed.data.tagId]
   );
+  if (r.rowCount) await auditIot(pool, req, 'IOT_ASSET_TAG_ADD', req.params.id, { tagId: parsed.data.tagId });
   res.json({ ok: true });
 });
 
 iotAssetsRouter.delete('/:id/tags/:tagId', requireRole('operator', 'admin'), async (req, res) => {
-  await pool.query(
+  const r = await pool.query(
     `DELETE FROM iot_asset_tags WHERE asset_id = $1 AND tag_id = $2`,
     [req.params.id, req.params.tagId]
   );
+  if (r.rowCount) await auditIot(pool, req, 'IOT_ASSET_TAG_REMOVE', req.params.id, { tagId: req.params.tagId });
   res.json({ ok: true });
 });
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
-import { api, errorMessage, isApiError } from '../lib/api';
+import { api, cancelResultText, errorMessage, isApiError } from '../lib/api';
 import { DeploymentReadinessDialog } from '../components/DeploymentReadinessDialog';
 import { readinessRefusal, type ReadinessRefusal } from '../lib/readiness-refusal';
 import { hasRole, useAuth } from '../lib/auth-context';
@@ -35,6 +35,7 @@ export function DeploymentsPage() {
   const [hosts, setHosts] = useState<any[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [error, setError] = useState<string>('');
+  const [actionNotice, setActionNotice] = useState<string>('');
   const [readinessGate, setReadinessGate] = useState<ReadinessRefusal | null>(null);
 
   // Filtering and pagination state
@@ -67,6 +68,9 @@ export function DeploymentsPage() {
   const [formExpiresAt, setFormExpiresAt] = useState('');
   const [formExpiryAction, setFormExpiryAction] = useState<'NOTIFY_ONLY' | 'REMOVE' | 'REVERT'>('NOTIFY_ONLY');
   const [safetyCheck, setSafetyCheck] = useState<any>(null);
+  // Shown after a deployment was created: why it needs an approval (e.g. targets outside the policy set's scope) and
+  // the lockout safety-check result returned with the 201 for CANARY / PROGRESSIVE.
+  const [createNotice, setCreateNotice] = useState<{ approvalReason: string | null; requiresApproval: boolean; safetyCheck: any | null } | null>(null);
   const [deployableVersions, setDeployableVersions] = useState<Array<{ id: string; label: string }>>([]);
 
   useEffect(() => {
@@ -234,8 +238,14 @@ export function DeploymentsPage() {
         payload.expiryAction = formExpiryAction;
       }
 
-      await api.createDeployment(payload);
+      const created = await api.createDeployment(payload);
+      const sc = created.safetyCheck ?? null;
+      const scHasFindings = !!sc && ((sc.errors?.length ?? 0) > 0 || (sc.warnings?.length ?? 0) > 0);
+      const requiresApproval = !!created.deployment?.requires_approval;
       resetForm();
+      setCreateNotice(requiresApproval || scHasFindings
+        ? { requiresApproval, approvalReason: created.deployment?.approval_reason ?? null, safetyCheck: scHasFindings ? sc : null }
+        : null);
       loadDeployments();
     } catch (e: any) {
       if (isApiError(e) && e.code === 'safety_check_failed' && e.body?.safetyCheck) {
@@ -250,6 +260,12 @@ export function DeploymentsPage() {
         setError('Cannot deploy: Policy version must be APPROVED (or previously DEPLOYED). Please approve the policy version first before deploying.');
       } else if (code === 'policy_version_not_found' || code === 'not_found') {
         setError('Policy version not found. Please check the version ID.');
+      } else if (code === 'scheduled_at_in_past' || code === 'invalid_scheduled_at') {
+        setError(`Schedule: ${e.message}`);
+      } else if (code === 'expires_at_too_early' || code === 'invalid_expires_at') {
+        setError(`Expiry: ${e.message}`);
+      } else if (code === 'management_vlan_invalid') {
+        setError(`${e.message} An admin can fix it under Admin → Management VLAN.`);
       } else {
         setError(errorMsg);
       }
@@ -267,7 +283,10 @@ export function DeploymentsPage() {
       if (refusal) {
         setReadinessGate(refusal);
       } else if (isApiError(e) && e.code === 'deployment_requires_approval') {
-        setError('This deployment requires approval by an approver before it can be started.');
+        // The message carries the reason (e.g. targets outside the policy set scope); also in e.body.approvalReason.
+        setError(e.message || 'This deployment requires approval by an approver before it can be started.');
+      } else if (isApiError(e) && e.code === 'management_vlan_invalid') {
+        setError(`${e.message} An admin can fix it under Admin → Management VLAN.`);
       } else {
         setError(errorMessage(e));
       }
@@ -278,7 +297,7 @@ export function DeploymentsPage() {
   async function cancelDeployment(deploymentId: string) {
     if (!confirm('Cancel this deployment? It will not be run.')) return;
     try {
-      await api.cancelDeployment(deploymentId);
+      setActionNotice(cancelResultText(await api.cancelDeployment(deploymentId)));
       loadDeployments();
     } catch (e: any) {
       setError(errorMessage(e));
@@ -330,9 +349,9 @@ export function DeploymentsPage() {
   }
 
   async function stopDeployment(deploymentId: string) {
-    if (!confirm('Stop this deployment? This will cancel all pending hosts and cannot be undone.')) return;
+    if (!confirm('Stop this deployment? Hosts that have not started are skipped; hosts already running finish. This cannot be undone.')) return;
     try {
-      await api.stopDeployment(deploymentId);
+      setActionNotice(cancelResultText(await api.stopDeployment(deploymentId)));
       loadDeployments();
     } catch (e: any) {
       setError(String(e.message || e));
@@ -349,6 +368,38 @@ export function DeploymentsPage() {
       </div>
 
       {error && <div className="error-banner">{error}</div>}
+      {actionNotice && (
+        <div role="status" style={{ padding: 10, marginBottom: 16, background: '#eef6ee', border: '1px solid #b9d8b9', borderRadius: 8, color: '#2f5d2f', fontSize: '13.5px', display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span>{actionNotice}</span>
+          <button type="button" className="btn-small btn-secondary" onClick={() => setActionNotice('')}>Dismiss</button>
+        </div>
+      )}
+      {createNotice && (
+        <div role="status" style={{ padding: 12, marginBottom: 16, background: '#fdf6ec', border: '1px solid #e8d5a8', borderRadius: 8, color: '#5c4633', fontSize: '13.5px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+            <strong style={{ color: '#8b6914' }}>Deployment created</strong>
+            <button type="button" className="btn-small btn-secondary" onClick={() => setCreateNotice(null)}>Dismiss</button>
+          </div>
+          {createNotice.requiresApproval && (
+            <p style={{ margin: '8px 0 0' }}>
+              It needs a <strong>deployment approval</strong> (by an approver or admin other than you) before it can start.
+              {createNotice.approvalReason && <span style={{ whiteSpace: 'pre-wrap' }}> Reason: {createNotice.approvalReason}</span>}
+            </p>
+          )}
+          {createNotice.safetyCheck && (
+            <div style={{ marginTop: 8 }}>
+              <strong>Lockout safety check:</strong>
+              {!createNotice.safetyCheck.sshAccessPreserved && (createNotice.safetyCheck.errors?.length ?? 0) > 0 && (
+                <span style={{ color: '#a63d2f' }}> the rules may block SSH access from the management network on some hosts. The canary / first batch is protected by the automatic revert, but review the rules before continuing.</span>
+              )}
+              <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>
+                {(createNotice.safetyCheck.errors ?? []).map((m: string, i: number) => <li key={`e${i}`} style={{ color: '#a63d2f' }}>{m}</li>)}
+                {(createNotice.safetyCheck.warnings ?? []).map((m: string, i: number) => <li key={`w${i}`}>{m}</li>)}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
 
       {showCreate && canOperate && (
         <div className="card">
@@ -882,7 +933,7 @@ export function DeploymentsPage() {
                 <td>
                   {getStatusBadge(d.status)}
                   {d.requires_approval && !d.approved_by && (
-                    <span style={{ marginLeft: 6, padding: '1px 6px', borderRadius: 4, background: '#fdf6ec', border: '1px solid #e8d5a8', color: '#8b6914', fontSize: '11px', fontWeight: 600 }}>
+                    <span title={d.approval_reason || undefined} style={{ marginLeft: 6, padding: '1px 6px', borderRadius: 4, background: '#fdf6ec', border: '1px solid #e8d5a8', color: '#8b6914', fontSize: '11px', fontWeight: 600 }}>
                       Needs approval
                     </span>
                   )}

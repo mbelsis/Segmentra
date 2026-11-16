@@ -16,7 +16,7 @@ Both are per-host settings (Inventory → host → **Docker**). They are indepen
 ## Setting it up
 
 1. **Register every node** of the swarm as a host (Inventory → Add Host) with an SSH credential and the firewall backend `iptables` or `nftables` (or `auto` when that resolves to one of them). The management SSH port you enter is allowed by the baseline rule, so keep it correct.
-2. **Open the Docker section** of each host and set the **same Swarm name** on all nodes, each node's **role**, and the **Swarm address** (the `--advertise-addr` as the other nodes see it) if it differs from the management IP.
+2. **Open the Docker section** of each host and set the **same Swarm name** on all nodes, each node's **role**, and the **Swarm address** (the `--advertise-addr` as the other nodes see it) if it differs from the management IP. These three fields are admin-only, like the management IP, because Swarm membership opens the cluster ports to the node on every other node: an operator sees them disabled, and the API refuses a change by a non-admin with `403`. Changes of the published-ports setting, the backend and the Swarm fields are recorded with old and new values in the host's `HOST_UPDATE` audit event.
 3. Tick **Apply inbound policy rules to Docker-published ports** on the nodes whose published services your policy should restrict.
 4. **Write the policy** as for any host, for example "ALLOW tcp 8080 from 10.0.0.5". There is nothing Swarm-specific to add: the cluster ports are added automatically. Create a policy set that covers the nodes (a HOST_LIST or a tag such as `swarm-prod`), approve it and deploy it.
 5. **Check the rollout** with the normal safety checks and canary mode: a wrong rule on the first node is visible before the rest follow. After adding, removing or re-addressing a node, **redeploy the other nodes** so their peer list is updated.
@@ -37,12 +37,12 @@ The **Docker Swarm** page (Infrastructure menu, `GET /api/hosts/swarms/overview`
 
 **iptables backend**
 
-- `SEGMENTRA-IN`: after the loopback, established and management-SSH rules and before the policy rules, for each peer: `tcp 2377` (managers), `tcp 7946`, `udp 7946`, `udp 4789`, optionally `esp`.
+- `SEGMENTRA-IN`: after the loopback, established and management-SSH rules and before the policy rules (peers sorted by address), for each peer: `tcp 2377` (managers), `tcp 7946`, `udp 7946`, `udp 4789`, optionally `esp`.
 - `SEGMENTRA-FWD` (published ports enabled): for each IN/BOTH rule that is not ICMP, a rule on `-m conntrack --ctstate DNAT` that matches the **original** destination port (`--ctorigdstport`), with the rule's source, protocol and interface scope, and only for packets leaving through a Docker bridge (`-o docker0`, `docker_gwbridge`, `br-+`); `ALLOW` returns, `DENY` drops. Then `RETURN` for traffic coming from Docker's own bridges (`docker0`, `docker_gwbridge`, `br-*`, so containers reaching a published port are not blocked), and finally the default: `DROP` (or `RETURN` when the host's default inbound action is accept). Replies of allowed connections pass first.
 - **Two jumps** into `SEGMENTRA-FWD`: from `FORWARD` (as for gateways) and from `DOCKER-USER`. The second one matters: whenever a service publishes a port, Docker re-inserts its own `DOCKER-USER` and `DOCKER-INGRESS` jumps at the top of `FORWARD`, which pushes Segmentra's `FORWARD` jump below `DOCKER-INGRESS`'s `ACCEPT`. `DOCKER-USER` is the chain Docker documents for user rules and always keeps first, so the policy keeps applying to new published ports without a redeployment.
 - Reboot persistence declares `DOCKER-USER` in the saved rules file (`iptables-restore` runs before Docker, which adopts the existing chain) and puts the jump before Docker's own rule. Remove and restore (rollback) handle the jump too.
 
-**nftables backend**: the same rules in the `input` chain and a `published_ports` chain of `table inet segmentra` (using `ct status dnat` and `ct original proto-dst`), jumped to from the `forward` chain only for packets leaving through a Docker bridge. The table is replaced atomically and does not depend on Docker's chains.
+**nftables backend**: the same rules in the `input` chain and a `published_ports` chain of `table inet segmentra` (using `ct status dnat` and `ct original proto-dst`, one rule per port or port range), jumped to from the `forward` chain only for packets leaving through a Docker bridge. The table is replaced atomically and does not depend on Docker's chains.
 
 Drift detection treats a missing `DOCKER-USER` jump as "policy not present".
 

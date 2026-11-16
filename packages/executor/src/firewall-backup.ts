@@ -59,15 +59,44 @@ export function scopedBackupSnippet(
   backend: FirewallBackend,
   file: string,
   file6?: string,
-  src: ScriptSource = 'inline'
+  src: ScriptSource = 'inline',
+  /**
+   * Every backup is checked when written (`nft -c` / `iptables-restore --test`) and the snippet fails when it could not be
+   * restored. keepUnloadable: write it anyway, with a warning (removal, where the backup is only kept for reference).
+   */
+  o: { keepUnloadable?: boolean } = {}
 ): string {
   if (isManagedBackend(backend)) return managerCommand(backend, 'backup', file, src === 'installed');
-  if (backend === 'nftables') return nftCmd(['backup', file], src);
-  const v4 = iptCmd(['backup', 'iptables', file], src);
+  const extra = o.keepUnloadable ? ['keep-unloadable'] : [];
+  if (backend === 'nftables') return nftCmd(['backup', file, ...extra], src);
+  const v4 = iptCmd(['backup', 'iptables', file, ...extra], src);
   if (!file6) return v4;
   return [
     `${v4} || exit $?`,
-    `if command -v ip6tables-save >/dev/null 2>&1; then ${iptCmd(['backup', 'ip6tables', file6], src)} || exit $?; fi`
+    `if command -v ip6tables-save >/dev/null 2>&1; then ${iptCmd(['backup', 'ip6tables', file6, ...extra], src)} || exit $?; fi`
+  ].join('\n');
+}
+
+/** Backups kept per kind in SEGMENTRA_BACKUP_DIR (each deployment, session and removal adds a set of files). */
+export const BACKUP_RETENTION = 10;
+
+/**
+ * Shell snippet (root) pruning SEGMENTRA_BACKUP_DIR: files are grouped by kind (the name before the timestamp, e.g.
+ * nft.ruleset / iptables / nftables.conf / revert-fired / nft.audit-backup) and timestamp (with its random suffix,
+ * covering .full / .rc / .sh / .json / .ip6 companions); the newest `keep` groups of every kind are kept. The backup
+ * of the running deployment or session is always the newest of its kind. Never fails the calling script. The same
+ * text is used by infra/ansible-runner/playbooks/apply-firewall.yml.
+ */
+export function backupRetentionSnippet(keep = BACKUP_RETENTION): string {
+  const k = Math.max(1, Math.floor(keep));
+  return [
+    `if cd ${shq(SEGMENTRA_BACKUP_DIR)} 2>/dev/null; then`,
+    "  ls -1 | sed -n 's/^\\(.*\\)\\.\\([0-9]\\{4\\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9a-f]*\\).*$/\\1 \\2/p' | sort -u | sort -k1,1 -k2,2r |",
+    `    awk -v k=${k} '{ if ($1 != p) { p = $1; n = 0 } n++; if (n > k) print $1 "." $2 }' |`,
+    '    while read -r seg_g; do rm -f -- "$seg_g" "$seg_g".*; done',
+    '  cd / || :',
+    'fi',
+    'true'
   ].join('\n');
 }
 

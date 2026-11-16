@@ -8,7 +8,8 @@
 #
 # The entrypoint runs database migrations and the role/admin seed before starting the API.
 
-ARG NODE_IMAGE=node:20-bookworm-slim
+# Node.js 22 LTS, explicit tag (not a floating one) so rebuilds are reproducible.
+ARG NODE_IMAGE=node:22.23.5-trixie-slim
 
 # ---------------------------------------------------------------- build
 FROM ${NODE_IMAGE} AS build
@@ -60,7 +61,7 @@ FROM ${NODE_IMAGE} AS runtime
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-client sshpass ca-certificates tini \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:28.5.2-cli /usr/local/bin/docker /usr/local/bin/docker
 
 ENV NODE_ENV=production \
     PORT=8080 \

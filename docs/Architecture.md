@@ -133,7 +133,7 @@ infra/
       apply-firewall.yml
 packages/
   db/                          # node-pg-migrate migrations + scripts
-    migrations/                # 001_init.sql ... 030_credential_scopes.sql (plain SQL)
+    migrations/                # 001_init.sql ... 050_session_restore_backoff_rules_hash.sql (plain SQL)
     scripts/
       migrate.js
       seed-roles.js            # Roles + initial admin user
@@ -169,25 +169,29 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 
 ### Health
 
-- `GET /health` — liveness check (no auth)
+- `GET /health` — liveness and database check (no auth): `200 { ok: true, db: 'ok' }` when PostgreSQL answers `SELECT 1` within 3 s, otherwise `503 { ok: false, db: 'unavailable' }`
 
 ### Authentication
 
-- `POST /auth/login` — Body: `{ "username": "...", "password": "..." }`. Tries a local user (`users.password_hash`) first, then LDAP. Failed attempts are rate-limited per client IP (see [Login Security](#login-security)).
-- `POST /auth/logout` — stateless (the client drops the JWT)
+- `POST /auth/login` — Body: `{ "username": "...", "password": "..." }`. Tries a local user (`users.password_hash`) first, then LDAP. Attempts are counted per client IP and per username before the password check (see [Login Security](#login-security)). Directory (LDAP) users get tokens valid for `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` (default 60), local users 12 h.
+- `POST /auth/logout` — with a valid token, bumps the user's `token_version`, which ends all of that user's sessions; audited as `LOGOUT`. Without a valid token it is a no-op
 - `GET /auth/me` — current user + roles
-- `POST /auth/change-password` — change the current local user's password
+- `POST /auth/change-password` — change the current local user's password (password policy below; `400 password_unchanged` when the new password equals the current one; 5 wrong current passwords per user per 15 minutes, then `429`). Revokes all other sessions and returns a fresh token
 
 ### Admin (`admin`)
 
-- `POST /admin/bootstrap` — one-time creation of the first local admin; requires `token`, optional `username`, and `password` (12+ characters, at most 72 UTF-8 bytes). Stores a bcrypt hash so the account can log in again. No JWT required, enabled only when `SEGMENTRA_BOOTSTRAP_TOKEN` is set (404 otherwise), 3 attempts per IP per 15 minutes. First-user creation is serialized with a database table lock.
+- `POST /admin/bootstrap` — creates a local admin when no active local admin exists (fresh install, or recovery when every local admin is deactivated or only directory admins are left); `409 already_initialized` otherwise. Requires `token`, optional `username` (`409 username_taken` if the name exists, so recovering a lost `admin` account needs another name), and `password` (password policy below). Stores a bcrypt hash so the account can log in again. No JWT required, enabled only when `SEGMENTRA_BOOTSTRAP_TOKEN` is set (404 otherwise), 3 attempts per IP per 15 minutes. Creation is serialized with a database table lock and audited (`BOOTSTRAP_ADMIN_CREATED`).
 - `GET /admin/roles`
 - `GET /admin/ldap-settings` / `PUT /admin/ldap-settings` — the bind password is never returned; an empty password on save keeps the stored one
 - `GET /admin/ad-group-role-map` / `POST /admin/ad-group-role-map` / `DELETE /admin/ad-group-role-map/:id`
 - `GET /admin/executor-setting` / `PUT /admin/executor-setting` — deployment executor (`ansible` or `ssh`)
-- `GET /admin/management-vlan-setting` / `PUT /admin/management-vlan-setting`
+- `GET /admin/management-vlan-setting` / `PUT /admin/management-vlan-setting` — refuses a VLAN without a subnet (`400 vlan_without_subnet`) or with a /0 subnet (`400 management_vlan_too_broad`)
 - `GET /admin/users`, `GET /admin/users/:id`, `POST /admin/users`, `PUT /admin/users/:id`, `DELETE /admin/users/:id`
-- `POST /admin/users/:id/reset-password` — local users only (`409 ldap_user_password` for LDAP users)
+- `POST /admin/users/:id/reset-password` — local users only (`409 ldap_user_password` for LDAP users); revokes the user's sessions
+
+Password policy (admin create/reset, change-password, bootstrap): at least 12 characters when `NODE_ENV=production`, 8 otherwise, at most 72 UTF-8 bytes. New usernames are trimmed and limited to ASCII letters, digits and `._-@` (max 100). `DELETE /admin/users/:id` returns `409 user_in_use` (with `referencedBy`) when any record refers to the user (audit events, policy versions, deployments, ...): deactivate such users instead.
+
+LDAP settings, AD group mappings, the executor setting and the management VLAN setting are audited (`LDAP_SETTINGS_UPDATE`, `AD_GROUP_ROLE_MAP_ADD` / `AD_GROUP_ROLE_MAP_DELETE`, `EXECUTOR_SETTING_UPDATE`, `MANAGEMENT_VLAN_UPDATE`) with old and new values, never secrets.
 
 ### Inventory (read: all roles; write: `operator`, `admin`)
 
@@ -196,8 +200,10 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 - `GET /hosts/:id` — host with tags, VLAN info and `effective_credential`
 - `POST /hosts` — Body: `{ hostname, mgmtIp?, sshPort?, environment?, osFamily?, firewallBackend?: 'nftables'|'iptables'|'firewalld'|'ufw'|'auto', vlanId?, tagIds?, enabled?, sshCredentialId? }`
 - `PUT /hosts/:id` — same fields, all optional
-- `DELETE /hosts/:id` — deletes the host; `409 host_has_deployment_history` if it has deployment history (disable it instead)
-- `POST /hosts/bulk/delete`, `/bulk/assign-vlan`, `/bulk/assign-tag`, `/bulk/set-enabled`, `/bulk/import` (CSV import)
+- `DELETE /hosts/:id` — deletes the host; `409 host_has_deployment_history` if it has deployment history (disable it instead), `409 host_has_active_session` while a learning or policy-test session is pending, deploying, running or collecting on it (checked under the host lock; `409 host_busy` when the lock is not free within 15 s)
+- `POST /hosts/bulk/delete`, `/bulk/assign-vlan`, `/bulk/assign-tag`, `/bulk/set-enabled`, `/bulk/import` (CSV import: headers must match the documented columns exactly, ignoring case, spaces and `-`; unknown columns are ignored and returned as `ignoredColumns`; a missing column or an empty cell keeps the existing value)
+
+Hostnames and tag names are unique ignoring case (`409 hostname_exists`, `409 tag_exists`). Swarm cluster, role and address are admin-only (`403`), like `mgmtIp`. Assigning or removing a tag or VLAN that an SSH credential is scoped to needs `admin` (`403 credential_scope_change_requires_admin`), on every path (host create/update, bulk assign, CSV import, tag rules targeting such a tag). `HOST_UPDATE` audit events carry old and new values; rule-driven tag changes are audited as `HOST_TAGS_RULE_SYNC` (system actor).
 
 `effective_credential` is a non-secret summary of the SSH credential the host would use: `{ id, name, authMethod, sudoMode, scopeType, via: 'ASSIGNED'|'HOST'|'TAG'|'VLAN'|'GLOBAL', scopeName }` (`null` when no credential applies). `sshCredentialId` (uuid, or `null` to clear) sets the explicit credential assignment `hosts.ssh_credential_id`; only `admin` may send it (`403` for operators). See [SSH credential resolution](#ssh-credential-resolution).
 
@@ -207,17 +213,19 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 - `PUT /interfaces/:interfaceId`
 - `DELETE /interfaces/:interfaceId`
 
+Interface names are unique per host (`409 interface_exists`); marking an interface primary demotes the previous primary one. Changes are audited (`INTERFACE_CREATE`, `INTERFACE_UPDATE`, `INTERFACE_DELETE`).
+
 #### Tags
 - `GET /tags`
 - `POST /tags` — Body: `{ name, description? }`
 - `PUT /tags/:id`
-- `DELETE /tags/:id` — `409` while policy or template rules reference the tag
+- `DELETE /tags/:id` — `409 tag_in_use` while policy or template rules reference the tag, `409 tag_in_use_by_ssh_credential` while an SSH credential is scoped to it
 
 #### VLANs
 - `GET /vlans`
 - `POST /vlans` — Body: `{ vlanTag, name, description?, subnet? }` (`vlan_tag` is unique)
-- `PUT /vlans/:id`
-- `DELETE /vlans/:id` — `409` while policy or template rules reference the VLAN
+- `PUT /vlans/:id` — on the management VLAN: `admin` only (`403 management_vlan_admin_only`), subnet required and not `0.0.0.0/0` / `::/0` (`400 management_vlan_subnet_required`, `400 management_vlan_subnet_too_wide`), subnet changes audited as `MANAGEMENT_VLAN_SUBNET_CHANGE`. Changing the subnet of a VLAN that a discovery profile scans needs `admin` (`403 discovery_vlan_admin_only`)
+- `DELETE /vlans/:id` — `409 vlan_in_use` while policy or template rules reference the VLAN; also `409 management_vlan_in_use`, `409 vlan_in_use_by_discovery` and `409 vlan_in_use_by_ssh_credential`
 
 #### Tag Rules (Auto-Tagging)
 - `GET /tag-rules` — rules with match counts
@@ -234,7 +242,7 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 - `POST /discovery/profiles` — Body: `{ name, enabled?, scheduleIntervalMinutes?: number|null, defaultTagName? (default 'new-server'), targets: [{ sshCredentialId, sshPort?, cidrs?, vlanIds? }] }` (1–20 target sets)
 - `PUT /discovery/profiles/:id`
 - `DELETE /discovery/profiles/:id`
-- `POST /discovery/profiles/:id/run` — starts a run in the background (`202 { runId, status: 'RUNNING' }`; `409 discovery_running` if one is already running)
+- `POST /discovery/profiles/:id/run` — starts a run in the background (`202 { runId, status: 'RUNNING' }`; `409 discovery_running` if one is already running; `409 discovery_targets_changed` with a `DISCOVERY_RUN_REFUSED` audit event when a VLAN target's subnet differs from the one stored when an admin saved the profile)
 - `GET /discovery/profiles/:id/runs` — run history
 - `GET /discovery/runs/:runId` — run with per-address results
 
@@ -246,6 +254,8 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 - `GET /policy-sets/:id`
 - `PUT /policy-sets/:id`
 - `DELETE /policy-sets/:id`
+
+Policy set names are unique ignoring case (`409 policy_set_name_taken` on create, rename, template instantiate, topology generation and import). `POLICY_SET_UPDATE` audit events carry the old and new scope. The scope does not limit deployment targets: a deployment to hosts outside it needs a deployment approval (see [Deployments](#deployments-read-all-roles-write-operator-admin)).
 - `POST /compliance/reports` — `operator`, `approver`, `admin`. Generates and stores a compliance evidence snapshot (frameworks, period, thresholds, optional `liveDrift` for operator/admin). `GET /compliance/reports`, `GET /compliance/reports/:id?format=json|html|csv&dataset=` — all roles; reports are immutable and the SHA-256 is re-checked on every read. See [compliance-reports.md](compliance-reports.md)
 - `GET /policy-sets/:id/export?format=yaml|json&version=latest|N|<id>` — all roles. Policy as code: the policy set as a `segmentra.io/v1` `PolicySet` document (names instead of ids, deterministic output). See [policy-as-code.md](policy-as-code.md)
 - `POST /policy-sets/import?dryRun=&updateScope=` — `operator`, `admin`. Body: YAML text, the document as JSON, or `{ content }`. Creates the policy set or a DRAFT version; idempotent; never approves; `dryRun` rolls back; an existing set's scope is only changed with `updateScope`. `400` with `problems[{path,message}]` for an invalid document, `409 ambiguous_policy_set`
@@ -257,8 +267,8 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 - `GET /policy-versions/my-requests` — all roles. The versions I submitted in the last 30 days with their status, who decided, when and why; `superseded` is true for a rejected version that a newer waiting, approved or deployed version replaced (Dashboard card, menu counter)
 - `GET /policy-versions/:versionId` — all roles
 - `PUT /policy-versions/:versionId` — `operator`, `admin`; only while `DRAFT` or `REJECTED`
-- `POST /policy-versions/:versionId/submit-approval` — `operator`, `admin`. Status → `PENDING_APPROVAL`; evaluates and sets `is_high_risk`. Optional body `{ reason }` (up to 1000 characters) is stored as `submission_note`. The audit event carries `requestedBy`, `requestedAt`, `reason`, `policySet`, `versionNumber`
-- `POST /policy-versions/:versionId/approve` — `approver`, `admin`. Refused (`403`) for the creator, the submitter and anyone who edited the version (`policy_version_editors`) — this applies to every version, including for admins
+- `POST /policy-versions/:versionId/submit-approval` — `operator`, `admin`. Status → `PENDING_APPROVAL`; evaluates and sets `is_high_risk`. Refused with `400 version_not_submittable` (`details` lists the problems) when a rule fails validation, an interface-name/role scope is empty or a source/destination no longer exists, and with `400 empty_version` for a version without rules unless the body has `allowEmpty: true`. Optional body `{ reason }` (up to 1000 characters) is stored as `submission_note`. The audit event carries `requestedBy`, `requestedAt`, `reason`, `policySet`, `versionNumber`
+- `POST /policy-versions/:versionId/approve` — `approver`, `admin`. Refused (`403`) for the creator, the submitter and anyone who edited the version (`policy_version_editors`) — this applies to every version, including for admins. Optional body `{ expectedSubmittedAt }` (ISO with offset): `409 version_changed` when the version was resubmitted since. Stores `approved_rules_hash` (SHA-256 of the interface scope and the rules in deploy order)
 - `POST /policy-versions/:versionId/reject` — `approver`, `admin`. Body: `{ reason }`. Approve and reject audit events carry `decidedBy`, `decidedAt`, `decision`, the requester, the author's `reason` and (reject) `rejectionReason`
 - `POST /policy-versions/:versionId/clone` — `operator`, `admin`. Copies the version and its rules into a new `DRAFT`
 - `DELETE /policy-versions/:versionId` — `operator`, `admin`. Only `DRAFT` or `REJECTED` versions
@@ -266,15 +276,15 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 
 #### Policy Rules (read: all roles; write: `operator`, `admin`)
 - `GET /policy-versions/:versionId/rules`
-- `POST /policy-versions/:versionId/rules` — Body: `{ orderIndex, direction: 'IN'|'OUT'|'BOTH'|'FORWARD', action: 'ALLOW'|'DENY', protocol, ports?, sourceType, sourceValue, destinationType?, destinationValue?, logMode?, comment?, usePolicyInterfaceScope?, interfaceScopeType?, interfaceScopeRoles?, interfaceScopeNames? }`. `destinationType` (`CIDR|TAG|VLAN|HOST|IOT_ASSET`) and `destinationValue` are required for `FORWARD` rules and must be empty otherwise.
+- `POST /policy-versions/:versionId/rules` — `orderIndex` is unique within a version (`409 duplicate_order_index`; 0..2147483647). Body: `{ orderIndex, direction: 'IN'|'OUT'|'BOTH'|'FORWARD', action: 'ALLOW'|'DENY', protocol, ports?, sourceType, sourceValue, destinationType?, destinationValue?, logMode?, comment?, usePolicyInterfaceScope?, interfaceScopeType?, interfaceScopeRoles?, interfaceScopeNames? }`. `destinationType` (`CIDR|TAG|VLAN|HOST|IOT_ASSET`) and `destinationValue` are required for `FORWARD` rules and must be empty otherwise.
 - `PUT /policy-rules/:ruleId` — partial update; rules can only be added, changed or deleted while the version is `DRAFT` or `REJECTED`
 - `DELETE /policy-rules/:ruleId`
 
 #### Policy Utilities
 - `GET /policy-versions/:versionId/diff?fromVersionId=...` — all roles. Rule list diff between two versions
-- `GET /policy-versions/:versionId/render/host/:hostId` — `operator`, `admin`. Per-host nft/iptables preview: `{ backend, sha256, text }`
+- `GET /policy-versions/:versionId/render/host/:hostId` — `operator`, `approver`, `admin`. Per-host nft/iptables preview: `{ backend, sha256, text }`
 - `POST /policy-versions/:candidateVersionId/impact-diff` — all roles. Semantic impact analysis
-  - Body: `{ currentVersionId: string, hostIds: string[] }`
+  - Body: `{ currentVersionId: string, hostIds: string[] }` (1–50 host ids)
   - Returns: `{ diff: Array<{ hostId, hostname, changes: { newAllows, removedAllows, newDenies, removedDenies }, summary }> }`
 
 #### Policy Templates (read: all roles; write: `operator`, `admin`)
@@ -292,35 +302,38 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 
 - `POST /deployments` — Body: `{ policyVersionId, mode: 'CANARY'|'PROGRESSIVE'|'FULL', targetQuery: { tags?, vlans?, hosts? }, canarySize?, batchSize?, scheduledAt?, expiresAt?, expiryAction?: 'NOTIFY_ONLY'|'REMOVE'|'REVERT' }`
   - The policy version must be `APPROVED` or `DEPLOYED`; disabled hosts are skipped
-  - Status is `SCHEDULED` when `scheduledAt` is in the future, otherwise `QUEUED`
-  - **Safety check**: verifies SSH access is preserved. `FULL` mode is blocked (`400 safety_check_failed`) if SSH would be blocked; `CANARY`/`PROGRESSIVE` only warn
+  - Status is `SCHEDULED` when `scheduledAt` is given, otherwise `QUEUED`. `scheduledAt` and `expiresAt` need an ISO date with a timezone offset (`400 invalid_scheduled_at` / `invalid_expires_at`); a `scheduledAt` more than 60 s in the past gives `400 scheduled_at_in_past`, and `expiresAt` must be after both now and `scheduledAt` (`400 expires_at_too_early`). A scheduled run that starts more than `SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES` (default 60, `0` = no limit) late, or whose creator is inactive or deleted, fails with an audit event and a `DEPLOYMENT_FAILED` notification
+  - **Safety check**: verifies SSH access is preserved. `FULL` mode is blocked (`400 safety_check_failed`) if SSH would be blocked; `CANARY`/`PROGRESSIVE` only warn, and the `201` body carries the result as `safetyCheck`
+  - **Management VLAN**: a management VLAN setting that points to a missing VLAN or a VLAN without a usable subnet gives `409 management_vlan_invalid` (create and start)
   - **High risk**: the version's risk is re-evaluated with the real target count; a high-risk deployment is created with `requires_approval = true` and cannot start until a second person approves it
+  - **Outside the policy set scope**: targets outside the policy set's scope (TAG, VLAN or HOST_LIST) also set `requires_approval = true`; the reason is stored in `deployments.approval_reason` and returned. The scope is checked again at `/start` and by the scheduler (`DEPLOYMENT_APPROVAL_REQUIRED` audit event when a deployment newly needs approval); expiry reverts are exempt
 - `GET /deployments?search=&mode=&status=&createdBy=&tag=&vlan=&fromDate=&toDate=&sortBy=&sortOrder=&page=&limit=` — paginated list (max 100 per page); `createdBy` is a username
 - `GET /deployments/creators` — the users who created deployments (for the "Created by" filter)
 - `GET /deployments/:deploymentId`
 - `GET /deployments/:deploymentId/hosts` — per-host status
-- `GET /deployments/:deploymentId/artifacts` — bundles
+- `GET /deployments/:deploymentId/artifacts` — bundles (`bundle_name`, `bundle_hash` over the manifest and every rule file; no server paths)
 - `GET /executions/:executionId/logs` — stdout/stderr of an execution
-- `POST /deployments/:deploymentId/start` — claims a `QUEUED`/`SCHEDULED` deployment, returns `202` and runs the executor in the background (`409 deployment_requires_approval` while an approval is pending)
+- `POST /deployments/:deploymentId/start` — claims a `QUEUED`/`SCHEDULED` deployment, returns `202` and runs the executor in the background (`409 deployment_requires_approval` with `approvalReason` while an approval is pending)
 - `POST /deployments/:deploymentId/approve` — `approver`, `admin`. Approves a deployment with `requires_approval`; the creator cannot approve their own deployment (`403`)
 - `POST /deployments/:deploymentId/pause` — `RUNNING` → `PAUSED`. The host being deployed finishes; the executor stops before the next host, and not-yet-started hosts stay `PENDING`
 - `POST /deployments/:deploymentId/resume` — continues a `PAUSED` deployment with the remaining hosts
-- `POST /deployments/:deploymentId/stop` (alias `/cancel`) — `SCHEDULED`/`QUEUED`/`RUNNING`/`PAUSED` → `CANCELLED`; unfinished hosts are marked `SKIPPED` (a host mid-deploy records its real result)
-- `POST /deployments/:deploymentId/retry-failed` — for `FAILED`/`PARTIAL` deployments: resets failed hosts (and hosts skipped by a halted canary/progressive rollout) to `PENDING` and sets the deployment back to `QUEUED`; start it again with `/start`
+- `POST /deployments/:deploymentId/stop` (alias `/cancel`) — `SCHEDULED`/`QUEUED`/`RUNNING`/`PAUSED` → `CANCELLED`; only `PENDING`/`PAUSED` hosts are marked `SKIPPED`, hosts already running (SSH or Ansible) finish and record their real outcome. Returns `hostsSkipped` and `hostsStillRunning`
+- Pause, resume and retry are audited (`DEPLOYMENT_PAUSED`, `DEPLOYMENT_RESUMED`, `DEPLOYMENT_RETRY_REQUESTED`)
+- `POST /deployments/:deploymentId/retry-failed` — for `FAILED`/`PARTIAL` deployments that have not expired: resets failed hosts (and hosts skipped by a halted canary/progressive rollout) to `PENDING` and sets the deployment back to `QUEUED`; start it again with `/start`
 
-Host deployments that stay `RUNNING` (counted from when the host lock was acquired) for longer than the stale-host timeout (default 60 minutes or more, derived from `SEGMENTRA_SSH_COMMAND_TIMEOUT_MS` and the Ansible timeout; override with `SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS`) are marked `FAILED` ("Deployment timeout: Host did not respond within N minutes"). Deployments still executing in this process are skipped, and deployments left `RUNNING` by a previous process are failed and finalized at startup (`recoverInterruptedDeployments`). The check runs every 2 minutes and when deployments or deployment hosts are fetched.
+Host deployments that stay `RUNNING` (counted from when the host lock was acquired) for longer than the stale-host timeout (default 60 minutes or more, derived from `SEGMENTRA_SSH_COMMAND_TIMEOUT_MS` and the Ansible timeout; override with `SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS`) are marked `FAILED` ("Deployment timeout: Host did not respond within N minutes"). Deployments still executing in this process (or owned by another live API process) are skipped, and deployments left `RUNNING` by a previous process are failed ("outcome unknown") and finalized at startup by the primary instance (`recoverInterruptedDeployments`). The check runs every 2 minutes and when deployments or deployment hosts are fetched.
 
 ### Dashboard (any authenticated user)
 
-- `GET /dashboard/stats` — deployment totals, running deployments, success rate, status breakdown, top deployers, recent and current deployments, 30-day activity
+- `GET /dashboard/stats` — deployment totals, running deployments, success rate (`SUCCEEDED / (SUCCEEDED + FAILED + PARTIAL + CANCELLED)`, `EXPIRED` excluded), `deploymentOutcomes`, status breakdown, top deployers, recent and current deployments, 30-day activity (UTC `YYYY-MM-DD` dates)
 
 ### Audit (all roles)
 
-- `GET /audit?actor=&action=&entityType=&from=&to=` — last 500 matching audit events
+- `GET /audit?actor=&action=&entityType=&from=&to=&limit=&before=` — matching audit events, newest first; `limit` 1–5000 (default 500), `before` = the `nextCursor` of the previous page
 
 ### Compliance & Drift Detection (`operator`, `admin`)
 
-- `GET /compliance/hosts/:hostId` — `{ hostId, hostname, status: 'compliant'|'drifted'|'unknown'|'error', currentHash, expectedHash, backend, lastDeployment, message?, error? }`. Compares the hash of Segmentra's live rules with `deployment_hosts.applied_live_hash` (see [Drift Detection](#drift-detection--configuration-compliance)). Also returns `persistence: { status, state, method, warnings, error }`: whether the distribution's boot configuration holds the same Segmentra state (`state: in_sync|differs|missing|none|learning`); a compliant host whose boot configuration differs or is missing keeps status `compliant` with a message
+- `GET /compliance/hosts/:hostId` — `{ hostId, hostname, status: 'compliant'|'drifted'|'unknown'|'error', currentHash, expectedHash, backend, lastDeployment, message?, error? }`. Compares the hash of Segmentra's live rules with `deployment_hosts.applied_live_hash` (see [Drift Detection](#drift-detection--configuration-compliance)). Also returns `persistence: { status, state, method, warnings, error }`: whether the distribution's boot configuration holds the same Segmentra state (`state: in_sync|differs|missing|none|learning`); a compliant host whose boot configuration differs or is missing keeps status `compliant` with a message. On iptables hosts the status is `drifted` with `reason: 'bypass_possible'` and `bypassRules` listed when an ACCEPT ahead of Segmentra's jump in `INPUT`/`FORWARD` can let traffic past the policy (the message names the jump's position). While a learning or policy-test session runs on the host, the response carries `activeSession` and a message
 - `POST /compliance/hosts/bulk` — Body: `{ hostIds: string[] }`
 
 ### Host Readiness (`operator`, `admin`)
@@ -335,15 +348,17 @@ Host deployments that stay `RUNNING` (counted from when the host lock was acquir
 - `GET /troubleshoot/policies/by-ip?ip=...` — which policies apply to an IP
 - `GET /troubleshoot/hosts/:hostId/policies` — policies deployed to a host
 - `GET /troubleshoot/policy-versions/:versionId/hosts` — hosts running a version
-- `POST /troubleshoot/simulate-communication` — Body: `{ sourceIp, sourcePort?, destIp, destPort?, protocol? }`
+- `POST /troubleshoot/simulate-communication` — Body: `{ sourceIp, sourcePort?, destIp, destPort?, protocol? }`. A host or gateway with an active log-only session is treated as accepting everything, with a note
+
+`GET /troubleshoot/hosts/:hostId/policies` also returns `activeSession`, a `notice` and `enforced` per policy while a log-only session runs on the host.
 
 #### Firewall Learning (Audit Sessions)
 
-- `POST /troubleshoot/audit/start` — Body: `{ hosts: uuid[], durationMinutes: 1-1440 }`. Backs up Segmentra's own rules, deploys a log-only policy and configures rsyslog
-- `GET /troubleshoot/audit/sessions`
-- `GET /troubleshoot/audit/sessions/:id`
-- `POST /troubleshoot/audit/sessions/:id/restore` — restore now and collect/parse the logs
-- `GET /troubleshoot/audit/sessions/:id/logs` — parsed entries and flows
+- `POST /troubleshoot/audit/start` — Body: `{ hosts: uuid[], durationMinutes: 1-1440 }` (at most `SEGMENTRA_LEARNING_MAX_HOSTS` hosts, default 50). Backs up Segmentra's own rules, deploys a log-only policy and configures rsyslog; sends a `FIREWALL_SESSION_STARTED` notification
+- `GET /troubleshoot/audit/sessions?limit=&offset=&hostId=` — `{ sessions, total, limit, offset, hasMore }` (`limit` default 50, max 200); `log_data` holds only a summary (counts, errors, warnings), plus `restore_error`
+- `GET /troubleshoot/audit/sessions/:id` — entries and flows paged with `entryOffset`/`entryLimit` (default 100, max 1000) and `flowOffset`/`flowLimit` (default 1000, max 5000); `entryCount` / `flowCount` give the totals
+- `POST /troubleshoot/audit/sessions/:id/restore` — restore now and collect/parse the logs (`restoreSkipped: true` when a deployment replaced the session rules)
+- `GET /troubleshoot/audit/sessions/:id/logs` — parsed entries and flows, paged like the detail endpoint
 - `POST /troubleshoot/audit/sessions/:id/cancel` — restore and mark `CANCELLED`
 
 ### SSH Credentials (`admin`)
@@ -352,19 +367,19 @@ Host deployments that stay `RUNNING` (counted from when the host lock was acquir
 - `POST /ssh-credentials` — Body: `{ name, username, authMethod: 'KEY', privateKeyPem, passphrase? }` or `{ name, username, authMethod: 'PASSWORD', password }`, plus `sudoMode?: 'NOPASSWD'|'LOGIN_PASSWORD'|'SUDO_PASSWORD'` (default `NOPASSWD`), `sudoPassword?` (required for `SUDO_PASSWORD`), `scopeType?: 'GLOBAL'|'TAG'|'VLAN'|'HOST'|'NONE'` (default `GLOBAL`), `scopeId?` (tag/VLAN/host id for `TAG`/`VLAN`/`HOST`), `priority?` (-1000..1000, default 0)
   - The key (and passphrase) is validated with `ssh-keygen -y`. Errors: `400 invalid_key_or_passphrase`, `400 invalid_sudo_mode` (`LOGIN_PASSWORD` with a key credential), `400 sudo_password_required`, `400 scope_id_required`, `400 scope_not_found`; passwords and passphrases must not contain line breaks
 - `PUT /ssh-credentials/:id` — Body: `{ name?, username?, scopeType?, scopeId?, priority?, sudoMode?, sudoPassword?, password?, passphrase? }`. `password` only for password credentials; `passphrase` only for key credentials (validated against the stored key; `null`/`''` removes it if the key is unencrypted); omitted secrets are kept. The private key cannot be replaced: create a new credential instead
-- `DELETE /ssh-credentials/:id` — refused with `409` while the credential is used by a discovery target set (`credential_in_use_by_discovery`), explicitly assigned to hosts (`credential_assigned_to_hosts`) or used by an enforcement point (`credential_used_by_enforcement_points`). Secrets no other credential shares are deleted with it
+- `DELETE /ssh-credentials/:id` — refused with `409` while the credential is used by a discovery target set (`credential_in_use_by_discovery`), explicitly assigned to hosts (`credential_assigned_to_hosts`) or used by an enforcement point (`credential_used_by_enforcement_points`); `409 credential_in_effective_use` while hosts currently resolve to it through its scope, unless `?force=true` (the audit event lists the affected hosts). Secrets no other credential shares are deleted with it
 
-Create, update and delete are audited (`SSH_CREDENTIAL_CREATE`, `SSH_CREDENTIAL_UPDATE`, `SSH_CREDENTIAL_DELETE`) without secrets.
+Credential names are unique ignoring case (`409 credential_name_exists`); usernames use the same character set the executor enforces. Create, update and delete are audited (`SSH_CREDENTIAL_CREATE`, `SSH_CREDENTIAL_UPDATE`, `SSH_CREDENTIAL_DELETE`) without secrets.
 
 ### Visual Topology (read: all roles; write: `operator`, `admin`)
 
 - `GET /topology/views`, `GET /topology/views/:id`
 - `POST /topology/views`, `PUT /topology/views/:id`, `DELETE /topology/views/:id`
 - `POST /topology/views/:id/flows`, `DELETE /topology/flows/:flowId`
-- `POST /topology/views/:id/generate-policies` — generates DRAFT policy sets from the flows
+- `POST /topology/views/:id/generate-policies` — generates one `HOST_LIST` policy set with a DRAFT version from the flows; the rules go through normal rule validation (`409 policy_set_name_taken` for a taken name)
 - `GET /topology/auto-discover` — builds a topology from inventory and deployed policies
 
-The Topology page itself is only shown to `operator` and `admin` in the UI.
+The Topology page is shown to every role; only `operator` and `admin` can edit. Flow changes are audited (`TOPOLOGY_FLOW_CREATE`, `TOPOLOGY_FLOW_DELETE`).
 
 ### Policy Recommendations (read: all roles; write: `operator`, `admin`)
 
@@ -382,31 +397,39 @@ The Topology page itself is only shown to `operator` and `admin` in the UI.
 - `GET /integrations/vulnerabilities/by-host/:hostId`
 - `GET /integrations/threat-intel` — active threat intelligence entries
 
-Secret fields (API keys, tokens) are masked in responses (e.g. `••••abcd`); sending the masked value back on update keeps the stored value.
+Secret fields (API keys, tokens) are masked in responses (e.g. `••••abcd`); sending the masked value back on update keeps the stored value, except when the destination host (`host`, `url`, `webhookUrl`, `baseUrl`, `endpoint`, `apiUrl`) changes: then the secrets must be sent again (`400 secrets_required_for_new_destination`).
 
 ### Policy Testing (read: all roles; actions: `operator`, `approver`, `admin`)
 
-- `GET /policy-test/sessions?hostId=&status=`
-- `GET /policy-test/sessions/:id`
-- `POST /policy-test/start` — Body: `{ policyVersionId, hostId, durationMinutes? (1-1440, default 30) }`
+- `GET /policy-test/sessions?hostId=&status=&limit=&offset=` — `{ sessions, total, limit, offset, hasMore }` (`limit` default 50, max 200); `raw_log_data` holds only a summary, plus `restore_error`
+- `GET /policy-test/sessions/:id` — entries and flows paged like the learning session detail
+- `GET /policy-test/sessions/:id/logs`
+- `POST /policy-test/start` — Body: `{ policyVersionId, hostId, durationMinutes? (1-1440, default 30) }`. A host with backend `auto` is resolved first (`409 backend_unknown` if that fails); sends a `FIREWALL_SESSION_STARTED` notification
 - `POST /policy-test/sessions/:id/stop`
 - `POST /policy-test/sessions/:id/collect-logs`
-- `POST /policy-test/sessions/:id/analyze`
+- `POST /policy-test/sessions/:id/analyze` — only from `COLLECTING` / `COMPLETED` (`409 not_analyzable`); `coveragePercent` is `null` without flows, `rulesChangedSinceTest` says whether the version's rules changed since the test started
 
-### Kubernetes (read: all roles; clusters: `admin`; sync/map/generate: `operator`, `admin`)
+### Kubernetes (read: all roles; clusters: `admin`; test/sync/workloads/generate/apply: `operator`, `admin`)
 
 - `GET /k8s/clusters`, `GET /k8s/clusters/:id`
 - `POST /k8s/clusters`, `PUT /k8s/clusters/:id`, `DELETE /k8s/clusters/:id`
+- `POST /k8s/clusters/:id/test-connection` — checks the stored credentials against the API server; for a non-JSON answer only the HTTP status code and reason are reported
 - `POST /k8s/clusters/:id/sync` — not implemented: returns `501 not_implemented`, no Kubernetes API call
 - `GET /k8s/clusters/:id/workloads?namespace=&kind=`
-- `POST /k8s/workloads/:workloadId/map-tag`
+- `POST /k8s/clusters/:id/workloads`, `DELETE /k8s/workloads/:workloadId`
+- `POST /k8s/workloads/:workloadId/map-tag`, `DELETE /k8s/workloads/:workloadId/tags/:tagId` (`404 workload_not_found` / `tag_not_found`)
 - `GET /k8s/clusters/:id/network-policies`
-- `POST /k8s/clusters/:id/deploy-policy` — Body: `{ policyVersionId, namespace, policyName }`. Generates an Ingress-only NetworkPolicy manifest from an `APPROVED`/`DEPLOYED` version, stores it with status `GENERATED` and returns it with warnings for rules that cannot be expressed (OUT, FORWARD, ICMP, ...). Inbound DENYs before a broader ALLOW become `ipBlock.except` entries; a DENY that cannot be expressed that way returns `422 deny_not_expressible`, and a version with no expressible ingress rule returns `422 no_ingress_rules` unless the body sets `allowDenyAll: true`. Namespace / name must be DNS-1123. The manifest is **not** applied to the cluster (UI: "Generate NetworkPolicy")
+- `POST /k8s/clusters/:id/deploy-policy` — Body: `{ policyVersionId, namespace, policyName }`. Generates an Ingress-only NetworkPolicy manifest from an `APPROVED`/`DEPLOYED` version, stores it with status `GENERATED` and returns it with warnings for rules that cannot be expressed (OUT, FORWARD, ICMP, ...). Inbound DENYs before a broader ALLOW become `ipBlock.except` entries; a DENY that cannot be expressed that way returns `422 deny_not_expressible`, and a version with no expressible ingress rule returns `422 no_ingress_rules` unless the body sets `allowDenyAll: true`. Namespace / name must be DNS-1123. Generation does not touch the cluster (UI: "Generate NetworkPolicy")
+- `POST /k8s/clusters/:id/network-policies/:npId/apply` — server-side apply of a stored manifest with the cluster's credentials (optional dry run); after an apply error the live object is read back and the record becomes `APPLIED` (`reconciled: true`) when it carries this record's annotation and spec
+- `POST /k8s/clusters/:id/network-policies/:npId/check` — drift of the live object: `IN_SYNC` / `DRIFTED` / `MISSING`
+- `POST /k8s/clusters/:id/network-policies/:npId/remove` — deletes the live object (UID and resourceVersion preconditions) of an `APPLIED` record, or of a `FAILED` record whose live object's `segmentra.io/record-id` annotation names it
 
-### OT/IoT catalog, coverage and discovery (mounted at `/iot`)
+Apply and remove hold an advisory lock per cluster/namespace/name (`409 busy` after a 2-minute wait). For kubeconfig clusters the stored server URL and TLS mode follow the kubeconfig (`400 api_server_url_from_kubeconfig`; responses carry `effective_tls_skip_verify`). Cluster and workload changes are audited (`K8S_CLUSTER_CREATE`, `K8S_CLUSTER_UPDATE` with old/new URL, `K8S_CLUSTER_CONNECTION_SYNC`, `K8S_WORKLOAD_CREATE`, `K8S_WORKLOAD_UPDATE`, `K8S_WORKLOAD_DELETE`, `K8S_WORKLOAD_TAG_MAP`, `K8S_WORKLOAD_TAG_UNMAP`).
 
-- `GET /iot/protocols`, `GET /iot/coverage`, `GET /iot/oui/status`; `POST /iot/oui` (admin)
-- `POST /iot/discover` `{ gatewayId }` (operator/admin, read-only SSH), `POST /iot/discover/import`
+### OT/IoT catalog, coverage and discovery (mounted at `/iot-assets`, before the asset router)
+
+- `GET /iot-assets/protocols`, `GET /iot-assets/coverage`, `GET /iot-assets/oui/status`; `POST /iot-assets/oui` (admin)
+- `POST /iot-assets/discover` `{ gatewayId }` (operator/admin, read-only SSH), `POST /iot-assets/discover/import`
 
 ### OT/IoT Assets (read: all roles; write: `operator`, `admin`)
 
@@ -418,10 +441,12 @@ Secret fields (API keys, tokens) are masked in responses (e.g. `••••abcd
 - `GET /iot-assets/gateways/list` — gateway hosts with protected assets and FORWARD rule counts
 - `GET /iot-assets/gateways/:hostId`
 - `POST /iot-assets/:id/tags`, `DELETE /iot-assets/:id/tags/:tagId`
+
+Gateways must be existing, enabled hosts (`invalid_gateway`); asset addresses cannot be `/0`. Gateway and tag changes are audited (`IOT_GATEWAY_ASSIGN`, `IOT_GATEWAY_REMOVE`, `IOT_ASSET_TAG_ADD`, `IOT_ASSET_TAG_REMOVE`).
 - `GET /iot-assets/:id/flows`
 - `POST /iot-assets/:id/baseline`
 
-### Flow Collectors (read: `viewer`, `operator`, `admin`; write: `admin`)
+### Flow Collectors (read: all roles; write: `admin`)
 
 - `GET /flow-collectors`, `GET /flow-collectors/:id`, `GET /flow-collectors/:id/flows`
 - `POST /flow-collectors`, `PUT /flow-collectors/:id`, `DELETE /flow-collectors/:id`
@@ -442,12 +467,12 @@ Secret fields (API keys, tokens) are masked in responses (e.g. `••••abcd
 - `DELETE /notifications/rules/:ruleId`
 - `GET /notifications/log?status=&limit=`
 
-Webhook URLs and secrets are masked in responses like integration secrets.
+Webhook URLs and secrets are masked in responses like integration secrets; when a channel's destination host changes the secrets must be sent again (`400 secrets_required_for_new_destination`). Channel and rule changes are audited (`NOTIFICATION_CHANNEL_UPDATE`, `NOTIFICATION_CHANNEL_DELETE`, `NOTIFICATION_RULE_ADD`, `NOTIFICATION_RULE_DELETE`; destination hosts only, never secrets).
 
 ### Security Posture Audit (read: all roles; scan: `operator`, `admin`)
 
-- `POST /security-audit/scan` (also `GET`) — runs a full scan, stores the result and returns the findings
-- `GET /security-audit/latest` — latest stored scan
+- `POST /security-audit/scan` — runs a full scan, stores the result and returns the findings
+- `GET /security-audit/latest` (alias `GET /security-audit/scan`) — latest stored scan; never runs a scan
 - `GET /security-audit/history` — last 20 scans
 - `GET /security-audit/summary` — finding counts of the latest scan
 
@@ -455,7 +480,9 @@ Webhook URLs and secrets are masked in responses like integration secrets.
 
 ## Database Schema
 
-Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` files (001–032), applied by `npm run db:migrate` (`packages/db/scripts/migrate.js` → node-pg-migrate). There are no `.js` wrappers: node-pg-migrate loads both `.js` and `.sql` files with the same name, so older releases ran most migrations twice.
+Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` files (001–050), applied by `npm run db:migrate` (`packages/db/scripts/migrate.js` → node-pg-migrate). There are no `.js` wrappers: node-pg-migrate loads both `.js` and `.sql` files with the same name, so older releases ran most migrations twice.
+
+The tables below list the main columns; migrations 033–050 added, among others: Kubernetes CNI, apply state and warnings (033–035), Swarm host columns (036), `compliance_reports` (037; `content_hmac` and an UPDATE/DELETE-rejecting trigger in 049), IoT discovery/coverage (038), `submission_note` (039), `users.token_version` (040), the learning-session restore lease (041), case-insensitive usernames and notification-rule dedupe (042), LDAP STARTTLS (043), IoT address normalisation (044), audit-event indexes (045), policy lifecycle integrity (046), inventory hardening (047), deployment lifecycle columns (048), SIEM claims and report integrity (049), policy-test restore backoff and `rules_hash` (050). Migrations 042, 046 and 047 create their case-insensitive unique indexes only when no duplicates exist; otherwise they raise a `WARNING` listing the duplicates and skip the index (the API enforces uniqueness regardless).
 
 ### Auth & RBAC
 
@@ -467,6 +494,7 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 - `password_hash` (text, nullable) — For local authentication
 - `directory_subject` (text) — AD GUID or DN for LDAP users
 - `is_active` (boolean)
+- `token_version` (int) — bumped by logout, password change and admin reset; tokens carrying an older value are rejected (migration 040)
 - `created_at` (timestamptz)
 - `last_login_at` (timestamptz)
 
@@ -563,7 +591,7 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 
 #### `policy_sets`
 - `id` (uuid, PK)
-- `name` (text)
+- `name` (text) — unique ignoring case (`uq_policy_sets_name_ci`, migration 046, when no duplicates existed)
 - `description` (text)
 - `scope_type` (text) — `TAG|VLAN|HOST_LIST`
 - `scope_tag_id` (uuid, FK → tags.id, nullable)
@@ -571,6 +599,7 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 - `created_by` (uuid, FK → users.id)
 - `created_at` (timestamptz)
 - `source_template_id` (uuid, FK → policy_templates.id, nullable)
+- `last_version_number` (int, default 0) — highest version number ever used, kept by trigger `trg_policy_versions_last_number`, so numbers of deleted versions are not reused (migration 046)
 
 #### `policy_set_hosts`
 - `policy_set_id` (uuid, FK → policy_sets.id)
@@ -596,6 +625,7 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 - `interface_scope_names` (text[], nullable)
 - `interface_scope_roles` (text[], nullable)
 - `is_high_risk` (boolean, default false)
+- `approved_rules_hash` (text, nullable) — SHA-256 of the interface scope and rules at approval (migration 046)
 - `source_template_id` (uuid, FK → policy_templates.id, nullable)
 - `expires_at` (timestamptz, nullable), `expiry_action` (text, default `NOTIFY_ONLY`) — migration 017 (the expiry used at runtime is the one on `deployments`)
 
@@ -606,7 +636,7 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 #### `policy_rules`
 - `id` (uuid, PK)
 - `policy_version_id` (uuid, FK → policy_versions.id)
-- `order_index` (int)
+- `order_index` (int) — unique per version (`uq_policy_rules_version_order`, `DEFERRABLE INITIALLY IMMEDIATE`, migration 046; existing ties were renumbered); rules are read in `order_index, id` order
 - `direction` (text, default `IN`) — `IN|OUT|BOTH|FORWARD` (CHECK since migration 028)
 - `action` (text) — `ALLOW|DENY`
 - `protocol` (text) — `tcp|udp|icmp|any`
@@ -635,7 +665,8 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 - `started_at` (timestamptz, nullable)
 - `finished_at` (timestamptz, nullable)
 - `status` (text) — `SCHEDULED|QUEUED|RUNNING|PAUSED|SUCCEEDED|FAILED|PARTIAL|CANCELLED|EXPIRED`
-- `requires_approval` (boolean, default false) — set for high-risk deployments; a second person must approve
+- `requires_approval` (boolean, default false) — set for high-risk deployments and for targets outside the policy set scope; a second person must approve
+- `approval_reason` (text, nullable) — why approval is required (migration 048)
 - `approved_by` (uuid, FK → users.id, nullable)
 - `approved_at` (timestamptz, nullable)
 - `canary_size` (int, nullable)
@@ -646,6 +677,8 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 - `notes` (text, nullable) — e.g. why a system-created revert deployment exists (migration 026)
 - `revert_of_deployment_id` (uuid, FK → deployments.id, nullable) — set on the deployment created by an expiry REVERT (migration 026)
 - `expiry_outcome` (jsonb, nullable) — result of the expiry action (migration 026)
+- `expiry_started_at`, `expiry_heartbeat_at` (timestamptz, nullable) — claim and lease of a running expiry action, so an interrupted action is resumed (migration 048)
+- `expiring_soon_notified_at` (timestamptz, nullable) — claim of the 24 h warning (migration 048)
 
 #### `deployment_hosts`
 - `deployment_id` (uuid, FK → deployments.id)
@@ -657,7 +690,7 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 - `applied_hash` (text, nullable) — SHA-256 of the compiled policy text (not comparable with a live read)
 - `applied_live_hash` (text, nullable) — `v2:`-prefixed hash of Segmentra's own live rules read back after apply; the drift baseline (migration 025)
 - `expiry_status`, `expiry_message` (text, nullable), `expiry_processed_at` (timestamptz, nullable) — per-host result of the expiry action (migration 026)
-- `rollback_performed` (boolean, default false)
+- `rollback_performed` (boolean, default false) — set from the SSH Direct result when a failed apply was rolled back (immediate rollback succeeded or the lockout revert finished); always false for Ansible runs, whose recap carries no revert signal
 - `persistence_status` (text, nullable) — reboot persistence of this host after the deployment: `persisted|not_persisted|removed|unknown`; NULL = not reported (host failed before that step, or deployed by an older version) (migration 032)
 - `persistence_method` (text, nullable) — `nftables.service|netfilter-persistent|iptables-services|firewalld|ufw` (migration 032)
 - `persistence_message` (text, nullable) — summary plus warnings/notes, e.g. `firewalld_active: …`, `iptables_persistent_missing: …`, `unsupported_distro: …` (migration 032)
@@ -666,8 +699,8 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 #### `deployment_artifacts`
 - `id` (uuid, PK)
 - `deployment_id` (uuid, FK → deployments.id)
-- `bundle_path` (text)
-- `bundle_hash` (text)
+- `bundle_path` (text) — not returned by the artifacts API (`bundle_name` instead)
+- `bundle_hash` (text) — over the manifest and every rule file
 - `manifest` (jsonb)
 - `created_at` (timestamptz)
 
@@ -692,9 +725,10 @@ Migrations live in `packages/db/migrations/` as plain `NNN_description.sql` file
 - `entity_type` (text) — e.g., `DEPLOYMENT`, `POLICY_VERSION`
 - `entity_id` (uuid)
 - `timestamp` (timestamptz)
-- `ip_address` (inet, nullable)
+- `ip_address` (inet, nullable) — source IP of the request (`::ffff:` forms stored as IPv4); NULL for system events
 - `metadata` (jsonb) — Rich metadata for the event
-- `siem_forwarded_at` (timestamptz, nullable) — set when an API process claims the row for SIEM forwarding (see Integrations)
+- `siem_claimed_at` (timestamptz, nullable) — set when the SIEM forwarder claims the row (migration 049); a claim older than 120 s is taken over by the sweep
+- `siem_forwarded_at` (timestamptz, nullable) — set only after at least one collector accepted the message (see Integrations)
 
 **Deployment Audit Metadata Structure**:
 ```json
@@ -750,7 +784,7 @@ CHECK constraints: `auth_method` `KEY` needs `private_key_secret_id`, `PASSWORD`
 - `restored_at` (timestamptz, nullable)
 - `backup_path` (text) — Path to the backup on the host (`/var/backups/segmentra/...`)
 - `log_file_path` (text) — Path to log file on remote server
-- `log_data` (jsonb, nullable) — Parsed log entries and communication flows
+- `log_data` (jsonb, nullable) — aggregated communication flows (at most `SEGMENTRA_SESSION_MAX_FLOWS`), a bounded sample of parsed entries and raw lines, counts (`entryCount`, `flowCount`, `lineCount`), `truncated` and `logWarning`; restore state under `restore`
 - `created_by` (uuid, FK → users.id)
 - `created_at` (timestamptz)
 
@@ -805,6 +839,7 @@ CHECK constraints: `auth_method` `KEY` needs `private_key_secret_id`, `PASSWORD`
 - `auto_apply` (boolean, default false)
 - `interface_scope_type`, `interface_scope_roles[]`, `interface_scope_names[]`
 - `created_by`, `created_at`, `updated_at`
+- `updated_by` (uuid, FK → users.id, nullable) — last editor of the template or its rules (migration 046); the author and last editor are recorded as editors of every version instantiated from the template
 
 #### `policy_template_rules`
 - Mirrors `policy_rules` schema (order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value, log_mode, comment, interface scope overrides)
@@ -859,7 +894,8 @@ CHECK constraints: `auth_method` `KEY` needs `private_key_secret_id`, `PASSWORD`
 - `policy_version_id` (FK), `host_id` (FK)
 - `status` — e.g. `PENDING|DEPLOYING|RUNNING|COLLECTING|COMPLETED|FAILED`
 - `duration_minutes`, `started_at`, `scheduled_end_at`, `completed_at`
-- `backup_path`, `log_file_path`, `raw_log_data` (jsonb)
+- `backup_path`, `log_file_path`, `raw_log_data` (jsonb) — aggregated flows plus a bounded sample of entries and raw lines (see [Firewall Learning](#firewall-learning-traffic-discovery))
+- `restore_retry_at` (timestamptz, nullable) — backoff of failed restores; `rules_hash` (text) — hash of the version's rules at test start (migration 050)
 - `analysis_results` (jsonb) — matchedFlows, unmatchedFlows, unexpectedBlocks, unexpectedAllows, summary
 
 ### Kubernetes
@@ -867,6 +903,7 @@ CHECK constraints: `auth_method` `KEY` needs `private_key_secret_id`, `PASSWORD`
 #### `k8s_clusters`
 - `id`, `name`, `api_server_url`, `auth_type`, `credentials_secret_id`, `ca_cert_secret_id`
 - `default_namespace`, `last_sync_at`, `last_sync_status`, `enabled`
+- `kubeconfig_tls_skip_verify` (boolean, default false) — the kubeconfig disables TLS verification (migration 050)
 
 #### `k8s_workloads`
 - `cluster_id` (FK), `namespace`, `kind`, `name`, `labels` (jsonb), `pod_ips[]`, `service_cluster_ip`, `service_ports` (jsonb)
@@ -915,11 +952,13 @@ CHECK constraints: `auth_method` `KEY` needs `private_key_secret_id`, `PASSWORD`
 - `id`, `profile_id` (FK, cascade), `position`
 - `ssh_credential_id` (FK → ssh_credentials.id, ON DELETE RESTRICT)
 - `ssh_port` (default 22), `cidrs` (text[]), `vlan_ids` (uuid[], no FK; VLANs without a subnet are skipped)
+- `approved_vlan_subnets` (jsonb) — the VLAN subnets resolved when an admin saved the profile; a run is refused while a VLAN's current subnet differs (migration 047)
 
 #### `discovery_runs`
 - `id`, `profile_id` (FK, cascade), `trigger` (`manual|scheduled`), `status` (`RUNNING|SUCCEEDED|FAILED`)
 - `started_at`, `finished_at`, counters `addresses_scanned`, `ssh_open`, `login_ok`, `imported`, `already_present`, `login_failed`
 - `results` (jsonb) — per-address results (addresses with an open SSH port, capped), `error`, `created_by`
+- `heartbeat_at` (timestamptz) — refreshed every 30 s while running; only runs with a stale heartbeat are failed at startup (migration 047)
 - At most one `RUNNING` run per profile (partial unique index)
 
 ### Security Posture Audit (migration 022)
@@ -937,7 +976,7 @@ Segmentra supports two deployment executors, selectable in **Admin → Deploymen
 
 - Runs `infra/ansible-runner/playbooks/apply-firewall.yml` against all target hosts in one playbook run (Ansible's parallel forks)
 - On a failed apply, a `rescue` block restores the host from that run's scoped backup (raw table/chains or native Segmentra policy objects/blocks)
-- Raw nftables/iptables schedule an unattended revert and check reachability; native firewalld/UFW use `apply-manager.yml` with a systemd rollback timer, fresh SSH connection, and strict persistence verification
+- Raw nftables/iptables schedule an unattended revert and check reachability (the revert script deletes itself when it fires and is deleted when it is cancelled); native firewalld/UFW use `apply-manager.yml` with a systemd rollback timer, fresh SSH connection, and strict persistence verification
 - The `CANARY` / `PROGRESSIVE` gates are not applied: all hosts are deployed in the same run
 - Requires the Ansible container (`segmentra-ansible-runner`) and the Docker socket in the API container
 - Uses `become: true` (sudo) for privileged operations; the sudo password (if any) is passed as `ansible_become_password` in a temporary `host_vars` file, passphrase-protected keys are loaded into an `ssh-agent` in the runner (see [security.md](security.md#how-secrets-are-used-when-connecting-to-hosts))
@@ -971,7 +1010,7 @@ The app connects to the Ansible executor container using **Docker's API**, not S
      volumes:
        - segmentra_bundles:/bundles
      ```
-   - The API container writes deployment bundles (inventory, per-host policy files, temporary key files and `host_vars` password files) to `/bundles/<deploymentId>/`; key and password files are deleted when the playbook finishes
+   - The API container writes deployment bundles (inventory, per-host policy files, temporary key files and `host_vars` password files) to `/bundles/<deploymentId>/`; key and password files are written only once the host locks are held and deleted when the playbook finishes (bundle files mode 0600, directories 0700; files left by a crash are removed at the next startup). Logs are per run (`<executor>.<runId>.stdout|stderr.log`)
    - The Ansible runner container reads from the same path.
 
 **Visual Flow:**
@@ -1029,13 +1068,14 @@ This runs the `docker` CLI command from inside the API container, which communic
 
 - Lightweight direct SSH/SCP execution, no Ansible or Docker socket needed
 - Requires `ssh` and `scp` on the API host (plus `sshpass` for password credentials; all included in the API image)
+- Decrypted keys are written to a private directory under the OS temp dir (`segmentra-key-*`) for the duration of the connection, not to the bundle
 - Runs every root step as `sudo sh -c '…'` (passwordless, or with the sudo password on stdin)
 - Runs sequentially (one host at a time) and applies the `CANARY` / `PROGRESSIVE` gates (see [Async Deployment Execution](#async-deployment-execution))
 - **Lockout protection:** before applying, it schedules an automatic revert on the host (via `systemd-run` or `nohup`, default 120 s); if Segmentra cannot reach the host again after the apply, the previous state is restored
 
 **Both executors:**
 - Need an account with full sudo rights (`ALL`), not root
-- Back up only Segmentra's own raw table/chains or native policy objects/marked blocks to `/var/backups/segmentra/` before applying
+- Back up only Segmentra's own raw table/chains or native policy objects/marked blocks to `/var/backups/segmentra/` before applying (the 10 newest backups per kind are kept). The backup is checked (`nft -c`, `iptables-restore --test`) before anything changes; a host whose current Segmentra state cannot be backed up in a loadable form is refused with nothing changed
 - Roll back to that backup on failure
 - Work with nftables, iptables, firewalld, and UFW (see [Generated rules](#generated-firewall-rules) and [native managers](firewall-managers.md))
 - Make the final state survive a reboot with the distribution's own service (see [Reboot persistence](#reboot-persistence))
@@ -1055,13 +1095,14 @@ Firewall Learning is a powerful feature that helps administrators discover the c
 1. **Session Creation**: User selects one or more hosts and specifies a duration (e.g., 60 minutes)
 2. **Backup**: Segmentra backs up its own state (`table inet segmentra`, or the `SEGMENTRA-*` chains and their jumps) to `/var/backups/segmentra/`; rules of other tools are not touched
 3. **Log-Only Policy Deployment**: 
-   - Compiles a log-only firewall policy that logs all traffic but doesn't block anything
+   - Compiles a log-only firewall policy that logs new connections but doesn't block anything
    - The default for unmatched inbound traffic becomes accept (nft `input` chain policy `accept`; iptables `SEGMENTRA-IN` ends with `RETURN`)
-   - Adds logging rules before each action to capture traffic details
-   - Configures rsyslog to write FW-AUDIT logs to custom log file (`/var/log/segmentra-audit-*.log`)
+   - Adds a logging rule for new connections (rate-limited to 100/s, burst 500) before each rule's accept; loopback and established traffic are not logged
+   - On iptables hosts both IPv4 and IPv6 are backed up, switched to log-only and restored
+   - Configures rsyslog to write FW-AUDIT kernel messages to a custom log file (`/var/log/segmentra-audit-*.log`, mode 0600)
 4. **Traffic Collection**: System collects traffic logs for the specified duration
 5. **Automatic Restore**: Background scheduler automatically restores original firewall rules when duration expires
-6. **Log Retrieval & Parsing**: System retrieves log file, parses entries, and groups into communication flows
+6. **Log Retrieval & Parsing**: System retrieves the log file (capped, see Limitations), parses it as a stream and groups entries into communication flows; the log file is removed from the host after collection. Once the host's rules are restored the session closes even if log collection fails (the problem is stored as `logWarning`)
 7. **Results Display**: User can view parsed communication flows showing:
    - Direction (IN/OUT)
    - Source and destination IPs
@@ -1074,26 +1115,28 @@ Firewall Learning is a powerful feature that helps administrators discover the c
 
 - **Compiler Enhancement**: `packages/compiler/src/compile.ts` supports `logOnlyMode` parameter
   - When enabled, unmatched traffic is accepted instead of dropped
-  - Adds logging rules before each action
-  - Includes catch-all logging rules for all remaining traffic
+  - Each log rule is `<match> ct state new limit … log … accept` followed by `<match> accept`, so a packet over the rate limit is still attributed to its rule (iptables: `--ctstate NEW -m limit`)
+  - Ends with a rate-limited catch-all log rule for new connections that matched no rule
+  - Marks the ruleset as log-only with a compiler-controlled marker (an empty nft chain `log_only_mode`, an iptables no-op rule with comment `segmentra:log_only_mode`)
 - **Executor Functions**: `packages/executor/src/audit-ssh.ts` provides:
   - `startAuditSession()` - Backs up rules and configures logging
   - `deployLogOnlyPolicy()` - Deploys log-only firewall policy
   - `restoreAuditSession()` - Restores original rules from backup
-  - `retrieveAuditLogs()` - Copies log file from remote server
-- **Log Parser**: `apps/api/src/services/log-parser.ts` parses firewall logs:
-  - Supports both nftables and iptables log formats
+  - `retrieveAuditLogs()` - Copies the log file from the remote server, at most `maxBytes` (default 50 MB, whole lines; the result has `truncated`), without reading it into memory
+  - `cleanupAuditSessionArtifacts()` - Removes the session's rsyslog drop-in and policy file without restoring rules (used when a deployment replaced the session rules)
+- **Log Parser**: `apps/api/src/services/log-parser.ts` parses firewall logs as a stream (`aggregateFirewallLogFile`):
+  - Supports both nftables and iptables log formats; accepts only kernel-format lines (timestamp, optional `<host> kernel:` / `[uptime]`, `IN=`/`OUT=` and `SRC=`/`DST=` required)
   - Extracts IP addresses, ports, protocols, directions
-  - Groups entries into communication flows with counts
+  - Groups entries into communication flows with counts while reading; stores at most `SEGMENTRA_SESSION_MAX_FLOWS` flows (default 20000), `SEGMENTRA_SESSION_MAX_ENTRIES` sample entries (default 500) and 50 sample raw lines, and reads at most `SEGMENTRA_SESSION_LOG_MAX_BYTES` (default 50 MB)
 - **Scheduler**: `apps/api/src/services/audit-scheduler.ts` processes expired sessions:
   - Runs every minute to check for sessions that need restoration
   - Automatically restores rules, retrieves logs, and parses results
+  - A failed restore is retried with backoff (policy tests: 2, 4, 8 … up to 60 minutes); `AUDIT_RESTORE_FAILED` is notified at the 3rd failure and every 10th after. Automatic restores, restore failures and interrupted-start recovery are audited with a system actor (`FIREWALL_LEARNING_AUTO_RESTORE`, `FIREWALL_LEARNING_RESTORE_FAILED`, `FIREWALL_LEARNING_INTERRUPTED_RECOVERY`, and the `POLICY_TEST_*` equivalents)
 - **Database**: `firewall_audit_sessions` table stores session state and parsed log data
 
 #### Logging Configuration
 
-- **nftables**: Configures rsyslog to capture kernel messages with "FW-AUDIT" prefix
-- **iptables**: Configures rsyslog to capture LOG target messages with "FW-AUDIT" prefix
+- **nftables / iptables**: an rsyslog RainerScript drop-in writes messages of facility `kern` that contain "FW-AUDIT" to the session log; a message sent with `logger` from user space does not match. The rsyslog self-test writes to its own `<log>.selftest` file
 - Logs are written to `/var/log/segmentra-audit-<hostname>-<timestamp>.log` on remote servers
 - rsyslog configuration is automatically cleaned up during restore
 - rsyslog is reloaded through systemctl / service / rc-service, or restarted directly where there is no service manager; a self-test checks that the drop-in is active, and otherwise the session's FW-AUDIT lines are collected from `journalctl -k` or the kernel log files (`kern.log`, `messages`, `syslog`) from the position recorded at session start
@@ -1120,8 +1163,10 @@ Firewall Learning is a powerful feature that helps administrators discover the c
 #### Limitations
 
 - Requires SSH access and full sudo rights (with or without a sudo password) on target hosts
-- Log file size depends on traffic volume (may be large for busy servers)
-- Log parsing may be slow for very large log files
+- Log file size depends on traffic volume; at most `SEGMENTRA_SESSION_LOG_MAX_BYTES` (default 50 MB) is downloaded and parsed, and the session records `truncated` when the log was capped
+- Log-only sampling is limited to 100 new connections per second per rule
+- At most `SEGMENTRA_LEARNING_MAX_HOSTS` (default 50) hosts per learning start
+- Session lists return only a summary; entries and flows are read page by page from the detail and logs endpoints
 - rsyslog configuration changes require sudo access
 - Background processes for log capture may not persist across system reboots (logs are written directly to file)
 
@@ -1137,13 +1182,13 @@ Segmentra provides **agentless drift detection** by comparing current firewall r
    - nftables: `table inet segmentra`
    - iptables: the `SEGMENTRA-IN` / `SEGMENTRA-OUT` chains (and `SEGMENTRA-FWD` when present) plus their jumps from `INPUT` / `OUTPUT` / `FORWARD`
 
-   Rules of Docker, Kubernetes, fail2ban and other tools are not part of the hash.
+   Rules of Docker, Kubernetes, fail2ban and other tools are not part of the hash. On iptables the read also reports `jumpPosition` (the position of Segmentra's jump in `INPUT`) and `bypassRules`: ACCEPT rules of other tools ahead of the jump in `INPUT` or `FORWARD` (loopback and established-only ACCEPTs excluded).
 
 3. **Normalization & Hashing**: The rules are normalized and hashed with SHA-256; the hash is prefixed with `v2:`.
 
 4. **Comparison** with `applied_live_hash` of the last successful deployment:
    - **Compliant**: hashes match
-   - **Drifted**: hashes differ, or Segmentra's table/chain or its jump is missing
+   - **Drifted**: hashes differ, or Segmentra's table/chain or its jump is missing; also when `bypassRules` is not empty (`reason: 'bypass_possible'`, the rules listed), even though Segmentra's own chains are unchanged
    - **Unknown**: no successful deployment, the baseline was recorded by an older version (no `v2:` prefix; redeploy once), or the expiry `REMOVE` action removed the rules
    - **Error**: rules could not be read (SSH failure, sudo, etc.)
 
@@ -1208,7 +1253,7 @@ When a policy version is submitted for approval, the system automatically evalua
    - Indicates a change that affects all network interfaces across many systems
 
 2. **Very Broad Source Ranges to Sensitive Ports**:
-   - Rules with `sourceType = 'CIDR'` and very broad CIDRs (0.0.0.0/0, /0-/8) that ALLOW access to sensitive ports:
+   - Rules with `sourceType = 'CIDR'` and very broad CIDRs that ALLOW access to sensitive ports. CIDRs are parsed and normalised; a source list counts as very broad when it covers, in total, at least a /8 (IPv4) or a /16 (IPv6), so two /9 halves count like 0.0.0.0/0. Non-canonical prefixes such as `/000` are refused by rule validation:
      - SSH (22)
      - PostgreSQL (5432)
      - MySQL (3306)
@@ -1375,7 +1420,8 @@ Inventory → **Discovery** (`/api/discovery/*`, `services/discovery.ts`, migrat
 - Limits: IPv4 only, each network at most /20 (4096 addresses), at most 8192 addresses per run; checked when saving and again at run time
 - A run TCP-probes the SSH port, logs in with the target set's credential, collects read-only facts (hostname, OS, firewall tool) and imports hosts that are not yet in inventory (matched by management IP); existing hosts are left untouched
 - An imported host gets the profile's tag and, unless scope resolution already picks the same credential, an explicit assignment of the credential that logged in (`hosts.ssh_credential_id`). Credentials added inline in the UI are stored with scope `NONE` (unless made global)
-- Each run stores counters and per-address results (`discovery_runs`); at most one run per profile is `RUNNING`. The scheduler runs every minute; runs interrupted by an API restart are marked `FAILED` at startup
+- Saving a profile stores the subnets its VLAN targets resolve to (`discovery_targets.approved_vlan_subnets`). A run is refused (`409 discovery_targets_changed` for a manual run, `FAILED` for a scheduled one, audited as `DISCOVERY_RUN_REFUSED` / `DISCOVERY_RUN_FAILED`) while a VLAN's current subnet differs from that snapshot, until an admin saves the profile again. Changing the subnet of a scanned VLAN needs `admin`; deleting it is refused
+- Each run stores counters and per-address results (`discovery_runs`); at most one run per profile is `RUNNING`. The scheduler runs every minute; a running run refreshes `heartbeat_at` every 30 s, and only runs whose heartbeat is older than 120 s are marked `FAILED` (at startup and by the scheduler, which also fails runs still `RUNNING` after 6 hours)
 - A credential used by a target set cannot be deleted (`409`)
 
 ### Scheduled Deployments
@@ -1386,7 +1432,8 @@ Deployments can be scheduled for future execution, useful for maintenance window
 
 - **Simple Scheduling**: Specify `scheduledAt` when creating a deployment; it is created with status `SCHEDULED`
 - **Automatic Start**: A background job runs every minute and starts deployments whose `scheduled_at <= now()` (up to 10 per run, each claimed atomically)
-- **Approval First**: A high-risk deployment (`requires_approval`) is only started once it has been approved
+- **Approval First**: A deployment with `requires_approval` (high risk, or targets outside the policy set scope, re-checked when the run starts) is only started once it has been approved
+- **Lateness and creator checks**: a run more than `SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES` (default 60, `0` = no limit) after its `scheduled_at`, or whose creator is inactive or deleted, fails with an audit event and a `DEPLOYMENT_FAILED` notification
 - **Manual Start Still Possible**: `POST /deployments/:id/start` starts a scheduled deployment early
 - **No Calendar Logic**: Simple "tonight at 02:00" style scheduling, no recurrence
 
@@ -1394,14 +1441,14 @@ Deployments can be scheduled for future execution, useful for maintenance window
 
 - **UI**: Use datetime picker in deployment creation form
 - **API**: Include `scheduledAt: "2026-01-10T02:00:00Z"` in deployment creation payload
-- **Format**: ISO 8601 datetime string
+- **Format**: ISO 8601 datetime string with a timezone offset (`Z` or `+02:00`); a time more than 60 s in the past is refused (`400 scheduled_at_in_past`)
 - **Starting**: Automatic at the scheduled time; or call `POST /deployments/:id/start` earlier
 
 #### Implementation
 
 - **Database**: `deployments.scheduled_at` field (added in migration 007)
 - **Background Job**: Runs every minute in `apps/api/src/index.ts`
-- **Processing**: `processScheduledDeployments()` in `apps/api/src/routes/deployments.ts` claims each due deployment and runs it; a start error marks the deployment `FAILED`
+- **Processing**: `processScheduledDeployments()` in `apps/api/src/routes/deployments.ts` claims each due deployment and runs it (primary instance only); a start error marks the deployment `FAILED`. Scheduler runs are audited as `DEPLOYMENT_STARTED` with a system actor
 
 #### Example
 
@@ -1506,7 +1553,9 @@ Reusable policy blueprints that accelerate policy creation.
 
 - **Template Rules**: Mirror policy_rules schema exactly — same fields, same validation
 - **Instantiation**: Creates real policy_set + policy_version + policy_rules in DRAFT status
-- **Auto-Apply**: When enabled, creates a DRAFT policy set (once per template and tag) when hosts gain the template's target tag, whether by manual tagging, CSV import, tag rules or discovery
+- **Auto-Apply**: When enabled, creates a DRAFT policy set (once per template and tag) when hosts gain the template's target tag, whether by manual tagging, CSV import, tag rules or discovery. The version is attributed to the user whose change triggered it; a system trigger (tag rules, discovery) stores `created_by` NULL and a system audit actor. A taken name gets a free suffix (" (2)")
+- **Editors**: the template's author and last editor (`policy_templates.updated_by`) are recorded as editors of the instantiated version, so they cannot approve it
+- **Order**: tied template order indexes are renumbered on instantiation; template rule changes are audited (`TEMPLATE_RULE_CREATE`, `TEMPLATE_RULE_UPDATE`, `TEMPLATE_RULE_DELETE`)
 - **Compiler Unchanged**: Templates produce standard policy objects, so the compiler needs zero changes
 
 ### Visual Topology Design
@@ -1516,7 +1565,7 @@ A network topology canvas for designing policies visually.
 - **Nodes**: Represent tags, VLANs, or CIDR groups
 - **Edges**: Represent allowed or denied flows (protocol, ports, direction)
 - **Auto-Discovery**: Builds initial topology from existing inventory (tags with hosts, VLANs with hosts) and deployed policies
-- **Policy Generation**: Decomposes visual flows into policy sets with bidirectional rules — a connection between TAG-A and TAG-B on port 443 produces OUT rules on TAG-A and IN rules on TAG-B
+- **Policy Generation**: turns the view into one `HOST_LIST` policy set with a DRAFT version; the managed hosts behind the flow endpoints are attached to the set (CIDR endpoints are external and never attached). Generated rules go through the normal rule validation, comments are sanitised and ports normalised; the generating user is recorded as editor. All rules live in one policy set, so every attached host receives every rule
 
 ### Policy Auto-Recommendations
 
@@ -1543,13 +1592,13 @@ Adapter-based integration system for external security tools.
 
 | Type | Purpose |
 |------|---------|
-| SIEM | Forward audit events via syslog; **Test** sends a real syslog message |
+| SIEM | Forward audit events via syslog; **Test** sends a real syslog message. The destination host is checked like webhook destinations (on save and at send time) |
 | SOAR | Configuration only (placeholder) |
 | Vulnerability DB | Configuration only (placeholder); `host_vulnerabilities` is not populated by a real scanner sync |
-| Threat Intelligence | AbuseIPDB: **Sync** fetches the blocklist into `threat_intel_entries` with confidence and expiry |
+| Threat Intelligence | AbuseIPDB: **Sync** fetches the blocklist into `threat_intel_entries` with confidence and expiry (`confidenceMinimum` 25–100, `maxResults` 1–10000, `expiryDays` 1–365, checked on save and on sync) |
 
 - **Implemented today**: only the AbuseIPDB threat-intel sync and SIEM syslog forwarding do real work; other types/providers store configuration and return placeholder results on sync
-- **SIEM scope**: every `audit_events` row is forwarded exactly once, however it was inserted. An `AFTER INSERT` trigger (migration 031) runs `pg_notify('segmentra_audit', id)`; `services/siem-audit-listener.ts` LISTENs on a dedicated connection (reconnects with backoff), claims the row via `audit_events.siem_forwarded_at` (so multiple API replicas don't duplicate) and sends it through `services/siem-forwarder.ts`. A sweep forwards unclaimed events of the last 60 minutes at startup, after reconnects and every minute. Do not call `forwardAuditToSiem` for audit events yourself
+- **SIEM scope**: every `audit_events` row is forwarded at least once, however it was inserted. An `AFTER INSERT` trigger (migration 031) runs `pg_notify('segmentra_audit', id)`; `services/siem-audit-listener.ts` (run by the primary instance) LISTENs on a dedicated connection (reconnects with backoff), claims the row via `audit_events.siem_claimed_at`, sends it through `services/siem-forwarder.ts` and sets `siem_forwarded_at` only after at least one collector accepted it; a failed send releases the claim. A sweep forwards unsent events of the last 60 minutes at startup, after reconnects and every minute, and takes over claims older than 120 s. A crash between send and bookkeeping can therefore cause a duplicate, which receivers can drop by the `eventId` SD parameter. The RFC 5424 TIMESTAMP is the event's `audit_events.timestamp`; `eventId` and `sourceIp` follow the first four SD parameters; control characters in SD values and MSG are written as `#ooo` (octal), and long values carry a `...(truncated)` marker. Do not call `forwardAuditToSiem` for audit events yourself
 - **Secrets**: API keys and tokens live in the integration's `config` and are masked in API responses
 - **Event Trail**: sync/test operations are logged in `integration_events`
 
@@ -1576,8 +1625,8 @@ Structured pre-enforcement testing that validates a policy against real traffic 
 #### Technical Reuse
 
 - Compiler: `compileHostPolicy()` with `logOnlyMode: true`
-- Executor: `deployLogOnlyPolicy()`, `restoreAuditSession()`, `retrieveAuditLogs()` from audit-ssh.ts
-- Log Parser: `parseFirewallLogs()`, `groupCommunicationFlows()`
+- Executor: `deployLogOnlyPolicy()`, `restoreAuditSession()`, `retrieveAuditLogs()`, `cleanupAuditSessionArtifacts()` from audit-ssh.ts
+- Log Parser: `aggregateFirewallLogFile()` (stream parse into flows plus a bounded sample, same caps as learning sessions)
 - Background Job: Expired test sessions auto-stopped every 1 minute
 
 ### Docker Swarm and Docker-published ports
@@ -1600,6 +1649,8 @@ Current state (see also [kubernetes.md](kubernetes.md)):
 - **Clusters**: cluster records (API server URL, auth type, CNI, namespace) with credentials stored encrypted in `secret_store` (types `K8S_CREDENTIALS`, `TLS_CA_CERT`, AES-256-GCM like SSH/LDAP secrets; never returned by the API). A kubeconfig is parsed in memory per call; file paths, exec plugins and auth providers are refused. API server addresses in the link-local/cloud-metadata ranges are blocked. **Test connection** checks the credentials; workload **Sync** (discovery) is not implemented (`501`). Workloads are registered by hand
 - **Tag mapping**: workloads (namespace, kind, name, pod labels) are registered with `POST /k8s/clusters/:id/workloads` and mapped to Segmentra tags (`POST /k8s/workloads/:id/map-tag`). A TAG rule source yields `ipBlock` peers for the tag's hosts plus `namespaceSelector` + `podSelector` peers for its workloads
 - **Generate NetworkPolicy**: `POST /k8s/clusters/:id/deploy-policy` translates an `APPROVED`/`DEPLOYED` policy version into an **Ingress-only** NetworkPolicy manifest (`ipBlock` sources, ports); OUT, FORWARD, ICMP and other rules that cannot be expressed are skipped with warnings; an inbound DENY before an overlapping ALLOW is applied as `ipBlock.except` or refused with `422 deny_not_expressible` (never widened), and an empty result needs `allowDenyAll: true`. The manifest (labelled `app.kubernetes.io/managed-by: segmentra`) is stored in `k8s_network_policies` with its warnings. `POST /k8s/clusters/:id/network-policies/:npId/apply` (server-side apply, optional dry run), `/check` (drift: `IN_SYNC` / `DRIFTED` / `MISSING`) and `/remove` act on the cluster; rows move through `GENERATED`, `APPLIED`, `FAILED`, `REMOVED` and `SUPERSEDED` (older rows of the same name once a newer one is applied). Apply and remove refuse to touch a same-named policy that lacks the managed-by label
+- **Concurrency and recovery**: apply and remove of one cluster/namespace/name are serialised with an advisory lock; delete sends UID and resourceVersion preconditions. An apply whose response was lost is reconciled by reading the live object back. Remove works on the `APPLIED` record, or on a `FAILED` record whose live object's `segmentra.io/record-id` annotation names it
+- **kubeconfig clusters**: the stored server URL and TLS mode follow the kubeconfig; a kubeconfig with `insecure-skip-tls-verify` is shown as not verified (`effective_tls_skip_verify`), and a mismatch found on use is corrected and audited (`K8S_CLUSTER_CONNECTION_SYNC`)
 
 ### OT/IoT Microsegmentation
 
@@ -1640,9 +1691,10 @@ Optional time-limited deployments that automatically expire after a specified da
 #### How It Works
 
 1. When creating a deployment, optionally set **Expires At** and **On Expiry** action (`expiresAt`, `expiryAction`)
-2. A background job (`services/deployment-expiry.ts`) runs every minute; each expired deployment is claimed atomically (`expired = false → true`) so it is processed once
-3. The deployment's status becomes `EXPIRED`, the chosen action runs as "system" (no actor in the audit log), the result is stored in `deployments.expiry_outcome` (per host in `deployment_hosts.expiry_*`), and a `POLICY_EXPIRED` notification and audit event are written
-4. A 24-hour warning notification (`POLICY_EXPIRING_SOON`) is sent before expiry (once per deployment)
+2. A background job (`services/deployment-expiry.ts`, primary instance only) runs every minute; each expired deployment is claimed atomically (`expired = false → true`, `expiry_started_at` and a heartbeat set) so it is processed once
+3. The chosen action runs as "system" (no actor in the audit log). When it finishes, the deployment's status becomes `EXPIRED`, the result is stored in `deployments.expiry_outcome` (per host in `deployment_hosts.expiry_*`), and the audit event and the `POLICY_EXPIRED` notification are written, in that order
+4. An action interrupted by an API restart is resumed at startup (`recoverInterruptedExpiries`), and a claim whose lease ran out is resumed by a later tick. `REMOVE` skips hosts already `REMOVED` or `SKIPPED`; `REVERT` reuses a revert deployment it already created
+5. A 24-hour warning notification (`POLICY_EXPIRING_SOON`) is sent before expiry (once per deployment, claimed through `deployments.expiring_soon_notified_at`)
 
 #### Expiry Actions
 
@@ -1650,9 +1702,9 @@ Optional time-limited deployments that automatically expire after a specified da
 |--------|----------|
 | **Notify Only** (`NOTIFY_ONLY`) | Notification only; the rules stay active on the hosts. |
 | **Remove** (`REMOVE`) | Over SSH, removes Segmentra's `table inet segmentra` or `SEGMENTRA-*` chains (and jumps) from every host that still runs this deployment's policy; other tools' rules are untouched. Hosts are then unmanaged (drift status `unknown`). |
-| **Revert** (`REVERT`) | Creates and starts a new system deployment (`revert_of_deployment_id`) of the previous successfully deployed version of the same policy set, to the hosts that ran it. No new approval is needed, but that version must still be `APPROVED` or `DEPLOYED`. |
+| **Revert** (`REVERT`) | Creates and starts a new system deployment (`revert_of_deployment_id`) of the version that was applied on the hosts before the expiring one (the latest host row `SUCCEEDED` and not removed by an expiry, whatever the status of its deployment, e.g. `EXPIRED` or `CANCELLED`), to the hosts that ran it. No new approval is needed, but that version must still be `APPROVED` or `DEPLOYED`. |
 
-Failed REMOVE/REVERT actions are recorded and notified but not retried automatically.
+Failed REMOVE/REVERT actions are recorded and notified but not retried automatically; an expired deployment cannot be retried with `retry-failed`.
 
 #### Use Cases
 
@@ -1686,17 +1738,19 @@ Multi-channel alerting for security events and operational changes.
 | `POLICY_EXPIRING_SOON` | Deployment within 24 hours of expiry |
 | `POLICY_EXPIRED` | Deployment has expired |
 | `EXCESSIVE_RULES_DETECTED` | Security audit found critical/high findings |
-| `AUDIT_RESTORE_FAILED` | A Firewall Learning session could not restore the host's rules |
+| `AUDIT_RESTORE_FAILED` | A Firewall Learning session or policy test could not restore the host's rules (`body.kind`: `learning` or `policy_test`; sent at the 3rd failed attempt and every 10th after) |
+| `FIREWALL_SESSION_STARTED` | A Firewall Learning session or policy test put hosts into log-only mode (with the host count) |
 
 `COMPLIANCE_DRIFT` can be subscribed to, but no code currently emits it (compliance checks are on demand and do not notify).
 
 #### Design
 
 - **Fire-and-forget**: Notification failures never block core operations (logged but not thrown)
+- **Delivery**: the channels of one event are sent in parallel, each with a 25 s deadline and one retry after 2 s for timeouts, network errors, HTTP 429 and 5xx
 - **Outbound URL checks**: webhook/Slack URLs that resolve to loopback, link-local or cloud metadata addresses are refused unless `SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true`
-- **Deduplication**: Expiry warnings are sent once per 24-hour period per deployment
-- **Full log**: Every notification attempt is recorded in `notification_log` with status tracking
-- **Rule filters**: `notification_rules.filter` is stored but not applied; a subscribed channel receives every event of that type
+- **Deduplication**: Expiry warnings are sent once per deployment
+- **Full log**: Every notification attempt is recorded in `notification_log` with status tracking; `notification_log`, `integration_events` and `security_audit_results` (except the newest scan) older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (default 180) are deleted by a daily job
+- **Rule filters**: `notification_rules.filter` is applied: a JSON object whose keys name fields of the event body (dotted paths reach nested objects); every key must match, an array value matches any element, a missing field never matches. An empty filter matches every event of the rule's type
 
 ### Security Posture Audit
 
@@ -1717,7 +1771,7 @@ On-demand scanning of all deployed policies for excessive permissions and compli
 
 #### Auto-Notification
 
-Scans run on demand (`POST /security-audit/scan`, `operator`/`admin`); each result is stored in `security_audit_results` and the latest one is shown to all roles. When the scan finds critical or high severity findings, it sends an `EXCESSIVE_RULES_DETECTED` notification to all subscribed channels.
+Scans run on demand (`POST /security-audit/scan`, `operator`/`admin`; `GET /security-audit/scan` only returns the latest result); each result is stored in `security_audit_results` and the latest one is shown to all roles. When the scan finds critical or high severity findings, it sends an `EXCESSIVE_RULES_DETECTED` notification to all subscribed channels.
 
 ### Role-Based Access Control (RBAC)
 
@@ -1729,8 +1783,8 @@ Segmentra enforces role-based access control at both the API level (backend) and
 |------|-------------|
 | **viewer** | Read-only access to inventory, policies, deployments, troubleshooting lookups, IoT, Kubernetes, security audit results and the audit log. Cannot create, modify or deploy anything. |
 | **operator** | Operational access: manage inventory, tags, tag rules and policies, run deployments, run discovery profiles, troubleshooting tools, Firewall Learning, policy tests, compliance/readiness checks, and manage IoT assets. |
-| **approver** | Read access plus approve/reject policy versions and high-risk deployments, and run policy tests (Policy Impact Analysis). Cannot create policies, manage inventory or run deployments. |
-| **admin** | Everything, including users, LDAP, SSH credentials and host credential assignment, discovery profiles, integrations, notifications, Kubernetes clusters, flow collectors, enforcement points and system settings. |
+| **approver** | Read access plus approve/reject policy versions and deployments that need approval, render per-host rulesets, and run policy tests (Policy Impact Analysis). Cannot create policies, manage inventory or run deployments. A policy test replaces a host's enforced Segmentra rules with log-only rules for its duration (up to 1440 minutes), and can use a version that is not yet approved, so the approver role is not read-only on hosts. |
+| **admin** | Everything, including users, LDAP, SSH credentials and host credential assignment, discovery profiles, integrations, notifications, Kubernetes clusters, flow collectors, enforcement points and system settings. Admin-only inventory fields: management IP, Swarm cluster/role/address, the management VLAN, subnets of VLANs scanned by discovery, and tags/VLANs an SSH credential is scoped to. |
 
 Users can hold several roles; permissions add up.
 
@@ -1743,7 +1797,7 @@ The API (`requireRole` calls) is authoritative; the UI hides what a role cannot 
 | **View** dashboard, inventory, policies, deployments, templates | Yes | Yes | Yes | Yes |
 | **View** troubleshoot lookups, IoT, K8s, topology (API), discovery profiles/runs | Yes | Yes | Yes | Yes |
 | **View** security audit results and the audit log | Yes | Yes | Yes | Yes |
-| **View** flow collectors | Yes | Yes | - | Yes |
+| **View** flow collectors | Yes | Yes | Yes | Yes |
 | **View** pending approvals (Approvals page) | - | - | Yes | Yes |
 | **Create/edit** hosts, tags, VLANs, interfaces, tag rules | - | Yes | - | Yes |
 | **Assign** an SSH credential to a host (`sshCredentialId`) | - | - | - | Yes |
@@ -1752,15 +1806,15 @@ The API (`requireRole` calls) is authoritative; the UI hides what a role cannot 
 | **Create/edit** policy sets, versions, rules, templates, topology views | - | Yes | - | Yes |
 | **Submit** policy versions for approval | - | Yes | - | Yes |
 | **Approve/reject** policy versions (not your own) | - | - | Yes | Yes |
-| **Render** per-host ruleset preview | - | Yes | - | Yes |
+| **Render** per-host ruleset preview | - | Yes | Yes | Yes |
 | **Create/start/pause/resume/stop/retry** deployments | - | Yes | - | Yes |
-| **Approve** high-risk deployments (not your own) | - | - | Yes | Yes |
+| **Approve** deployments that need approval (high risk, or targets outside the policy set scope; not your own) | - | - | Yes | Yes |
 | **Check** compliance (drift) and host readiness | - | Yes | - | Yes |
 | **Run** Firewall Learning and communication simulation | - | Yes | - | Yes |
 | **Run** policy tests (Policy Impact Analysis) | - | Yes | Yes | Yes |
 | **Generate/apply** policy recommendations | - | Yes | - | Yes |
 | **Manage** IoT assets and gateway assignments | - | Yes | - | Yes |
-| **Sync** K8s clusters, map workloads, generate NetworkPolicy | - | Yes | - | Yes |
+| **Sync** K8s clusters, map workloads, generate/apply/check/remove NetworkPolicy | - | Yes | - | Yes |
 | **Record** ACLs on enforcement points | - | Yes | - | Yes |
 | **Run** security audit scans | - | Yes | - | Yes |
 | **Manage** K8s clusters, flow collectors, enforcement points | - | - | - | Yes |
@@ -1775,8 +1829,8 @@ The API (`requireRole` calls) is authoritative; the UI hides what a role cannot 
 
 - **API Level**: Routes use `requireAuth` (JWT validation) and `requireRole(...)` (on the route or the whole router). Unauthorized requests return 401 (no or invalid token) or 403 (insufficient role). Exceptions: `/health`, `/auth/login`, `/auth/logout` and `/admin/bootstrap` need no token; `/dashboard/stats` and `/auth/me` need only a valid token.
 - **UI Level**: The sidebar navigation hides links the user cannot access. Route-level `RequireRole` components block direct URL access and show an "Access Denied" message.
-- **Authentication**: JWT tokens (HS256, 12 h) are stored in browser localStorage (`segmentra_token`) and sent as `Authorization: Bearer <token>`. They contain `sub` (username) and `roles`, but `requireAuth` re-reads the user's roles and `is_active` from the database on every request: role changes apply immediately and a deactivated user is rejected while deactivated. Changing or resetting a password does not revoke existing tokens (they stay valid until they expire).
-- **Separation of Duties**: Nobody (admins included) can approve a policy version they created, edited or submitted, or a high-risk deployment they created.
+- **Authentication**: JWT tokens (HS256; 12 h for local users, `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` for directory users, default 60 minutes) are stored in browser localStorage (`segmentra_token`) and sent as `Authorization: Bearer <token>`. They contain `sub` (username) and `roles`, but `requireAuth` re-reads the user's roles and `is_active` from the database on every request: role changes apply immediately and a deactivated user is rejected while deactivated. Tokens carry the user's `token_version`; logout, a password change and an admin password reset bump it, which revokes all of the user's existing tokens (change-password returns a fresh token for the current session). Directory group membership and account state are only checked at login, so a user removed in the directory keeps access until the token expires: deactivate leavers in Segmentra too.
+- **Separation of Duties**: Nobody (admins included) can approve a policy version they created, edited or submitted, or a deployment they created that needs approval. Admins are outside this control in practice: an admin can create a second account with the approver role, or reset another approver's password, and approve with it (both leave `USER_CREATE` / `USER_PASSWORD_RESET` audit events). Operators can start Firewall Learning (log-only rules for up to 1440 minutes) and remove a previous backend's rules without approval.
 
 #### Local Users vs LDAP Users
 
@@ -1863,9 +1917,10 @@ web-04 ansible_host=... segmentra_policy_file=/bundles/xxx/host_rules/web-04.nft
 
 Segmentra only manages its own objects, so rules of Docker, Kubernetes, fail2ban or admins are left alone:
 
-- **nftables**: one table, `table inet segmentra` (IPv4 + IPv6). Each apply deletes and recreates only that table. Chains: `input` (policy `drop`; loopback, established/related, the management SSH baseline and the policy rules accept), `output` (policy `accept`) and, only when the host has `FORWARD` rules or protected devices, `forward` (policy `accept`, traffic to protected devices is dropped unless a rule allows it). A drop in Segmentra's table is final; an accept does not override drops in other tables.
+- **nftables**: one table, `table inet segmentra` (IPv4 + IPv6). Each apply deletes and recreates only that table. Chains: `input` (policy `drop`; loopback, established/related, the management SSH baseline and the policy rules accept), `output` (policy `accept`; loopback and established/related are accepted first, so OUT rules filter only new connections) and, only when the host has `FORWARD` rules or protected devices, `forward` (policy `accept`, traffic to protected devices is dropped unless a rule allows it). A drop in Segmentra's table is final; an accept does not override drops in other tables.
 - **iptables**: an `iptables-restore --noflush` fragment that replaces only the chains `SEGMENTRA-IN`, `SEGMENTRA-OUT` and (when forwarding is filtered) `SEGMENTRA-FWD`; the executor inserts jumps at the top of `INPUT`, `OUTPUT` and `FORWARD`. "Allow" in these chains is `RETURN` (back to the built-in chain, so later rules of other tools still apply); only Segmentra's final `DROP` in `SEGMENTRA-IN` (and drops to protected devices in `SEGMENTRA-FWD`) is terminal. `SEGMENTRA-OUT` and `SEGMENTRA-FWD` end with `RETURN`. Built-in chain policies are not changed. IPv6 uses a separate `ip6tables` fragment.
-- **Baseline**: loopback, established/related and SSH to the host's port from the management VLAN subnet (from anywhere if no management VLAN is set) are always allowed before policy rules.
+- **Baseline**: loopback, established/related and SSH to the host's port from the management VLAN subnet (from anywhere if no management VLAN is set) are always allowed before policy rules, and on IPv6 also DHCPv6 client replies (`fe80::/10` udp 547 → 546) and neighbour discovery. In the output chain (`SEGMENTRA-OUT` on iptables) loopback and established/related come first as well.
+- **Order and stable text**: rules are ordered by `orderIndex`, then rule id; set elements, protected destinations and Swarm peers are sorted, and Docker-published-port rules use one `ct original proto-dst` rule per port or range. `$` is removed from rule comments.
 - **Backups/restores** (rollback, lockout auto-revert, Firewall Learning, policy tests, `scripts/restore-previous-policy.sh`) cover only this table / these chains and jumps. Hosts last deployed by an older version that replaced the whole iptables `filter` table are restored that way once; redeploying moves them to the chain design.
 
 ### Reboot persistence
@@ -1881,6 +1936,7 @@ Deployments load rules into the running kernel only; persistence uses the **dist
 
 - The nft file is `nft -s list table inet segmentra` behind `add table inet segmentra` + `delete table inet segmentra`, so it can be loaded at boot or repeatedly. A missing `nftables.conf` is created with only a shebang and the include (no `flush ruleset`).
 - The iptables merge replaces only `:SEGMENTRA-IN/OUT/FWD` declarations, `-A SEGMENTRA-*` rules and the `-A INPUT/OUTPUT/FORWARD -j SEGMENTRA-*` jumps in the `*filter` section (jumps first in their chains); every other line stays byte-identical. Docker/Kubernetes chains are never written by Segmentra.
+- A boot file is validated before it is written (`nft -c -f`, `iptables-restore --test`); one that does not load is never written, and persistence then reports `not_persisted` with the warning `boot_file_invalid`. A previous Segmentra nft boot file that does not load is removed with its include line (`boot_file_removed`), so `nftables.conf` still loads at boot.
 - Services are only enabled, never started/restarted. Packages are never installed and firewalld is never disabled: missing pieces are reported as warnings (`firewalld_active`, `no_nftables_service`, `iptables_persistent_missing`, `iptables_services_missing`, `unsupported_distro`).
 - **When:** SSH Direct persists after the reachability check and the cancelled auto-revert (the final state); the auto-revert, the apply-failure rollback, Firewall Learning / policy-test restores and `scripts/restore-previous-policy.sh` re-sync it to the restored state; expiry REMOVE removes it. Firewall Learning persists the enforced policy at session start, and a live log-only policy is never persisted, so a reboot during a session comes back enforced. The Ansible playbook runs the same `persist` step (and re-syncs in its `rescue`); the API then records the status with a read-only `check`.
 - **Reporting:** `SshExecutionResult.persistence` → `deployment_hosts.persistence_*` ("Survives reboot" column on the deployment page); readiness returns `persistence: { distro, method, available, status, warnings, notes }`; compliance returns `persistence: { status, state: in_sync|differs|missing|none|learning, method, warnings }` and notes when the boot configuration differs from compliant running rules.
@@ -1923,7 +1979,9 @@ Deployment execution is fully asynchronous with real-time progress tracking.
 
 #### Stop/Pause Behavior
 
-The SSH executor checks between hosts whether it should continue. **Pause** stops before the next host and leaves the remaining hosts `PENDING` (deployed on **Resume**); **Stop** marks the remaining hosts `SKIPPED`. A host that is being deployed always finishes and records its real result. With the Ansible executor the playbook run is not interrupted.
+The SSH executor checks between hosts whether it should continue. **Pause** stops before the next host and leaves the remaining hosts `PENDING` (deployed on **Resume**); **Stop** marks the remaining hosts `SKIPPED`. A host that is being deployed always finishes and records its real result. With the Ansible executor the playbook run is not interrupted: on Stop only `PENDING` hosts become `SKIPPED`, and hosts the playbook is running get the result from its recap. A paused deployment whose hosts have all finished is finalized.
+
+On SIGTERM/SIGINT the API stops accepting requests and jobs, gives running hosts `SEGMENTRA_SHUTDOWN_GRACE_MS` (default 5000) to finish without starting new ones, then records the rest (running hosts: "outcome unknown"; hosts never started: not deployed, retry), finalizes the run, removes its decrypted secrets, stops the SIEM listener and closes the database pools; it exits hard after another 20 s.
 
 #### Canary / Progressive Rollout (SSH Direct)
 
@@ -1939,10 +1997,13 @@ Hosts not deployed because of a halted rollout are `SKIPPED` with a "Rollout hal
 
 #### Rate Limiting
 
-The login endpoint (`POST /api/auth/login`) implements in-memory rate limiting of **failed** attempts:
-- **10 failed attempts** per client IP per **15-minute window** (a successful login resets the counter)
-- After that: `429` with `too_many_attempts` ("Too many failed login attempts. Please try again in 15 minutes.")
-- The client IP is `req.ip`; behind a reverse proxy set `TRUST_PROXY` so it is the real client address
+The login endpoint (`POST /api/auth/login`) implements in-memory rate limiting. Every attempt is counted before the password check, so a concurrent burst cannot run more checks than the limit:
+- **Per client IP**: 10 failed attempts per **15-minute window**. A successful login refunds its own attempt but does not clear failures recorded against other usernames from the same address. After that: `429 too_many_attempts` ("Too many failed login attempts. Please try again in 15 minutes.")
+- **Per username** (case-insensitive, whether or not the account exists): after 5 failures every further attempt waits an exponentially growing backoff (30 s, 1 min, … at most 15 min); a successful login clears it. A guessed username therefore also blocks the real user for up to 15 minutes
+- `429` responses carry a `Retry-After` header. Both counters are kept in memory (at most 50,000 keys each, pruned) and are lost on a restart
+- The client IP is `req.ip`; behind a reverse proxy set `TRUST_PROXY` to the number of proxy hops (`1` behind the bundled nginx) or the proxies' addresses, never `true` (it trusts any `X-Forwarded-For`; a warning is logged at startup)
+
+Logins are audited with the source IP: `LOGIN_SUCCESS`, `LOGIN_FAILED` (with a reason: `invalid_credentials`, `account_disabled`, `no_roles`, `local_collision`, `ldap_error`), `LOGIN_RATE_LIMITED`, plus `LOGOUT`, `PASSWORD_CHANGE`, `LDAP_USER_PROVISIONED` and `LDAP_ROLES_SYNCED`. Failed and rate-limited attempts are collapsed: the first event of a key is written at once, later ones within 60 s become one row with a `count`. `LOGIN_FAILED` stores the attempted username, which every role can read in the audit log. Passwords are never logged.
 
 #### Username Enumeration Prevention
 
@@ -1961,7 +2022,7 @@ This prevents attackers from distinguishing between:
 #### Token Storage
 
 JWT tokens are stored in browser `localStorage`. This is a common pattern but means any XSS vulnerability could steal tokens. For high-security deployments, consider:
-- Short token expiry (currently 12 hours, configurable in `apps/api/src/services/jwt.ts`)
+- Short token expiry (12 hours for local users, set in `apps/api/src/services/jwt.ts`; directory users `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES`, default 60)
 - Content Security Policy (CSP) headers to mitigate XSS
 - Regular security audits of frontend dependencies
 
@@ -2034,7 +2095,7 @@ Rule matching resolves `CIDR`, `TAG`, `VLAN` and `HOST` sources to addresses at 
 - Segmentra's table/chain or jump was deleted (e.g. `nft flush ruleset`, firewall service restart)
 - Policy was rolled back manually (e.g. `scripts/restore-previous-policy.sh`)
 
-Rules other tools add outside Segmentra's table/chains do not cause drift.
+Rules other tools add outside Segmentra's table/chains do not cause drift, with one exception on iptables: an ACCEPT ahead of Segmentra's jump in `INPUT` or `FORWARD` makes the status `drifted` with `reason: 'bypass_possible'`, because it can let traffic past the policy. Review the listed rules and remove them or move them below Segmentra's jump.
 
 **Solutions**:
 1. Review current rules on host: `sudo nft list table inet segmentra` or `sudo iptables-save | grep SEGMENTRA`
@@ -2110,8 +2171,9 @@ Rules other tools add outside Segmentra's table/chains do not cause drift.
 
 **Causes**:
 - `scheduled_at` is still in the future (the UI sends the browser's local time)
-- The deployment is high-risk and has not been approved yet (`requires_approval`)
-- The API process is not running (the scheduler runs inside it)
+- The deployment needs approval (high risk or targets outside the policy set scope, `requires_approval`) and has not been approved yet
+- The API process is not running, or this process is not the primary instance (the scheduler runs only in the primary; look for the instance-lock warning in the logs)
+- It started more than `SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES` late or its creator is inactive or deleted: then it is `FAILED` with a message, an audit event and a `DEPLOYMENT_FAILED` notification
 
 **Solutions**:
 1. Check API logs for `[Scheduled Deployments]` lines
@@ -2122,7 +2184,7 @@ Rules other tools add outside Segmentra's table/chains do not cause drift.
 **Symptom**: Deployment starts even though `scheduled_at` should be in the future
 
 **Causes**:
-- The time was interpreted in a different time zone than intended
+- The time was interpreted in a different time zone than intended (the API requires an explicit offset; a time up to 60 s in the past is accepted and starts at the next scheduler tick)
 - Someone used **Start** (`POST /deployments/:id/start` also starts `SCHEDULED` deployments)
 
 **Solutions**:
@@ -2185,6 +2247,7 @@ Rules other tools add outside Segmentra's table/chains do not cause drift.
 **Causes**:
 - The approver created, edited or submitted the version (separation of duties, `403 cannot_approve_own_changes`)
 - User doesn't have approver/admin role
+- `409 version_changed`: the version was resubmitted after the approver loaded it; reload and review again
 
 **Solutions**:
 1. Verify approver has `approver` or `admin` role
@@ -2230,6 +2293,7 @@ Rules other tools add outside Segmentra's table/chains do not cause drift.
 - User doesn't exist
 - Password incorrect
 - User is inactive (`is_active=false`)
+- Rate limited: `429` after 10 failed attempts per IP in 15 minutes, or after 5 failures for the username (backoff up to 15 minutes, `Retry-After` header)
 
 **Solutions**:
 1. Verify user exists: Check `users` table
@@ -2284,13 +2348,26 @@ The API validates these in `apps/api/src/lib/env.ts`:
 - `DATABASE_URL` (**required**) — PostgreSQL connection string
 - `JWT_SECRET` (**required**; min 32 chars when `NODE_ENV=production`, 16 otherwise; known placeholder values are refused in production) — Secret for JWT token signing
 - `SEGMENTRA_KEK_B64` (required in production by the API and container entrypoint) — Canonical base64 of a 32-byte key for AES-256-GCM secret encryption, validated at API startup. In development, if not provided, the key is derived from `JWT_SECRET`, so rotating `JWT_SECRET` breaks stored secrets. Set it before storing secrets.
-- `SEGMENTRA_BOOTSTRAP_TOKEN` (optional) — Enables `POST /api/admin/bootstrap` for one-time admin creation
+- `SEGMENTRA_BOOTSTRAP_TOKEN` (optional) — Enables `POST /api/admin/bootstrap`, which creates a local admin while no active local admin exists (first install or recovery)
 - `BUNDLES_DIR` (default `./data/bundles`; `/bundles` in Docker) — Directory where deployment bundles/logs are written
 - `ANSIBLE_RUNNER_CONTAINER` (default `segmentra-ansible-runner`) — Name of the Ansible runner container
 - `CORS_ORIGIN` (optional) — Comma-separated HTTP(S) browser origins without paths or wildcards. Empty grants no cross-origin access in production (same-origin nginx access works); development allows all origins.
-- `TRUST_PROXY` (optional; `1` in docker-compose) — Express `trust proxy` value when running behind a reverse proxy
+- `TRUST_PROXY` (optional; `1` in docker-compose) — Express `trust proxy` value when running behind a reverse proxy: the number of proxy hops or the proxies' addresses; `true` trusts any `X-Forwarded-For` and is warned about at startup
+- `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` (default `60`, 5–720) — lifetime of directory (LDAP) users' tokens; local users keep 12 h
 
 Read elsewhere:
+
+- `HOST` (API, `index.ts`) — listen address. Default: all interfaces when `NODE_ENV=production` or inside a container, otherwise `127.0.0.1` and `::1`
+- `SEGMENTRA_DB_POOL_MAX` (default `20`), `SEGMENTRA_DB_CONNECTION_TIMEOUT_MS` (default `30000`) (`db/pool.ts`) — size of the shared query pool and how long a request waits for a connection
+- `SEGMENTRA_HOST_LOCK_TIMEOUT_MS` (default 30 min), `SEGMENTRA_HOST_LOCK_POOL_MAX` (default `20`) (`services/host-lock.ts`) — per-host advisory lock wait and the separate lock pool
+- `SEGMENTRA_INSTANCE_LOCK_RETRY_MS` (default 30 s), `SEGMENTRA_INSTANCE_LOCK_RECONNECT_MS` (default 5 s) (`services/instance-lock.ts`) — how often a non-primary process retries the primary lock, and the reconnect delay of the lock connection
+- `SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS` (`lib/deployment-status.ts`) — overrides the stale-host timeout (≥ 1 minute)
+- `SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES` (default `60`, `0` = no limit) — a scheduled run started later than this fails
+- `SEGMENTRA_SHUTDOWN_GRACE_MS` (default `5000`) — how long SIGTERM/SIGINT waits for running deployment hosts
+- `SEGMENTRA_LEARNING_MAX_HOSTS` (default `50`) — hosts per Firewall Learning start
+- `SEGMENTRA_SESSION_LOG_MAX_BYTES` (default 50 MB), `SEGMENTRA_SESSION_MAX_FLOWS` (default `20000`), `SEGMENTRA_SESSION_MAX_ENTRIES` (default `500`) (`services/log-parser.ts`) — caps for collected session logs
+- `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (default `180`) — retention of `notification_log`, `integration_events` and `security_audit_results`
+- `SEGMENTRA_SSH_MAX_OUTPUT_BYTES` (`packages/executor`, default 32 MiB) — per-stream cap on SSH command output; a truncated live read is refused rather than hashed
 
 - `SEGMENTRA_KNOWN_HOSTS` (`packages/executor`) — SSH known_hosts file (host keys accepted on first use, `accept-new`); default `~/.ssh/known_hosts`
 - `SEGMENTRA_SSH_COMMAND_TIMEOUT_MS` (`packages/executor`) — overall per-command SSH timeout, default 300000 (5 minutes)
@@ -2298,12 +2375,13 @@ Read elsewhere:
 - `SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS` (API) — `true` allows webhook/Slack URLs that resolve to loopback, link-local or cloud metadata addresses
 - `SEGMENTRA_ADMIN_PASSWORD` (`packages/db/scripts/seed-roles.js`) — password for the initial `admin` user; in production no default admin is created without it
 - `SEGMENTRA_SKIP_MIGRATIONS` (`infra/app/docker-entrypoint.sh`) — `1` skips migrations and seeding at container start
+- `SEGMENTRA_DB_HOST`, `SEGMENTRA_DB_PORT`, `SEGMENTRA_DB_USER`, `SEGMENTRA_DB_PASSWORD`, `SEGMENTRA_DB_NAME` (`infra/app/docker-entrypoint.sh`) — when `DATABASE_URL` is empty, the entrypoint builds it from these with URL-encoding and removes `SEGMENTRA_DB_PASSWORD` from the API's environment; an explicit `DATABASE_URL` wins
 
 See [installation.md](installation.md#environment-variables) for the full table including the compose and launcher variables (`POSTGRES_PASSWORD`, `DB_PORT`, `API_BIND`, `WEB_PORT`, `DOCKER_GID`, `SEGMENTRA_RESET_DB`, ...).
 
 ### Background Jobs
 
-Started in `apps/api/src/index.ts` when the API begins listening (all in-process `setInterval` timers):
+Started in `apps/api/src/index.ts` (all in-process `setInterval` timers), only in the **primary instance**: the process that holds a PostgreSQL session advisory lock on a dedicated connection (`services/instance-lock.ts`). Before accepting requests the primary runs restart recovery: removes decrypted secrets left by interrupted runs (`sweepStaleSecrets`), fails and finalizes deployments left `RUNNING` ("outcome unknown"; leftover `ansible-playbook` processes of such runs are stopped), resumes interrupted expiry actions (`recoverInterruptedExpiries`), clears stale learning-session restore leases (`clearStaleAuditRestoreLeases`) and fails discovery runs with a stale heartbeat. It also starts the SIEM audit listener and encrypts plaintext integration/notification configs once. At startup every process decrypts one stored secret to check `SEGMENTRA_KEK_B64` (`verifyKekAtStartup`) and logs a clear error when it fails.
 
 | Job | Interval | What it does |
 |-----|----------|--------------|
@@ -2313,18 +2391,20 @@ Started in `apps/api/src/index.ts` when the API begins listening (all in-process
 | Tag rules | 5 min | Re-evaluates all enabled auto-tagging rules (`services/tag-rule-engine.ts`) |
 | Policy expiry | 1 min | Processes expired deployments (NOTIFY_ONLY / REMOVE / REVERT) and sends 24 h warnings (`services/deployment-expiry.ts`) |
 | Inventory discovery | 1 min | Starts runs of due discovery profiles (claimed with `SKIP LOCKED`); at startup, runs left `RUNNING` by a previous process are marked `FAILED` (`services/discovery.ts`) |
-| Policy test sessions | 1 min | Restores hosts and collects logs of expired policy test sessions; failed restores are retried |
+| Policy test sessions | 1 min (and at start) | Restores hosts and collects logs of expired policy test sessions; failed restores are retried with backoff; tests interrupted while `DEPLOYING` are restored |
+| Operational log retention | daily (and at start) | Deletes `notification_log`, `integration_events` and `security_audit_results` rows older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (`pruneOperationalLogs` in `services/notifications.ts`) |
 
-The jobs run in every API process; claims in the database keep work from being done twice.
+A single API instance is the supported topology. A second process on the same database does not take the primary lock: it serves requests, logs a warning and retries every `SEGMENTRA_INSTANCE_LOCK_RETRY_MS` (default 30 s); when the primary dies it takes over, runs the recovery and starts the jobs. Per-deployment owner locks keep a process from recovering runs another live process is executing.
 
 ### Docker Compose Configuration
 
 `docker-compose.yml` defines four services:
 
-- **segmentra-db**: PostgreSQL 16, published on `127.0.0.1:${DB_PORT:-15432}`, with a healthcheck
+- **segmentra-db**: PostgreSQL 16 (`postgres:16.16`), published on `127.0.0.1:${DB_PORT:-15432}`, with a healthcheck
 - **segmentra-ansible-runner**: `container_name: segmentra-ansible-runner`, used by the Ansible executor via `docker exec`
-- **segmentra-app**: API server (non-root, `NODE_ENV=production`, runs migrations + seed on start), published on `${API_BIND:-127.0.0.1}:${API_PORT:-8080}`, with the Docker socket mounted for the Ansible executor
-- **segmentra-web**: nginx serving the UI and proxying `/api/`, published on `${WEB_PORT:-80}`
+- **segmentra-app**: API server (non-root, `NODE_ENV=production`, runs migrations + seed on start), published on `${API_BIND:-127.0.0.1}:${API_PORT:-8080}`, with the Docker socket mounted for the Ansible executor; healthcheck on `/api/health` (which checks the database), `stop_grace_period: 20s` for the graceful shutdown. In production with no user and no `SEGMENTRA_BOOTSTRAP_TOKEN`, the entrypoint exits with a FATAL message after the seed
+- **segmentra-web**: nginx serving the UI and proxying `/api/`, published on `${WEB_PORT:-80}`, with a healthcheck
+- **Logging**: every service uses the `json-file` driver with rotation (10 MB × 5)
 - **Volumes**: `segmentra_pgdata`, `segmentra_bundles` (`/bundles` in the API and runner), `segmentra_ansible_ssh`, `segmentra_ssh_known_hosts`
 
 `docker-compose.hardened.yml` is an override for production (`docker compose -f docker-compose.yml -f docker-compose.hardened.yml up -d --build`): no Docker socket and no Ansible runner (SSH Direct only), read-only root filesystems, all capabilities dropped (a few added back per image), `no-new-privileges`, PID/memory limits, and only nginx published. See [security.md](security.md#hardening-a-production-install).
@@ -2333,7 +2413,7 @@ The jobs run in every API process; claims in the database keep work from being d
 
 1. **Docker Socket Mount**: The app container mounts `/var/run/docker.sock` for the Ansible executor. This is root-equivalent on the Docker host; use the SSH Direct executor and the hardened compose override to avoid it.
 2. **Secret Encryption**: SSH keys, key passphrases, SSH/sudo passwords and LDAP passwords are encrypted using AES-256-GCM. Store `SEGMENTRA_KEK_B64` securely.
-3. **JWT Tokens**: Tokens expire after 12 hours. Store `JWT_SECRET` securely.
+3. **JWT Tokens**: Tokens expire after 12 hours (directory users: `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES`, default 60). Logout and password changes revoke them. Store `JWT_SECRET` securely.
 4. **SSH Credentials**: Use a dedicated account, not root, with full sudo rights — sudo with a password (stored encrypted, sent on stdin) or `NOPASSWD` (see [security.md](security.md)).
 5. **LDAP**: Use LDAPS (port 636) for secure LDAP connections in production.
 
@@ -2405,6 +2485,7 @@ Segmentra encrypts sensitive data stored in the database: SSH private keys, key 
    - Re-encrypt with new KEK
    - Update `SEGMENTRA_KEK_B64` environment variable
    - Restart API server
+   - Compliance reports keyed with the old KEK (HMAC) then show an integrity mismatch that names this cause
 
 4. **Database Security**: Ensure PostgreSQL database is:
    - Accessible only to the API server
@@ -2421,14 +2502,16 @@ Segmentra encrypts sensitive data stored in the database: SSH private keys, key 
 #### Implementation Details
 
 - **Service**: `apps/api/src/services/secrets.ts` - Secret creation and retrieval
-- **Crypto**: `apps/api/src/services/crypto.ts` - AES-256-GCM encryption/decryption
+- **Crypto**: `apps/api/src/services/crypto.ts` - AES-256-GCM encryption/decryption; a failed decryption raises `SecretDecryptError` (`code: 'secret_decrypt_failed'`) with a clear message instead of OpenSSL's text
 - **Database Table**: `secret_store` - Stores encrypted blobs
 - **Reference Tables**: `ssh_credentials`, `ldap_settings` - Store UUID references to secrets
 
 ### Current v1 Limitations
 
 - `CANARY` / `PROGRESSIVE` rollout gates only apply to the SSH Direct executor; the Ansible executor deploys all target hosts in one playbook run.
-- Baseline management SSH access comes from the subnet of the VLAN in `system_settings.management_vlan_id` (`/admin/management-vlan-setting`). If no management VLAN is configured, the SSH port is allowed from any source so hosts cannot be locked out.
+- Baseline management SSH access comes from the subnet of the VLAN in `system_settings.management_vlan_id` (`/admin/management-vlan-setting`, read through `services/management-vlan.ts`). If no management VLAN is configured, the SSH port is allowed from any source so hosts cannot be locked out. A setting that points to a missing VLAN, or to a VLAN without a usable subnet, is an error (`management_vlan_invalid`): deployments, renders and session starts refuse instead of falling back to any source.
+- Approved versions resolve TAG, VLAN, HOST and IoT-asset sources and destinations when they are compiled (deployment, retry, expiry REVERT, render). Inventory changes after approval (a host added to a tag, a changed management IP or VLAN subnet) therefore change the effective rules without a new approval; the audit log shows only the inventory change.
+- A single API instance is supported. Further processes on the same database stay standby for the background jobs (see [Background Jobs](#background-jobs)); they are not a load-balancing setup.
 - SSH Direct runs sequentially (one host at a time); Ansible runs hosts in parallel.
 - The stale-host timeout is global (`SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS`), not per host or per deployment.
 - No rollback button: rollback happens automatically on failure (and via the lockout auto-revert with SSH Direct); `scripts/restore-previous-policy.sh` restores a host manually.
@@ -2436,7 +2519,7 @@ Segmentra encrypts sensitive data stored in the database: SSH private keys, key 
 - Drift detection requires SSH access and sudo. Hosts without an applicable SSH credential cannot be checked.
 - Scheduled deployments use a simple datetime comparison: no recurrence or calendar rules.
 - SSH credentials: no per-environment scope and no fallback to another credential when the chosen one fails (see [SSH credential resolution](#ssh-credential-resolution)).
-- Kubernetes: no connection to real clusters (sync is a placeholder; NetworkPolicies are generated, not applied). Email notifications, SOAR and vulnerability integrations are not implemented.
+- Kubernetes: workload sync is not implemented (`501`); workloads are registered by hand. NetworkPolicies are generated from approved versions and applied, checked and removed with the cluster's stored credentials (see [Kubernetes Microsegmentation](#kubernetes-microsegmentation)). Email notifications, SOAR and vulnerability integrations are not implemented.
 - **High-risk policy detection**: see [High-Risk Policy Detection](#high-risk-policy-detection).
 
 ---

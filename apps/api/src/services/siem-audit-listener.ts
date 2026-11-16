@@ -1,24 +1,31 @@
 /**
- * Forwards EVERY audit_events row to the enabled SIEM integrations, exactly once, however the
+ * Forwards EVERY audit_events row to the enabled SIEM integrations, at least once, however the
  * row was inserted (createAuditEvent or a direct INSERT in a route/service).
  *
- * Mechanism (migration 031):
+ * Mechanism (migrations 031 and 049):
  *  - An AFTER INSERT trigger on audit_events runs pg_notify('segmentra_audit', NEW.id). NOTIFY
  *    is delivered on commit, so rolled-back inserts are never forwarded.
  *  - Each API process keeps ONE dedicated pg connection that LISTENs on that channel and queues
  *    the ids (processed one at a time, in arrival order).
- *  - For each id the row is claimed with
- *      UPDATE audit_events SET siem_forwarded_at = now() WHERE id = $1 AND siem_forwarded_at IS NULL
- *    Only the process whose UPDATE returned the row sends it, so several API replicas (each with
- *    its own listener) never forward an event twice.
+ *  - Two-phase delivery. For each id the row is first CLAIMED:
+ *      UPDATE audit_events SET siem_claimed_at = now()
+ *       WHERE id = $1 AND siem_forwarded_at IS NULL
+ *         AND (siem_claimed_at IS NULL OR siem_claimed_at < now() - <lease>)
+ *    Only the process whose UPDATE returned the row sends it, so several API processes never
+ *    send an event at the same time. siem_forwarded_at is set only AFTER at least one collector
+ *    accepted the message; if every collector failed the claim is released.
+ *  - A claim older than SIEM_CLAIM_LEASE_SECONDS (the process crashed or was killed between
+ *    claim and send) is taken over by the sweep, so that event is still delivered. A crash after
+ *    the send but before siem_forwarded_at is written sends the event again: the receiver can
+ *    deduplicate on the eventId SD parameter.
  *  - Nothing is claimed while no SIEM integration is enabled (checked through a 10s cache).
- *  - If every enabled collector rejected the message (e.g. TCP collector down) the claim is
- *    released so the sweep below retries it.
  *  - A catch-up sweep runs at startup, after every LISTEN reconnect and every minute: it forwards
- *    unclaimed rows from the last SIEM_CATCHUP_MINUTES (bounded, at most SWEEP_BATCH per run).
+ *    unforwarded rows from the last SIEM_CATCHUP_MINUTES (bounded, at most SWEEP_BATCH per run).
  *    This covers notifications lost while the LISTEN connection was down and retries failures.
  *  - The LISTEN connection is health-checked every minute and reconnected with exponential
  *    backoff (1s .. 30s) when it drops.
+ *  - stopSiemAuditListener() (shutdown) stops listening and waits, bounded, for the event being
+ *    sent to finish; events still unsent stay unforwarded and are picked up by the next process.
  *
  * Delivery is at-least-once to the collector set as a whole but not per collector: with several
  * enabled SIEM integrations, an event that reached at least one of them is not retried for the
@@ -37,6 +44,8 @@ const SWEEP_BATCH = 500;
 const SWEEP_INTERVAL_MS = 60_000;
 const MIN_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
+/** A claim older than this is considered abandoned (crashed process) and is taken over by the sweep. */
+export const SIEM_CLAIM_LEASE_SECONDS = 120;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let active: pg.Client | null = null;
@@ -46,6 +55,7 @@ let sweepTimer: NodeJS.Timeout | null = null;
 let started = false;
 let queue: Promise<void> = Promise.resolve();
 let sweeping = false;
+let stopping = false;
 
 function log(msg: string, err?: unknown): void {
   // eslint-disable-next-line no-console
@@ -55,6 +65,7 @@ function log(msg: string, err?: unknown): void {
 }
 
 function enqueue(id: string): void {
+  if (stopping) return; // left unforwarded: the sweep of the next process sends it
   queue = queue.then(async () => { await forwardAuditEventById(id); }).catch((e) => log(`Failed to forward audit event ${id}:`, e));
 }
 
@@ -65,49 +76,65 @@ export async function forwardAuditEventById(id: string): Promise<boolean> {
 
   const { rows } = await pool.query(
     `WITH claimed AS (
-       UPDATE audit_events SET siem_forwarded_at = now()
+       UPDATE audit_events SET siem_claimed_at = now()
         WHERE id = $1 AND siem_forwarded_at IS NULL
-        RETURNING actor_user_id, action, entity_type, entity_id, metadata
+          AND (siem_claimed_at IS NULL OR siem_claimed_at < now() - make_interval(secs => $2))
+        RETURNING id, timestamp, ip_address, actor_user_id, action, entity_type, entity_id, metadata
      )
-     SELECT c.action, c.entity_type, c.entity_id, c.metadata, u.username AS actor_username
+     SELECT c.id, c.timestamp, host(c.ip_address) AS ip_address, c.action, c.entity_type, c.entity_id, c.metadata,
+            u.username AS actor_username
        FROM claimed c LEFT JOIN users u ON u.id = c.actor_user_id`,
-    [id]
+    [id, SIEM_CLAIM_LEASE_SECONDS]
   );
   const row = rows[0];
-  if (!row) return false; // already forwarded (by another replica, or the sweep)
+  if (!row) return false; // already forwarded, or being sent by another process (or the sweep)
 
-  const result = await forwardAuditToSiem({
-    action: row.action,
-    actorUsername: row.actor_username ?? undefined,
-    entityType: row.entity_type,
-    entityId: String(row.entity_id),
-    metadata: row.metadata && typeof row.metadata === 'object' ? row.metadata : undefined,
-  });
-  if (result.targets > 0 && result.sent === 0) {
-    // Every collector failed: release the claim so the sweep retries within the catch-up window.
-    await pool.query(`UPDATE audit_events SET siem_forwarded_at = NULL WHERE id = $1`, [id]);
-    return false;
+  let result: { sent: number; targets: number };
+  try {
+    result = await forwardAuditToSiem({
+      id: String(row.id),
+      timestamp: row.timestamp,
+      ipAddress: row.ip_address ?? null,
+      action: row.action,
+      actorUsername: row.actor_username ?? undefined,
+      entityType: row.entity_type,
+      entityId: String(row.entity_id),
+      metadata: row.metadata && typeof row.metadata === 'object' ? row.metadata : undefined,
+    });
+  } catch (e) {
+    await pool.query(`UPDATE audit_events SET siem_claimed_at = NULL WHERE id = $1 AND siem_forwarded_at IS NULL`, [id]).catch(() => {});
+    throw e;
   }
-  return result.sent > 0;
+  if (result.sent > 0) {
+    // Second phase: only now is the event recorded as forwarded.
+    await pool.query(`UPDATE audit_events SET siem_forwarded_at = now(), siem_claimed_at = NULL WHERE id = $1`, [id]);
+    return true;
+  }
+  // Every collector failed (or none is configured any more): release the claim so the sweep retries
+  // within the catch-up window.
+  await pool.query(`UPDATE audit_events SET siem_claimed_at = NULL WHERE id = $1 AND siem_forwarded_at IS NULL`, [id]);
+  return false;
 }
 
-/** Forward unclaimed events from the last SIEM_CATCHUP_MINUTES (bounded). */
+/** Forward unforwarded events (unclaimed, or claimed longer ago than the lease) from the last SIEM_CATCHUP_MINUTES (bounded). */
 export async function sweepPendingAuditEvents(): Promise<number> {
-  if (sweeping) return 0;
+  if (sweeping || stopping) return 0;
   sweeping = true;
   try {
     if ((await getEnabledSiemConfigs()).length === 0) return 0;
     const { rows } = await pool.query(
       `SELECT id FROM audit_events
         WHERE siem_forwarded_at IS NULL
+          AND (siem_claimed_at IS NULL OR siem_claimed_at < now() - make_interval(secs => $3))
           AND timestamp > now() - make_interval(mins => $1)
           AND timestamp < now() - interval '5 seconds'
         ORDER BY timestamp ASC
         LIMIT $2`,
-      [SIEM_CATCHUP_MINUTES, SWEEP_BATCH]
+      [SIEM_CATCHUP_MINUTES, SWEEP_BATCH, SIEM_CLAIM_LEASE_SECONDS]
     );
     let sent = 0;
     for (const r of rows) {
+      if (stopping) break;
       // Run through the same queue as notifications so ordering/claims stay consistent.
       await new Promise<void>((resolve) => {
         queue = queue
@@ -130,7 +157,7 @@ function scheduleReconnect(client: pg.Client): void {
   active = null;
   client.removeAllListeners('notification');
   client.end().catch(() => {});
-  if (reconnectTimer) return;
+  if (reconnectTimer || stopping) return;
   const delay = backoffMs;
   backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
   log(`LISTEN connection lost; reconnecting in ${Math.round(delay / 1000)}s`);
@@ -141,6 +168,7 @@ function scheduleReconnect(client: pg.Client): void {
 }
 
 async function connect(): Promise<void> {
+  if (stopping) return;
   const client = new pg.Client({ connectionString: env.DATABASE_URL, keepAlive: true });
   active = client;
   client.on('notification', (msg) => {
@@ -180,4 +208,30 @@ export function startSiemAuditListener(): void {
     void sweepPendingAuditEvents().catch((e) => log('Catch-up sweep failed:', e));
   }, SWEEP_INTERVAL_MS);
   sweepTimer.unref();
+}
+
+/**
+ * Stop the forwarder for a graceful shutdown: no new events are taken, the LISTEN connection is closed and the
+ * event being sent is allowed to finish (at most timeoutMs). Unsent events stay unforwarded (siem_forwarded_at
+ * NULL, claim released or expiring after the lease) and are sent by the next process's catch-up sweep.
+ */
+export async function stopSiemAuditListener(timeoutMs = 10_000): Promise<void> {
+  stopping = true;
+  if (sweepTimer) clearInterval(sweepTimer);
+  sweepTimer = null;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  const c = active;
+  active = null;
+  if (c) {
+    c.removeAllListeners('notification');
+    c.removeAllListeners('end');
+    await c.end().catch(() => {});
+  }
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    queue.catch(() => {}),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); timer.unref(); }),
+  ]);
+  if (timer) clearTimeout(timer);
 }

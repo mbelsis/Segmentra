@@ -15,7 +15,13 @@ const STATUS_STYLE: Record<string, { color: string; bg: string; label: string }>
   gap: { color: '#6b5a45', bg: '#f0ebe2', label: 'Not covered' },
   ok: { color: '#3f5a26', bg: '#eef4e8', label: 'OK' },
   info: { color: '#5c4633', bg: '#f7f4ef', label: 'Info' },
+  partial: { color: '#8b6914', bg: '#fdf6ec', label: 'Partial' },
+  not_assessed: { color: '#6b5a45', bg: '#f0ebe2', label: 'Not assessed' },
+  no_data: { color: '#6b5a45', bg: '#f0ebe2', label: 'No data' },
 };
+// Statuses this page does not know (added by a newer API) get a neutral badge with their own name.
+const NEUTRAL_STYLE = { color: '#6b5a45', bg: '#f0ebe2' };
+const statusLabel = (status: string) => String(status ?? 'unknown').replace(/_/g, ' ').replace(/^./, (ch) => ch.toUpperCase());
 const CSV_LABELS: Record<string, string> = {
   controls: 'Controls', metrics: 'Measurements', hosts: 'Hosts', changes: 'Changes', deployment_failures: 'Deployment failures',
   users_inactive: 'Inactive users', credentials: 'SSH credentials', iot_assets: 'IoT assets', iot_coverage: 'IoT protection coverage', audit_events: 'Audit events (full list)',
@@ -24,7 +30,7 @@ const CSV_LABELS: Record<string, string> = {
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
 
 function Badge({ status }: { status: string }) {
-  const s = STATUS_STYLE[status] ?? STATUS_STYLE.info;
+  const s = STATUS_STYLE[status] ?? { ...NEUTRAL_STYLE, label: statusLabel(status) };
   return <span style={{ display: 'inline-block', padding: '0 7px', borderRadius: 4, fontSize: '12px', color: s.color, background: s.bg, border: `1px solid ${s.color}33` }}>{s.label}</span>;
 }
 
@@ -45,10 +51,11 @@ export function ComplianceReportPage() {
   const [current, setCurrent] = useState<any>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({
+  // Lazy initial state: the default period is computed once, not on every render.
+  const [form, setForm] = useState(() => ({
     title: '', frameworks: FRAMEWORKS.map((f) => f.id), from: isoDay(new Date(Date.now() - 90 * 86400000)), to: isoDay(new Date()),
     staleDays: 90, reviewDays: 180, credentialMaxAgeDays: 365, inactiveUserDays: 90, liveDrift: false,
-  });
+  }));
 
   const loadList = async () => {
     try { setReports((await api.complianceReports()).reports); } catch (e: any) { setError(errorMessage(e)); }
@@ -145,9 +152,12 @@ export function ComplianceReportPage() {
               <h3 style={{ margin: 0 }}>{current.title}</h3>
               <div style={{ color: '#78644e', fontSize: '12.5px', marginTop: 2 }}>
                 Period {isoDay(new Date(c.period.from))} to {isoDay(new Date(c.period.to))} · generated {new Date(c.generatedAt).toLocaleString()} by {c.generatedBy}<br />
-                SHA-256 <code>{current.integrity.sha256}</code>{' '}
-                {current.integrity.verified ? <Badge status="ok" /> : <span style={{ color: '#a63d2f', fontWeight: 600 }}>MISMATCH: the stored report was altered</span>}
+                {current.integrity.algorithm === 'hmac-sha256' ? 'HMAC-SHA-256 (keyed) · SHA-256' : 'SHA-256'} <code>{current.integrity.sha256}</code>{' '}
+                {current.integrity.verified ? <Badge status="ok" /> : <span style={{ color: '#a63d2f', fontWeight: 600 }}>{current.integrity.message || 'MISMATCH: the stored report was altered'}</span>}
                 {current.integrity.verified && <span style={{ marginLeft: 4 }}>integrity verified</span>}
+                {current.integrity.verified && current.integrity.legacy && (
+                  <span style={{ marginLeft: 4, color: '#8b6914' }} title={current.integrity.message ?? undefined}>(legacy integrity: unkeyed SHA-256 only)</span>
+                )}
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -180,7 +190,13 @@ export function ComplianceReportPage() {
           {c.frameworks.map((f: any) => (
             <div key={f.id} style={{ marginBottom: 16 }}>
               <h4 style={{ margin: '8px 0 2px' }}>{f.name} <span style={{ color: '#97846c', fontWeight: 'normal', fontSize: '0.8em' }}>{f.version}</span></h4>
-              <div style={{ color: '#78644e', fontSize: '12.5px', marginBottom: 4 }}>{f.summary.evidence} with supporting evidence · {f.summary.attention} need attention · {f.summary.gap} not covered by Segmentra</div>
+              <div style={{ color: '#78644e', fontSize: '12.5px', marginBottom: 4 }}>
+                {f.summary.evidence} with supporting evidence
+                {f.summary.partial ? ` · ${f.summary.partial} partly evidenced` : ''}
+                {' · '}{f.summary.attention} need attention
+                {(f.summary.notAssessed ?? 0) + (f.summary.noData ?? 0) > 0 ? ` · ${(f.summary.notAssessed ?? 0) + (f.summary.noData ?? 0)} not assessed or without data` : ''}
+                {' · '}{f.summary.gap} not covered by Segmentra
+              </div>
               <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                 <thead><tr><th style={th}>Control</th><th style={th}>Requirement (summary)</th><th style={th}>Status</th><th style={th}>Segmentra evidence</th></tr></thead>
                 <tbody>

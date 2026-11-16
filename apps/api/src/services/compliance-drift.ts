@@ -9,6 +9,6 @@ export async function runLiveDrift(hostIds: string[]) {
   return {
     checked: results.length,
     counts,
-    hosts: results.map((r) => ({ hostname: r.hostname, status: r.status, message: r.message ?? null, error: r.error ?? null, persistence: r.persistence?.state ?? null })),
+    hosts: results.map((r) => ({ hostname: r.hostname, status: r.status, reason: r.reason ?? null, message: r.message ?? null, error: r.error ?? null, persistence: r.persistence?.state ?? null, activeSession: r.activeSession?.kind ?? null })),
   };
 }

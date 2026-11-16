@@ -1,3 +1,5 @@
+import net from 'node:net';
+
 import { pool } from '../db/pool.js';
 
 /**
@@ -12,18 +14,21 @@ export async function isPolicyVersionHighRisk(params: {
   policyVersionId: string;
   // Optional: how many hosts this will target (deployment target_count)
   targetCount?: number;
+  /** Run the queries on this client (e.g. inside the caller's transaction) instead of the pool. */
+  db?: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> };
 }): Promise<boolean> {
   const { policyVersionId, targetCount } = params;
+  const db = params.db ?? pool;
 
   // 1) Load policy version + rules
   const [vRes, rRes] = await Promise.all([
-    pool.query(
+    db.query(
       `SELECT interface_scope_type
        FROM policy_versions
        WHERE id = $1`,
       [policyVersionId]
     ),
-    pool.query(
+    db.query(
       `SELECT action, protocol, ports, source_type, source_value, direction, destination_type, destination_value
        FROM policy_rules
        WHERE policy_version_id = $1`,
@@ -56,35 +61,10 @@ export async function isPolicyVersionHighRisk(params: {
     return parts.some(part => part === '1-65535' || part === '0-65535');
   }
 
-  // broad CIDRs to consider "internet-wide"
-  const veryBroadCidrs = new Set([
-    '0.0.0.0/0',
-    '0.0.0.0/1',
-    '128.0.0.0/1',
-    '::/0'
-  ]);
-
+  // "Internet-wide" sources: the address list (normalised, see parseCidrForRisk) covers at least as much as a /8
+  // (IPv4) or a /16 (IPv6), in total, so 0.0.0.0/000 or two /9 halves count like 0.0.0.0/0.
   function isVeryBroadCidr(value: string): boolean {
-    if (!value) return false;
-    // A CIDR source may be a comma-separated list; any very broad element makes it broad.
-    return String(value)
-      .split(',')
-      .map((c) => c.trim())
-      .some((cidr) => {
-        if (/^(any|\*)$/i.test(cidr)) return true;
-        if (veryBroadCidrs.has(cidr)) return true;
-        const m4 = cidr.match(/^(\d+\.\d+\.\d+\.\d+)\/(\d{1,2})$/);
-        if (m4) {
-          const prefix = parseInt(m4[2], 10);
-          return prefix >= 0 && prefix <= 8; // /0–/8 are extremely broad
-        }
-        const m6 = cidr.match(/^([0-9a-fA-F:]+)\/(\d{1,3})$/);
-        if (m6 && m6[1].includes(':')) {
-          const prefix = parseInt(m6[2], 10);
-          return prefix >= 0 && prefix <= 16; // ::/0 .. /16 are extremely broad
-        }
-        return false;
-      });
+    return isVeryBroadSource(value);
   }
 
   // "sensitive" ports to watch (you can expand/tune)
@@ -108,23 +88,26 @@ export async function isPolicyVersionHighRisk(params: {
   }
 
   // Get management VLAN CIDRs for SSH access check
-  const mgmtVlanRes = await pool.query(
+  const mgmtVlanRes = await db.query(
     `SELECT value FROM system_settings WHERE key='management_vlan_id'`
   );
   const mgmtVlanId = mgmtVlanRes.rows[0]?.value || null;
   const mgmtCidrs = new Set<string>();
   if (mgmtVlanId) {
-    const vlanRes = await pool.query(`SELECT subnet FROM vlans WHERE id=$1`, [mgmtVlanId]);
+    const vlanRes = await db.query(`SELECT subnet FROM vlans WHERE id=$1`, [mgmtVlanId]);
     if (vlanRes.rows[0]?.subnet) {
       mgmtCidrs.add(vlanRes.rows[0].subnet);
     }
   }
 
-  // Helper to check if CIDR matches management VLAN
-  function isManagementCidr(cidr: string): boolean {
-    if (mgmtCidrs.has(cidr)) return true;
-    // Could add more sophisticated CIDR matching here if needed
-    return false;
+  // Helper to check if a CIDR source is (only) the management VLAN, compared in normalised form
+  const mgmtKeys = new Set([...mgmtCidrs].map((c) => cidrKey(c)).filter((k): k is string => !!k));
+  function isManagementCidr(value: string): boolean {
+    const parts = String(value).split(',').map((c) => c.trim()).filter(Boolean);
+    return parts.length > 0 && parts.every((c) => {
+      const k = cidrKey(c);
+      return k !== null && mgmtKeys.has(k);
+    });
   }
 
   // 3) Scan rules for various high-risk patterns
@@ -190,4 +173,95 @@ export async function isPolicyVersionHighRisk(params: {
   }
 
   return false;
+}
+
+type ParsedCidr = { family: 4 | 6; start: bigint; size: bigint };
+
+/**
+ * Parse an address or CIDR the way the compiler applies it (prefix as a number, host bits masked off).
+ * Returns null for anything that is not an address/CIDR.
+ */
+export function parseCidrForRisk(raw: string): ParsedCidr | null {
+  const [addr, prefixText, ...rest] = String(raw).trim().split('/');
+  if (rest.length) return null;
+  const family = net.isIP(addr);
+  if (family !== 4 && family !== 6) return null;
+  const bits = family === 4 ? 32 : 128;
+  if (prefixText !== undefined && !/^\d{1,3}$/.test(prefixText)) return null;
+  const prefix = prefixText === undefined ? bits : Number(prefixText);
+  if (prefix < 0 || prefix > bits) return null;
+  const value = family === 4 ? ipv4ToBigInt(addr) : ipv6ToBigInt(addr);
+  if (value === null) return null;
+  const size = 1n << BigInt(bits - prefix);
+  return { family, start: (value / size) * size, size };
+}
+
+/** Normalised text of a CIDR (family, network, prefix size), for comparisons. */
+export function cidrKey(raw: string): string | null {
+  const p = parseCidrForRisk(raw);
+  return p ? `${p.family}:${p.start}:${p.size}` : null;
+}
+
+/**
+ * True when a CIDR source value (one CIDR, a comma-separated list, or any / *) covers, in total and after merging
+ * overlaps, at least a /8 of IPv4 or a /16 of IPv6.
+ */
+export function isVeryBroadSource(value: string): boolean {
+  if (!value) return false;
+  const parts = String(value).split(',').map((c) => c.trim()).filter(Boolean);
+  if (parts.some((c) => /^(any|\*)$/i.test(c))) return true;
+  const byFamily: Record<4 | 6, Array<[bigint, bigint]>> = { 4: [], 6: [] };
+  for (const c of parts) {
+    const p = parseCidrForRisk(c);
+    if (p) byFamily[p.family].push([p.start, p.start + p.size]);
+  }
+  const covered = (ranges: Array<[bigint, bigint]>) => {
+    ranges.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    let total = 0n;
+    let curStart: bigint | null = null;
+    let curEnd = 0n;
+    for (const [s, e] of ranges) {
+      if (curStart === null || s > curEnd) {
+        if (curStart !== null) total += curEnd - curStart;
+        curStart = s;
+        curEnd = e;
+      } else if (e > curEnd) {
+        curEnd = e;
+      }
+    }
+    if (curStart !== null) total += curEnd - curStart;
+    return total;
+  };
+  return covered(byFamily[4]) >= 1n << 24n || covered(byFamily[6]) >= 1n << 112n;
+}
+
+function ipv4ToBigInt(addr: string): bigint | null {
+  const parts = addr.split('.').map((x) => Number(x));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts.reduce((acc, n) => (acc << 8n) + BigInt(n), 0n);
+}
+
+function ipv6ToBigInt(addr: string): bigint | null {
+  let a = addr;
+  // embedded IPv4 tail (::ffff:10.0.0.1)
+  const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(a);
+  if (v4) {
+    const n = ipv4ToBigInt(v4[1]);
+    if (n === null) return null;
+    a = a.slice(0, -v4[1].length) + `${(n >> 16n).toString(16)}:${(n & 0xffffn).toString(16)}`;
+  }
+  const halves = a.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 0) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+  if (groups.length !== 8) return null;
+  let out = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null;
+    out = (out << 16n) + BigInt(parseInt(g, 16));
+  }
+  return out;
 }

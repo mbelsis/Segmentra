@@ -165,7 +165,8 @@ export async function checkHostReadiness(host: SshHostInfo, opts: SshConnectionO
     }
   }
 
-  if (hasIptables && !hasNft) {
+  // Whenever the iptables backend would be used (also when nft is installed next to it and the host is set to iptables).
+  if (useIptables) {
     const restoreCheck = await run('command -v iptables-restore 2>/dev/null');
     if (restoreCheck.exitCode !== 0) {
       result.ready = false;
@@ -212,4 +213,32 @@ export async function checkHostReadiness(host: SshHostInfo, opts: SshConnectionO
   }
 
   return result;
+}
+
+/** Thrown by resolveAutoBackend when the backend of an `auto` host cannot be determined. */
+export class BackendDetectionError extends Error {
+  readonly code = 'backend_detection_failed';
+  constructor(message: string, readonly readiness?: HostReadinessResult) {
+    super(message);
+    this.name = 'BackendDetectionError';
+  }
+}
+
+/**
+ * Concrete firewall backend of a host, resolving `auto` (or no backend) the way deployments do: through
+ * checkHostReadiness (an active firewalld / UFW first, then nft, then iptables-restore; the host must be ready).
+ * A configured backend is returned as is, without connecting. Throws BackendDetectionError (code
+ * 'backend_detection_failed') with the readiness errors when it cannot be determined. Persisting the detected
+ * backend on the host row is the caller's job.
+ */
+export async function resolveAutoBackend(target: SshHostInfo, opts: SshConnectionOptions = {}): Promise<FirewallBackend> {
+  if (target.backend && target.backend !== 'auto') return target.backend;
+  const readiness = await checkHostReadiness({ ...target, backend: 'auto' }, opts);
+  if (!readiness.ready || readiness.backend === 'unknown') {
+    throw new BackendDetectionError(
+      `Could not determine the firewall backend of ${target.hostname}: ${readiness.errors.join('; ') || 'no supported firewall backend detected'}`,
+      readiness
+    );
+  }
+  return readiness.backend;
 }

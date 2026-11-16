@@ -48,18 +48,28 @@ function describeBadResponse(service: string, resp: SafeHttpResponse): string {
   return `${service} returned ${resp.status}`;
 }
 
-export type NotificationEventType =
-  | 'POLICY_SUBMITTED'
-  | 'POLICY_APPROVED'
-  | 'POLICY_REJECTED'
-  | 'DEPLOYMENT_STARTED'
-  | 'DEPLOYMENT_COMPLETED'
-  | 'DEPLOYMENT_FAILED'
-  | 'COMPLIANCE_DRIFT'
-  | 'POLICY_EXPIRING_SOON'
-  | 'POLICY_EXPIRED'
-  | 'EXCESSIVE_RULES_DETECTED'
-  | 'AUDIT_RESTORE_FAILED';
+/**
+ * Every notification event type. This list is the single source of truth: the rule schema of
+ * routes/notifications.ts accepts exactly these, so add new event types HERE.
+ */
+export const NOTIFICATION_EVENT_TYPES = [
+  'POLICY_SUBMITTED',
+  'POLICY_APPROVED',
+  'POLICY_REJECTED',
+  'DEPLOYMENT_STARTED',
+  'DEPLOYMENT_COMPLETED',
+  'DEPLOYMENT_FAILED',
+  'COMPLIANCE_DRIFT',
+  'POLICY_EXPIRING_SOON',
+  'POLICY_EXPIRED',
+  'EXCESSIVE_RULES_DETECTED',
+  'AUDIT_RESTORE_FAILED',
+  // A learning or policy-test session put hosts into log-only mode (fixer G, G-04). Restore failures of both kinds
+  // use AUDIT_RESTORE_FAILED (body.kind = 'learning' | 'policy_test').
+  'FIREWALL_SESSION_STARTED',
+] as const;
+
+export type NotificationEventType = (typeof NOTIFICATION_EVENT_TYPES)[number];
 
 interface NotificationPayload {
   eventType: NotificationEventType;
@@ -93,6 +103,57 @@ export function notificationFilterMatches(filter: unknown, body: Record<string, 
   return true;
 }
 
+/** Upper bound for one channel's delivery of one event, retry included. */
+export const NOTIFICATION_CHANNEL_DEADLINE_MS = 25_000;
+const NOTIFICATION_RETRY_DELAY_MS = 2_000;
+
+/**
+ * True for a failure worth one retry: network errors, timeouts, HTTP 429 and 5xx. Configuration
+ * errors (missing URL, blocked destination, email not implemented) and other 4xx answers are not retried.
+ */
+export function isRetryableNotificationError(e: unknown): boolean {
+  const msg = String((e as any)?.message ?? e ?? '');
+  if (/invalid_webhook_url|not configured|not implemented|Unknown channel type|redirect/i.test(msg)) return false;
+  const status = /returned (\d{3})/.exec(msg);
+  if (status) {
+    const code = Number(status[1]);
+    return code === 429 || code >= 500;
+  }
+  return true; // timeouts, ECONNRESET, ECONNREFUSED, DNS errors, ...
+}
+
+function withDeadline<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not finish within ${ms}ms`)), ms); }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+async function deliverToChannel(channelType: string, channelConfig: any, payload: NotificationPayload): Promise<void> {
+  if (channelType === 'slack') await sendSlack(channelConfig, payload);
+  else if (channelType === 'email') await sendEmail(channelConfig, payload);
+  else if (channelType === 'webhook') await sendWebhook(channelConfig, payload);
+  else throw new Error(`Unknown channel type: ${channelType}`);
+}
+
+/** One delivery attempt, then at most one retry for a transient failure, all within the channel deadline. */
+async function deliverWithRetry(channelType: string, channelConfig: any, payload: NotificationPayload): Promise<void> {
+  const deadline = Date.now() + NOTIFICATION_CHANNEL_DEADLINE_MS;
+  try {
+    await withDeadline(deliverToChannel(channelType, channelConfig, payload), NOTIFICATION_CHANNEL_DEADLINE_MS, 'delivery');
+  } catch (e) {
+    const left = deadline - Date.now() - NOTIFICATION_RETRY_DELAY_MS;
+    if (!isRetryableNotificationError(e) || left < 1_000) throw e;
+    await new Promise((r) => setTimeout(r, NOTIFICATION_RETRY_DELAY_MS));
+    try {
+      await withDeadline(deliverToChannel(channelType, channelConfig, payload), left, 'retry');
+    } catch (e2: any) {
+      throw new Error(`${e2?.message ?? e2} (after one retry; first attempt: ${(e as any)?.message ?? e})`);
+    }
+  }
+}
+
 export async function sendNotification(payload: NotificationPayload): Promise<void> {
   try {
     // Find all enabled rules matching this event type
@@ -114,41 +175,80 @@ export async function sendNotification(payload: NotificationPayload): Promise<vo
       return true;
     });
 
-    for (const rule of matching) {
-      const logId = await createLogEntry(rule.channel_id, payload);
-
+    // Channels are independent: deliver in parallel so a slow or hanging channel never delays the others.
+    await Promise.all(matching.map(async (rule) => {
+      let logId: string | null = null;
       try {
+        logId = await createLogEntry(rule.channel_id, payload);
         // Full config (webhook URL, auth headers) is decrypted from secret_store.
         const channelConfig = await loadFullConfig({
           config: rule.channel_config,
           config_secret_id: rule.channel_config_secret_id,
         });
-        if (rule.channel_type === 'slack') {
-          await sendSlack(channelConfig, payload);
-        } else if (rule.channel_type === 'email') {
-          await sendEmail(channelConfig, payload);
-        } else if (rule.channel_type === 'webhook') {
-          await sendWebhook(channelConfig, payload);
-        }
+        await deliverWithRetry(rule.channel_type, channelConfig, payload);
 
         await pool.query(
           `UPDATE notification_log SET status = 'SENT', sent_at = now() WHERE id = $1`,
           [logId]
         );
       } catch (e: any) {
-        await pool.query(
-          `UPDATE notification_log SET status = 'FAILED', error_message = $2 WHERE id = $1`,
-          [logId, e.message]
-        );
+        if (logId) {
+          await pool.query(
+            `UPDATE notification_log SET status = 'FAILED', error_message = $2 WHERE id = $1`,
+            [logId, e.message]
+          ).catch(() => {});
+        }
         // Don't throw — notification failures should never block the main operation
         // eslint-disable-next-line no-console
         console.error(`[Notifications] Failed to send to ${rule.channel_name}:`, e.message);
       }
-    }
+    }));
   } catch (e) {
     // eslint-disable-next-line no-console
     console.error('[Notifications] Error processing notification:', e);
   }
+}
+
+/** Default retention of operational logs, in days (SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS). */
+export const OPERATIONAL_LOG_RETENTION_DEFAULT_DAYS = 180;
+
+export function operationalLogRetentionDays(raw = process.env.SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS): number {
+  const n = Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(n) || n < 1) return OPERATIONAL_LOG_RETENTION_DEFAULT_DAYS;
+  return Math.min(n, 36_500);
+}
+
+/**
+ * Delete operational log rows older than the retention (SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS, default 180
+ * days): notification_log, integration_events and security_audit_results (the newest scan is always kept, the
+ * compliance report reads it). The audit trail (audit_events) and compliance reports are never pruned.
+ * Deletes in batches so a large backlog does not hold long locks. Meant to run daily.
+ */
+export async function pruneOperationalLogs(opts: { retentionDays?: number; batchSize?: number } = {}): Promise<Record<string, number>> {
+  const days = opts.retentionDays ?? operationalLogRetentionDays();
+  const batch = opts.batchSize ?? 5_000;
+  const tables: Array<{ name: string; sql: string }> = [
+    { name: 'notification_log', sql: `DELETE FROM notification_log WHERE id IN (SELECT id FROM notification_log WHERE created_at < now() - make_interval(days => $1) LIMIT $2)` },
+    { name: 'integration_events', sql: `DELETE FROM integration_events WHERE id IN (SELECT id FROM integration_events WHERE created_at < now() - make_interval(days => $1) LIMIT $2)` },
+    {
+      name: 'security_audit_results',
+      sql: `DELETE FROM security_audit_results WHERE id IN (
+              SELECT id FROM security_audit_results
+               WHERE created_at < now() - make_interval(days => $1)
+                 AND id <> (SELECT id FROM security_audit_results ORDER BY created_at DESC, id DESC LIMIT 1)
+               LIMIT $2)`,
+    },
+  ];
+  const deleted: Record<string, number> = {};
+  for (const t of tables) {
+    deleted[t.name] = 0;
+    for (;;) {
+      const { rowCount } = await pool.query(t.sql, [days, batch]);
+      deleted[t.name] += rowCount ?? 0;
+      if (!rowCount || rowCount < batch) break;
+    }
+  }
+  return deleted;
 }
 
 async function createLogEntry(channelId: string, payload: NotificationPayload): Promise<string> {
@@ -237,15 +337,7 @@ export async function sendTestToChannel(channel: { id: string; type: string; con
   const logId = await createLogEntry(channel.id, payload);
 
   try {
-    if (channel.type === 'slack') {
-      await sendSlack(channel.config, payload);
-    } else if (channel.type === 'email') {
-      await sendEmail(channel.config, payload);
-    } else if (channel.type === 'webhook') {
-      await sendWebhook(channel.config, payload);
-    } else {
-      throw new Error(`Unknown channel type: ${channel.type}`);
-    }
+    await deliverToChannel(channel.type, channel.config, payload);
 
     await pool.query(
       `UPDATE notification_log SET status = 'SENT', sent_at = now() WHERE id = $1`,

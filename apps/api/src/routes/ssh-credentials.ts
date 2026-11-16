@@ -5,6 +5,26 @@ import { checkPrivateKey, type PrivateKeyCheck } from '@segmentra/executor';
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { createSecret, readSecretPlaintext } from '../services/secrets.js';
+import { SecretDecryptError } from '../services/crypto.js';
+import { EFFECTIVE_CREDENTIAL_LATERAL } from '../services/ssh-credentials.js';
+import { auditIpFromRequest } from '../services/audit.js';
+
+/** Same pattern the executor enforces for SSH usernames (packages/executor/src/ssh-options.ts USER_RE): keep in sync. */
+export const SSH_USERNAME_REGEX = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/;
+const usernameSchema = z.string().trim().regex(SSH_USERNAME_REGEX, {
+  message: 'username may contain letters, digits, ".", "_" and "-" (max 64 characters, not starting with "-")'
+});
+const nameSchema = z.string().trim().min(1).max(200);
+
+/** Credential names are unique ignoring case (they identify the credential in the UI, audit log and discovery). */
+async function credentialNameTaken(name: string, exceptId: string | null): Promise<boolean> {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM ssh_credentials WHERE lower(name) = lower($1) AND ($2::uuid IS NULL OR id <> $2::uuid) LIMIT 1`,
+    [name, exceptId]
+  );
+  return !!rows[0];
+}
+const CREDENTIAL_NAME_EXISTS = { error: 'credential_name_exists', message: 'An SSH credential with this name already exists (names are compared ignoring case).' } as const;
 
 export const sshCredentialsRouter = Router();
 sshCredentialsRouter.use(requireAuth, requireRole('admin'));
@@ -77,8 +97,8 @@ async function checkScope(scopeType: ScopeType, scopeId: string | null | undefin
 const sudoModeSchema = z.enum(['NOPASSWD', 'LOGIN_PASSWORD', 'SUDO_PASSWORD']);
 
 const baseCredentialSchema = z.object({
-  name: z.string().min(1),
-  username: z.string().min(1),
+  name: nameSchema,
+  username: usernameSchema,
   scopeType: scopeTypeSchema.default('GLOBAL'),
   scopeId: z.string().uuid().optional().nullable(),
   priority: z.number().int().min(-1000).max(1000).default(0),
@@ -128,8 +148,9 @@ function keyProblem(check: PrivateKeyCheck): { error: string; message: string } 
 
 sshCredentialsRouter.post('/', async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
+  if (await credentialNameTaken(b.name, null)) return res.status(409).json(CREDENTIAL_NAME_EXISTS);
 
   if (hasLineBreak(b.sudoPassword) || (b.authMethod === 'KEY' && hasLineBreak(b.passphrase)) || (b.authMethod === 'PASSWORD' && b.sudoMode === 'LOGIN_PASSWORD' && hasLineBreak(b.password))) {
     return res.status(400).json({ error: 'invalid_body', message: 'Passwords and passphrases must not contain line breaks.' });
@@ -184,8 +205,8 @@ sshCredentialsRouter.post('/', async (req, res) => {
 });
 
 const updateSchema = z.object({
-  name: z.string().min(1).optional(),
-  username: z.string().min(1).optional(),
+  name: nameSchema.optional(),
+  username: usernameSchema.optional(),
   /** Changing the scope: send scopeType (+ scopeId for TAG/VLAN/HOST). scopeId alone keeps the type. */
   scopeType: scopeTypeSchema.optional(),
   scopeId: z.string().uuid().optional().nullable(),
@@ -201,9 +222,10 @@ const updateSchema = z.object({
 
 sshCredentialsRouter.put('/:id', async (req, res) => {
   const parsed = updateSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
   if (!z.string().uuid().safeParse(req.params.id).success) return res.status(404).json({ error: 'not_found' });
+  if (b.name && (await credentialNameTaken(b.name, req.params.id))) return res.status(409).json(CREDENTIAL_NAME_EXISTS);
 
   const { rows: existingRows } = await pool.query(`SELECT * FROM ssh_credentials WHERE id=$1`, [req.params.id]);
   const cur = existingRows[0];
@@ -236,7 +258,13 @@ sshCredentialsRouter.put('/:id', async (req, res) => {
   // Passphrase change: validate against the stored key first.
   let passphraseSecretId: string | null | undefined; // undefined = unchanged
   if (b.passphrase !== undefined && authMethod === 'KEY') {
-    const pem = (await readSecretPlaintext(cur.private_key_secret_id)).toString('utf8');
+    let pem: string;
+    try {
+      pem = (await readSecretPlaintext(cur.private_key_secret_id)).toString('utf8');
+    } catch (e) {
+      if (e instanceof SecretDecryptError) return res.status(500).json({ error: e.code, message: e.message });
+      throw e;
+    }
     const check = await checkPrivateKey(pem.trim(), b.passphrase || undefined);
     const problem = keyProblem(check);
     if (problem) return res.status(400).json(problem);
@@ -338,6 +366,23 @@ sshCredentialsRouter.delete('/:id', async (req, res) => {
     });
   }
 
+  // Hosts that currently use this credential through its scope (explicit assignments are refused above): deleting it
+  // silently switches them to another credential (or none), so it needs force=true and the audit lists them.
+  const { rows: effective } = await pool.query(
+    `SELECT h.id, h.hostname FROM hosts h CROSS JOIN LATERAL (${EFFECTIVE_CREDENTIAL_LATERAL}) ec
+      WHERE ec.cred_id = $1 ORDER BY h.hostname`,
+    [cur.id]
+  );
+  const force = req.query.force === 'true' || req.query.force === '1';
+  if (effective.length > 0 && !force) {
+    return res.status(409).json({
+      error: 'credential_in_effective_use',
+      message: `${effective.length} host(s) currently use this credential through its ${String(cur.scope_type).toLowerCase()} scope (${effective.slice(0, 20).map((h: any) => h.hostname).join(', ')}${effective.length > 20 ? ', ...' : ''}). They would switch to another credential. Delete with force=true to confirm.`,
+      hosts: effective.slice(0, 100).map((h: any) => h.hostname),
+      hostCount: effective.length
+    });
+  }
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -356,10 +401,11 @@ sshCredentialsRouter.delete('/:id', async (req, res) => {
   }
 
   await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-    [req.auth!.username, 'SSH_CREDENTIAL_DELETE', 'ssh_credential', cur.id, JSON.stringify({
-      name: cur.name, username: cur.username, scopeType: cur.scope_type, scopeId: cur.scope_id
+    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, ip_address, metadata)
+     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5, $6)`,
+    [req.auth!.username, 'SSH_CREDENTIAL_DELETE', 'ssh_credential', cur.id, auditIpFromRequest(req), JSON.stringify({
+      name: cur.name, username: cur.username, scopeType: cur.scope_type, scopeId: cur.scope_id,
+      ...(effective.length ? { forced: true, affectedHostCount: effective.length, affectedHosts: effective.slice(0, 500).map((h: any) => ({ id: h.id, hostname: h.hostname })) } : {})
     })]
   );
   res.json({ ok: true });

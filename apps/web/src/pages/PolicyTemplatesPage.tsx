@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { api, errorMessage } from '../lib/api';
+import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
 
 const EMPTY_RULE_FORM = { direction: 'IN', action: 'ALLOW', protocol: 'tcp', ports: '', sourceType: 'CIDR', sourceValue: '0.0.0.0/0', logMode: 'NONE', comment: '', destinationType: 'CIDR', destinationValue: '' };
@@ -120,11 +120,26 @@ export function PolicyTemplatesPage() {
     if (template && parseInt(template.rule_count) === 0) {
       if (!confirm('This template has 0 rules. The instantiated policy will have no firewall rules (only baseline rules will apply at deploy time). Continue anyway?')) return;
     }
-    try {
-      const result = await api.templates.instantiate(templateId);
-      alert(`Created policy set "${result.policySet.name}" with ${result.rulesCreated} rules (DRAFT). Go to Policy Sets to review and add more rules.`);
-      load();
-    } catch (e: any) { setError(errorMessage(e)); }
+    let body: { name?: string } | undefined;
+    for (;;) {
+      try {
+        const result = await api.templates.instantiate(templateId, body);
+        alert(`Created policy set "${result.policySet.name}" with ${result.rulesCreated} rules (DRAFT). Go to Policy Sets to review and add more rules.`);
+        load();
+      } catch (e: any) {
+        if (isApiError(e) && e.code === 'policy_set_name_taken') {
+          // Policy set names are unique (case-insensitively): ask for another one and try again.
+          const name = prompt(`${e.message}\n\nName for the new policy set:`, `${body?.name ?? template?.name ?? 'Policy'} (copy)`);
+          if (name && name.trim()) { body = { name: name.trim() }; continue; }
+          setError(e.message);
+        } else if (isApiError(e) && e.code === 'host_ids_required') {
+          setError(`${e.message} This template has no target tag, so the new policy set would cover no host: give the template a target tag, or create the policy set under Policy Sets and pick its hosts there.`);
+        } else {
+          setError(errorMessage(e));
+        }
+      }
+      return;
+    }
   };
 
   const deleteTemplate = async (id: string) => {

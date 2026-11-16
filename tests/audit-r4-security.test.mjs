@@ -164,8 +164,10 @@ test('CSV import: operator rows that set or change the SSH target fail, others a
   assert.deepEqual(res.body.results.map((r) => r.success), [true, false, true, false, false]);
   for (const r of res.body.results.filter((x) => !x.success)) assert.equal(r.error, SSH_TARGET_FORBIDDEN.message);
   assert.equal(inserts.length, 2);
-  // the update flags tell the upsert that the IP/port columns are present
-  assert.deepEqual(inserts[0].slice(6), [true, true]);
+  // the update flags tell the upsert which values were given (audit r6 E-07: an empty cell keeps the value, like a
+  // missing column): new1 has empty IP/port cells, old1 gives both; vlan/backend/enabled columns are absent
+  assert.deepEqual(inserts[0].slice(6), [false, false, false, false, false]);
+  assert.deepEqual(inserts[1].slice(6), [true, true, false, false, false]);
   await new Promise((r) => setTimeout(r, 50)); // let the background tag-rule evaluation hit the mocked pool
 });
 
