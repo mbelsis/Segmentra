@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-import { api, errorMessage } from '../lib/api';
+import { api, errorMessage, isApiError } from '../lib/api';
 import { K8sCredentialsPanel } from '../components/K8sCredentialsPanel';
 
 type SudoMode = 'NOPASSWD' | 'LOGIN_PASSWORD' | 'SUDO_PASSWORD';
@@ -290,7 +290,7 @@ export function AdminPage() {
       return;
     }
     if (userForm.password.length < 8) {
-      setError('Password must be at least 8 characters');
+      setError('Password must be at least 8 characters (12 on a production install)');
       return;
     }
     setLoading(true); setError(''); setSuccess('');
@@ -337,7 +337,7 @@ export function AdminPage() {
 
   async function resetUserPassword() {
     if (!resetPasswordUserId || newPassword.length < 8) {
-      setError('Password must be at least 8 characters');
+      setError('Password must be at least 8 characters (12 on a production install)');
       return;
     }
     setLoading(true); setError(''); setSuccess('');
@@ -359,7 +359,23 @@ export function AdminPage() {
       setSuccess(`User "${username}" deleted`);
       loadData();
       setTimeout(() => setSuccess(''), 3000);
-    } catch (e: any) { setError(String(e?.message ?? e)); }
+    } catch (e: any) {
+      // Users with history (audit records, approvals, deployments) cannot be deleted: offer to deactivate instead.
+      if (isApiError(e) && e.code === 'user_in_use') {
+        if (!confirm(`${e.message}\n\nDeactivate "${username}" now? They can no longer sign in; their history is kept.`)) {
+          setError(e.message);
+          return;
+        }
+        try {
+          await api.users.update(id, { isActive: false });
+          setSuccess(`User "${username}" deactivated (kept because of their history)`);
+          loadData();
+          setTimeout(() => setSuccess(''), 3000);
+        } catch (e2: any) { setError(errorMessage(e2)); }
+        return;
+      }
+      setError(String(e?.message ?? e));
+    }
   }
 
   function startEditUser(u: any) {
@@ -502,7 +518,23 @@ export function AdminPage() {
     setError('');
     setSuccess('');
     try {
-      await api.deleteSshCredential(c.id);
+      try {
+        await api.deleteSshCredential(c.id);
+      } catch (e: any) {
+        if (!isApiError(e) || e.code !== 'credential_in_effective_use') throw e;
+        // Hosts use this credential right now: name them and ask before switching them to another credential.
+        const hosts: string[] = Array.isArray(e.body?.hosts) ? e.body.hosts : [];
+        const count = Number(e.body?.hostCount ?? hosts.length);
+        const list = hosts.slice(0, 15).join(', ') + (count > Math.min(hosts.length, 15) ? `, ... (${count} in total)` : '');
+        if (!window.confirm(
+          `${count} host(s) currently use "${c.name}": ${list}.\n\n` +
+          'Deleting it switches them to the next matching credential (or none, so deployments to them fail). Delete anyway?'
+        )) {
+          setError(e.message);
+          return;
+        }
+        await api.deleteSshCredential(c.id, { force: true });
+      }
       setSuccess('SSH credential deleted');
       await loadData();
       setTimeout(() => setSuccess(''), 3000);
@@ -609,7 +641,7 @@ export function AdminPage() {
             {!editingUser && (
               <div className="form-group">
                 <label>Password *</label>
-                <input type="password" value={userForm.password} onChange={e => setUserForm(f => ({ ...f, password: e.target.value }))} placeholder="Minimum 8 characters" />
+                <input type="password" value={userForm.password} onChange={e => setUserForm(f => ({ ...f, password: e.target.value }))} placeholder="Minimum 12 characters (8 in development)" />
               </div>
             )}
           </div>
@@ -646,7 +678,7 @@ export function AdminPage() {
           <h3>Reset Password</h3>
           <div className="form-group">
             <label>New Password *</label>
-            <input type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} placeholder="Minimum 8 characters" />
+            <input type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} placeholder="Minimum 12 characters (8 in development)" />
           </div>
           <div className="form-actions" style={{ marginTop: 12 }}>
             <button onClick={resetUserPassword} className="btn-primary" disabled={loading || newPassword.length < 8}>Reset Password</button>

@@ -1,6 +1,7 @@
 import dgram from 'node:dgram';
 import net from 'node:net';
 import { pool } from '../db/pool.js';
+import { BlockedDestinationError, destinationChecksDisabled, isBlockedAddress, isBlockedHostname, normalizeHost, safeLookup } from '../lib/safe-http.js';
 import { loadFullConfig } from './config-secrets.js';
 import { maskConfigSecrets } from './secret-mask.js';
 
@@ -13,6 +14,12 @@ interface SyslogConfig {
 }
 
 export type SiemAuditEvent = {
+  /** audit_events.id (sent as the eventId SD parameter so a receiver can deduplicate and correlate with /api/audit). */
+  id?: string;
+  /** audit_events.timestamp: the RFC 5424 TIMESTAMP is the time of the event, not the time it was sent. */
+  timestamp?: Date | string;
+  /** Source IP recorded with the event (audit_events.ip_address). */
+  ipAddress?: string | null;
   action: string;
   actorUsername?: string;
   entityType: string;
@@ -25,36 +32,66 @@ export function escapeSdParamValue(value: string): string {
   return value.replace(/["\\\]]/g, '\\$&');
 }
 
-function sdParam(name: string, value: string, maxLen = 200): string {
+/**
+ * Neutralise control characters (below 0x20, and 0x7f) so a value can never end the syslog line and start a
+ * forged message (LF / CR on line-oriented collectors) or carry terminal escapes: each one becomes "#" plus its
+ * three-digit octal code, the rsyslog convention (LF -> "#012").
+ */
+export function neutralizeControlChars(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]/g, (c) => `#${c.charCodeAt(0).toString(8).padStart(3, '0')}`);
+}
+
+/** Marker appended to a value or to the SD element when something was cut. */
+export const SIEM_TRUNCATION_MARKER = '...(truncated)';
+const SD_VALUE_MAX = 200;
+const SD_META_MAX_KEYS = 10;
+
+function sdParam(name: string, value: string, maxLen = SD_VALUE_MAX): string {
   const safeName = name.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 32) || 'param';
-  // Truncate before escaping so we never cut an escape sequence in half.
-  return `${safeName}="${escapeSdParamValue(value.slice(0, maxLen))}"`;
+  // Neutralise, then truncate (with a marker), then escape, so we never cut an escape sequence in half.
+  let v = neutralizeControlChars(value);
+  if (v.length > maxLen) v = v.slice(0, maxLen - SIEM_TRUNCATION_MARKER.length) + SIEM_TRUNCATION_MARKER;
+  return `${safeName}="${escapeSdParamValue(v)}"`;
+}
+
+function eventTimestamp(ts: Date | string | undefined): string {
+  if (ts !== undefined && ts !== null) {
+    const d = ts instanceof Date ? ts : new Date(String(ts));
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  return new Date().toISOString();
 }
 
 export function buildSyslogMessage(event: SiemAuditEvent, config: Partial<SyslogConfig>): string {
-  const timestamp = new Date().toISOString();
+  const timestamp = eventTimestamp(event.timestamp);
   const hostname = 'segmentra';
   const appName = 'segmentra-audit';
-
-  // Build structured data (RFC 5424 SD-ELEMENT)
+  // Build structured data (RFC 5424 SD-ELEMENT). The first four parameters keep their historical order
+  // (collectors parse them positionally); eventId and sourceIp follow.
   const sdParams = [
     sdParam('action', event.action),
     sdParam('actor', event.actorUsername || 'system'),
     sdParam('entityType', event.entityType),
     sdParam('entityId', event.entityId),
+    ...(event.id ? [sdParam('eventId', event.id)] : []),
+    ...(event.ipAddress ? [sdParam('sourceIp', String(event.ipAddress))] : []),
   ];
   if (event.metadata && typeof event.metadata === 'object') {
-    // Add top-level metadata fields (limit to prevent oversized messages). Values under
+    // Add top-level metadata fields (limited to prevent oversized messages). Values under
     // secret-like keys (password, token, apiKey, ...) are masked as defense in depth: audit
     // metadata must never carry secrets, but it is written by many call sites.
-    const metaEntries = Object.entries(maskConfigSecrets(event.metadata)).slice(0, 10);
-    for (const [k, v] of metaEntries) {
-      const val = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    const allEntries = Object.entries(maskConfigSecrets(event.metadata));
+    for (const [k, v] of allEntries.slice(0, SD_META_MAX_KEYS)) {
+      const val = v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v);
       sdParams.push(sdParam(k, val));
+    }
+    if (allEntries.length > SD_META_MAX_KEYS) {
+      // Say what was left out so the receiver knows the metadata is incomplete (the full event is in /api/audit).
+      sdParams.push(sdParam('truncated', `${allEntries.length - SD_META_MAX_KEYS} more metadata keys: ${allEntries.slice(SD_META_MAX_KEYS).map(([k]) => k).join(',')}`));
     }
   }
   const structuredData = `[audit@segmentra ${sdParams.join(' ')}]`;
-  const msgText = `${event.action} by ${event.actorUsername || 'system'} on ${event.entityType}:${event.entityId}`;
+  const msgText = neutralizeControlChars(`${event.action} by ${event.actorUsername || 'system'} on ${event.entityType}:${event.entityId}`);
 
   const facility = config.facility ?? 13; // default: audit
   const severity = config.severity ?? 6; // default: informational
@@ -68,6 +105,23 @@ function parseConfig(raw: unknown): Partial<SyslogConfig> {
   return (typeof raw === 'string' ? JSON.parse(raw) : raw ?? {}) as Partial<SyslogConfig>;
 }
 
+/**
+ * Static destination check for a SIEM collector host, the same rules as webhook URLs (lib/safe-http.ts):
+ * loopback, link-local / cloud metadata and unspecified addresses and names such as "localhost" or
+ * "metadata.google.internal" are refused unless SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true; RFC1918 is allowed.
+ * DNS names are checked again at send time (safeLookup), so a name that later resolves to a blocked
+ * address is refused too. Returns an error message, or null when the host is acceptable.
+ */
+export function siemDestinationError(rawHost: unknown): string | null {
+  if (typeof rawHost !== 'string' || !rawHost.trim()) return 'SIEM integration config requires "host"';
+  const host = normalizeHost(rawHost.trim());
+  if (/[\s/]/.test(host)) return `SIEM host "${host}" is not a host name or IP address`;
+  if (destinationChecksDisabled()) return null;
+  if (isBlockedHostname(host)) return `destination host "${host}" is not allowed`;
+  if (net.isIP(host) && isBlockedAddress(host)) return `destination address ${host} is not allowed`;
+  return null;
+}
+
 /** Send one event to one SIEM config. Throws on misconfiguration or transport errors. */
 export async function sendEventToSiem(rawConfig: unknown, event: SiemAuditEvent): Promise<void> {
   const config = parseConfig(rawConfig);
@@ -76,11 +130,14 @@ export async function sendEventToSiem(rawConfig: unknown, event: SiemAuditEvent)
   }
   const port = Number(config.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid SIEM port');
+  const destError = siemDestinationError(config.host);
+  if (destError) throw new BlockedDestinationError(destError);
+  const host = normalizeHost(String(config.host).trim());
   const message = buildSyslogMessage(event, config);
   if ((config.protocol ?? 'udp') === 'udp') {
-    await sendUdp(config.host, port, message);
+    await sendUdp(host, port, message);
   } else {
-    await sendTcp(config.host, port, message);
+    await sendTcp(host, port, message);
   }
 }
 
@@ -129,8 +186,8 @@ export async function getEnabledSiemConfigs(): Promise<Partial<SyslogConfig>[]> 
  * Send a syslog message (RFC 5424 format) to every enabled SIEM collector.
  * Never throws; returns how many collectors accepted the message and how many there were.
  *
- * Do not call this for audit events: every audit_events row is forwarded exactly once by
- * siem-audit-listener.ts (DB trigger + LISTEN). Calling it as well would send duplicates.
+ * Do not call this for audit events: every audit_events row is forwarded by siem-audit-listener.ts
+ * (DB trigger + LISTEN, two-phase claim). Calling it as well would send duplicates.
  */
 export async function forwardAuditToSiem(event: SiemAuditEvent): Promise<{ sent: number; targets: number }> {
   let sent = 0;
@@ -156,12 +213,25 @@ export async function forwardAuditToSiem(event: SiemAuditEvent): Promise<{ sent:
 
 function sendUdp(host: string, port: number, message: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const client = dgram.createSocket(net.isIPv6(host) ? 'udp6' : 'udp4');
-    const buf = Buffer.from(message, 'utf8');
-    client.send(buf, 0, buf.length, port, host, (err) => {
-      client.close();
-      if (err) reject(err);
-      else resolve();
+    // The destination is resolved once with safeLookup (refused when it points at a blocked address) and
+    // the datagram goes to that address. The socket itself must NOT use safeLookup: dgram also resolves
+    // its own bind address (0.0.0.0 / ::) through the socket's lookup, which the check would refuse and
+    // emit as an unhandled socket error.
+    safeLookup(host, { all: false }, (lookupErr, address, family) => {
+      if (lookupErr) return reject(lookupErr);
+      const ip = String(address);
+      const client = dgram.createSocket(family === 6 || net.isIPv6(ip) ? 'udp6' : 'udp4');
+      let settled = false;
+      const finish = (err?: Error | null) => {
+        if (settled) return;
+        settled = true;
+        try { client.close(); } catch { /* already closed */ }
+        if (err) reject(err);
+        else resolve();
+      };
+      client.on('error', (err) => finish(err));
+      const buf = Buffer.from(message, 'utf8');
+      client.send(buf, 0, buf.length, port, ip, (err) => finish(err));
     });
   });
 }
@@ -174,7 +244,7 @@ function sendTcp(host: string, port: number, message: string): Promise<void> {
       reject(new Error('TCP syslog connection timeout'));
     }, 5000);
 
-    client.connect(port, host, () => {
+    client.connect({ port, host, lookup: safeLookup as any }, () => {
       // TCP syslog with octet-counting framing (RFC 6587): MSG-LEN SP SYSLOG-MSG
       client.write(`${Buffer.byteLength(message, 'utf8')} ${message}`, () => {
         clearTimeout(timeout);

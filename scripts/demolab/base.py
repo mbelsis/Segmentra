@@ -159,11 +159,20 @@ def ensure_siem(api, state):
             "type": "siem", "provider": "syslog", "name": name, "description": "Sample SIEM from scripts/demo-lab.py", "enabled": True,
             "config": {"host": host, "port": port, "protocol": protocol},
         }
+        ok = (200, 201, 400)
         if name in existing:
-            api.request("PUT", f"/integrations/{existing[name]['id']}", body)
-            ids[protocol] = existing[name]["id"]
+            status, result = api.request("PUT", f"/integrations/{existing[name]['id']}", body, ok=ok)
         else:
-            ids[protocol] = api.post("/integrations", body)["integration"]["id"]
+            status, result = api.request("POST", "/integrations", body, ok=ok)
+        if status == 400:
+            hint = ""
+            if published:
+                # The API refuses loopback SIEM/webhook targets unless SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true (start.sh,
+                # run.sh, start.bat and run.ps1 set it in development mode).
+                hint = (f"\nThe sample SIEM listens on {host}:{port}, a loopback address. Start the API with "
+                        "SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true (the development start scripts set it by default).")
+            raise LabError(f"Segmentra refused the SIEM integration {name}: {result.get('message') or result.get('error')}{hint}")
+        ids[protocol] = existing[name]["id"] if name in existing else result["integration"]["id"]
     return ids
 
 

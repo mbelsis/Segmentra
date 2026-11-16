@@ -58,6 +58,27 @@ export function isValidCidr(value: string | null | undefined): boolean {
   return parseCidr(value) !== null;
 }
 
+/**
+ * An address Segmentra may connect to as a host (management IP, Swarm address, enforcement point): a valid
+ * IPv4/IPv6 address that is not unspecified (0.0.0.0, ::) and not IPv4-mapped IPv6 (::ffff:a.b.c.d, which
+ * would let one machine appear under two different addresses).
+ */
+export function isUsableHostAddress(value: string | null | undefined): boolean {
+  const v = String(value ?? '').trim();
+  const family = net.isIP(v);
+  if (family === 0) return false;
+  const p = parseCidr(v)!;
+  if (p.network === 0n) return false;
+  if (family === 6 && p.network >> 32n === 0xffffn) return false;
+  return true;
+}
+
+/** A CIDR that covers every address of its family (0.0.0.0/0, ::/0 and equivalent spellings). */
+export function isAllAddressesCidr(value: string | null | undefined): boolean {
+  const p = parseCidr(value);
+  return !!p && p.prefix === 0;
+}
+
 function maskFor(c: ParsedCidr, prefix: number): bigint {
   return prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(c.bits - prefix);
 }

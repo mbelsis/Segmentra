@@ -23,7 +23,9 @@ import { api } from '../lib/api';
 interface DashboardStats {
   totalDeployments: number;
   runningDeployments: number;
+  /** SUCCEEDED / (SUCCEEDED + FAILED + PARTIAL + CANCELLED); EXPIRED and unfinished runs are not counted. */
   successRate: number;
+  deploymentOutcomes?: { succeeded: number; failed: number; partial: number; cancelled: number; finished: number };
   statusBreakdown: Array<{ status: string; count: number }>;
   topDeployers: Array<{ userId: string; username: string; displayName: string | null; deploymentCount: number }>;
   recentDeployments: any[];
@@ -43,10 +45,13 @@ interface DashboardStats {
     progressPercent: number;
   }>;
   deploymentActivity: Array<{
+    /** UTC calendar day, YYYY-MM-DD */
     date: string;
     total: number;
     succeeded: number;
     failed: number;
+    partial?: number;
+    cancelled?: number;
     running: number;
   }>;
 }
@@ -165,6 +170,20 @@ export function DashboardPage() {
         <div className="card stat-card">
           <div style={{ fontSize: 10.5, color: '#97846c', marginBottom: 2, textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Success Rate</div>
           <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.2, color: stats.successRate >= 90 ? '#5a7a3a' : stats.successRate >= 70 ? '#c47a1a' : '#a63d2f' }}>{stats.successRate}%</div>
+          {stats.deploymentOutcomes && (
+            <div
+              style={{ fontSize: 11, color: '#97846c', marginTop: 2 }}
+              title="Succeeded out of all finished deployments (succeeded, failed, partial, cancelled); expired and unfinished ones are not counted"
+            >
+              {stats.deploymentOutcomes.succeeded} of {stats.deploymentOutcomes.finished} finished
+              {(stats.deploymentOutcomes.partial > 0 || stats.deploymentOutcomes.cancelled > 0 || stats.deploymentOutcomes.failed > 0) &&
+                ` (${[
+                  stats.deploymentOutcomes.failed > 0 ? `${stats.deploymentOutcomes.failed} failed` : '',
+                  stats.deploymentOutcomes.partial > 0 ? `${stats.deploymentOutcomes.partial} partial` : '',
+                  stats.deploymentOutcomes.cancelled > 0 ? `${stats.deploymentOutcomes.cancelled} cancelled` : '',
+                ].filter(Boolean).join(', ')})`}
+            </div>
+          )}
         </div>
         <div className="card stat-card">
           <div style={{ fontSize: 10.5, color: '#97846c', marginBottom: 2, textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Succeeded</div>
@@ -398,9 +417,12 @@ export function DashboardPage() {
           <ResponsiveContainer width="100%" height={350}>
             <AreaChart
               data={stats.deploymentActivity.map((d) => ({
-                date: new Date(d.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+                // d.date is a UTC day (YYYY-MM-DD): format it in UTC so it does not shift a day west of UTC.
+                date: new Date(`${d.date}T00:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }),
                 succeeded: d.succeeded,
                 failed: d.failed,
+                partial: d.partial ?? 0,
+                cancelled: d.cancelled ?? 0,
                 running: d.running,
                 total: d.total
               }))}
@@ -439,6 +461,8 @@ export function DashboardPage() {
                 fill="url(#colorFailed)"
                 name="Failed"
               />
+              <Area type="monotone" dataKey="partial" stackId="1" stroke="#FF9800" fill="#FF9800" fillOpacity={0.35} name="Partial" />
+              <Area type="monotone" dataKey="cancelled" stackId="1" stroke="#999" fill="#999" fillOpacity={0.3} name="Cancelled" />
               <Line type="monotone" dataKey="total" stroke="#2196F3" strokeWidth={2} name="Total" />
             </AreaChart>
           </ResponsiveContainer>

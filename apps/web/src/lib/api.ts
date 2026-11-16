@@ -62,6 +62,14 @@ export function errorMessage(e: unknown): string {
   return details ? `${base} (${details})` : base;
 }
 
+/** Result line of a deployment stop/cancel (`hostsSkipped` / `hostsStillRunning` from the API). */
+export function cancelResultText(r: { hostsSkipped?: number; hostsStillRunning?: number } | null | undefined): string {
+  const skipped = Number(r?.hostsSkipped ?? 0);
+  const running = Number(r?.hostsStillRunning ?? 0);
+  return `Deployment stopped: ${skipped} host(s) not started were skipped` +
+    (running > 0 ? `; ${running} host(s) already running will finish and record their real outcome.` : '.');
+}
+
 let redirectingToLogin = false;
 
 function handleUnauthorized(path: string) {
@@ -131,6 +139,13 @@ function dispositionFilename(resp: Response, fallback: string): string {
   return /filename="([^"]+)"/.exec(disposition)?.[1] ?? fallback;
 }
 
+/** Query string for the paged session-log endpoints. */
+function logPageQuery(page: { flowOffset?: number; flowLimit?: number; entryOffset?: number; entryLimit?: number }): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(page)) if (v !== undefined) q.append(k, String(v));
+  return q.toString();
+}
+
 type HostListParams = { hostname?: string; ip?: string; tag?: string; vlan?: string; enabled?: boolean; page?: number; limit?: number };
 
 function fetchHosts(params?: HostListParams) {
@@ -194,7 +209,7 @@ export const api = {
   bulkAssignVlan: (hostIds: string[], vlanId: string | null) => request<{ ok: boolean; updated: number }>('/hosts/bulk/assign-vlan', { method: 'POST', body: JSON.stringify({ hostIds, vlanId }) }),
   bulkAssignTag: (hostIds: string[], tagId: string) => request<{ ok: boolean; added: number }>('/hosts/bulk/assign-tag', { method: 'POST', body: JSON.stringify({ hostIds, tagId }) }),
   bulkSetEnabled: (hostIds: string[], enabled: boolean) => request<{ ok: boolean; updated: number }>('/hosts/bulk/set-enabled', { method: 'POST', body: JSON.stringify({ hostIds, enabled }) }),
-  bulkImportHosts: (csvData: string) => request<{ imported: number; failed: number; results: Array<{ hostname: string; success: boolean; error?: string }> }>('/hosts/bulk/import', { method: 'POST', body: JSON.stringify({ csvData }) }),
+  bulkImportHosts: (csvData: string) => request<{ imported: number; failed: number; results: Array<{ hostname: string; success: boolean; error?: string }>; ignoredColumns?: string[] }>('/hosts/bulk/import', { method: 'POST', body: JSON.stringify({ csvData }) }),
 
   tags: () => request<{ tags: any[] }>('/tags'),
   createTag: (b: any) => request<{ tag: any }>('/tags', { method: 'POST', body: JSON.stringify(b) }),
@@ -245,8 +260,12 @@ export const api = {
     request<{ rule: any }>(`/policy-rules/${ruleId}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteRule: (ruleId: string) =>
     request<{ ok: boolean }>(`/policy-rules/${ruleId}`, { method: 'DELETE' }),
-  submitApproval: (versionId: string, reason?: string) =>
-    request<{ version: any }>(`/policy-versions/${versionId}/submit-approval`, { method: 'POST', body: JSON.stringify(reason?.trim() ? { reason: reason.trim() } : {}) }),
+  /** Submit for approval. A version without rules is refused (400 empty_version) unless allowEmpty is true. */
+  submitApproval: (versionId: string, reason?: string, opts: { allowEmpty?: boolean } = {}) =>
+    request<{ version: any }>(`/policy-versions/${versionId}/submit-approval`, {
+      method: 'POST',
+      body: JSON.stringify({ ...(reason?.trim() ? { reason: reason.trim() } : {}), ...(opts.allowEmpty ? { allowEmpty: true } : {}) })
+    }),
   deploymentCreators: () => request<{ creators: Array<{ username: string; display_name: string | null; deployments: number }> }>(`/deployments/creators`),
   myApprovalRequests: () => request<{
     requests: Array<{
@@ -266,7 +285,15 @@ export const api = {
     }>;
   }>(`/policy-versions/my-requests`),
   pendingApprovals: () => request<{ versions: any[] }>(`/policy-versions/pending-approval`),
-  approve: (versionId: string) => request<{ version: any }>(`/policy-versions/${versionId}/approve`, { method: 'POST' }),
+  /**
+   * Approve. expectedSubmittedAt = the submitted_at of the version the approver reviewed: the API answers
+   * 409 version_changed when the version was resubmitted since (reload and review again).
+   */
+  approve: (versionId: string, expectedSubmittedAt?: string | null) =>
+    request<{ version: any }>(`/policy-versions/${versionId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(expectedSubmittedAt ? { expectedSubmittedAt } : {})
+    }),
   reject: (versionId: string, reason: string) =>
     request<{ version: any }>(`/policy-versions/${versionId}/reject`, { method: 'POST', body: JSON.stringify({ reason }) }),
   cloneVersion: (versionId: string) =>
@@ -310,13 +337,20 @@ export const api = {
     return request<{ deployments: any[]; pagination: { page: number; limit: number; total: number; totalPages: number } }>(`/deployments${queryString ? `?${queryString}` : ''}`);
   },
   deployment: (deploymentId: string) => request<{ deployment: any }>(`/deployments/${deploymentId}`),
-  createDeployment: (b: any) => request<{ deployment: any }>('/deployments', { method: 'POST', body: JSON.stringify(b) }),
+  /**
+   * 201 body: the deployment (requires_approval + approval_reason when it needs a deployment approval, e.g. targets
+   * outside the policy set's scope) and, for CANARY / PROGRESSIVE, the lockout `safetyCheck` result.
+   */
+  createDeployment: (b: any) => request<{ deployment: any; safetyCheck?: any }>('/deployments', { method: 'POST', body: JSON.stringify(b) }),
   startDeployment: (deploymentId: string, opts: { acceptReadinessNotes?: boolean } = {}) =>
     request<any>(`/deployments/${deploymentId}/start`, { method: 'POST', body: JSON.stringify(opts) }),
   pauseDeployment: (deploymentId: string) => request<{ ok: boolean }>(`/deployments/${deploymentId}/pause`, { method: 'POST' }),
   resumeDeployment: (deploymentId: string) => request<{ ok: boolean }>(`/deployments/${deploymentId}/resume`, { method: 'POST' }),
-  stopDeployment: (deploymentId: string) => request<{ ok: boolean }>(`/deployments/${deploymentId}/stop`, { method: 'POST' }),
-  cancelDeployment: (deploymentId: string) => request<{ ok: boolean }>(`/deployments/${deploymentId}/cancel`, { method: 'POST' }),
+  // Stop/cancel: only hosts that had not started are skipped; hosts already running finish and record their real outcome.
+  stopDeployment: (deploymentId: string) =>
+    request<{ ok: boolean; hostsSkipped?: number; hostsStillRunning?: number }>(`/deployments/${deploymentId}/stop`, { method: 'POST' }),
+  cancelDeployment: (deploymentId: string) =>
+    request<{ ok: boolean; hostsSkipped?: number; hostsStillRunning?: number }>(`/deployments/${deploymentId}/cancel`, { method: 'POST' }),
   retryFailedHosts: (deploymentId: string) => request<{ ok: boolean; deployment: any; hostsReset: number }>(`/deployments/${deploymentId}/retry-failed`, { method: 'POST' }),
   approveDeployment: (deploymentId: string) => request<{ deployment: any }>(`/deployments/${deploymentId}/approve`, { method: 'POST' }),
   deploymentHosts: (deploymentId: string) => request<{ hosts: any[] }>(`/deployments/${deploymentId}/hosts`),
@@ -353,13 +387,14 @@ export const api = {
         warnings: Number(resp.headers.get('x-segmentra-backup-warnings') || 0)
       };
     },
+    /** The file is sent as it is (raw body, no JSON wrapping, so the size limit applies to the file itself). */
     import: (content: string, dryRun: boolean) =>
       request<{
         dryRun: boolean;
         counts: Record<string, { created: number; skipped: number }>;
         warnings: string[];
         problems: Array<{ path: string; message: string }>;
-      }>(`/backup/import?dryRun=${dryRun}`, { method: 'POST', body: JSON.stringify({ content }) })
+      }>(`/backup/import?dryRun=${dryRun}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: content })
   },
   executorSetting: () => request<{ executor: string }>('/admin/executor-setting'),
   putExecutorSetting: (b: any) => request<{ executor: string }>('/admin/executor-setting', { method: 'PUT', body: JSON.stringify(b) }),
@@ -369,7 +404,10 @@ export const api = {
   sshCredentials: () => request<{ sshCredentials: any[] }>('/ssh-credentials'),
   createSshCredential: (b: any) => request<{ sshCredential: any }>('/ssh-credentials', { method: 'POST', body: JSON.stringify(b) }),
   updateSshCredential: (id: string, b: any) => request<{ sshCredential: any }>(`/ssh-credentials/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
-  deleteSshCredential: (id: string) => request<{ ok: boolean }>(`/ssh-credentials/${id}`, { method: 'DELETE' }),
+  // force: delete even though hosts use it right now (they switch to the next matching credential); the API answers
+  // 409 credential_in_effective_use with `hosts` / `hostCount` otherwise.
+  deleteSshCredential: (id: string, opts?: { force?: boolean }) =>
+    request<{ ok: boolean }>(`/ssh-credentials/${id}${opts?.force ? '?force=true' : ''}`, { method: 'DELETE' }),
 
   dashboardStats: () => request<{
     totalDeployments: number;
@@ -420,8 +458,13 @@ export const api = {
         hostDeploymentMessage: string | null;
         /** True for the deployment whose rules are currently active on the host. */
         current?: boolean;
+        /** False for the current deployment while a log-only session runs on the host. */
+        enforced?: boolean;
         rules: any[];
       }>;
+      /** Learning / policy-test session running on the host (it enforces nothing until it ends), with an explanation. */
+      activeSession?: { kind: 'learning' | 'policy_test' | string; id: string; status: string } | null;
+      notice?: string;
     }>(`/troubleshoot/hosts/${hostId}/policies`),
     policyVersionHosts: (versionId: string) => request<{
       policyVersion: any;
@@ -464,13 +507,18 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(params)
         }),
-      listSessions: () => request<{ sessions: any[] }>('/troubleshoot/audit/sessions'),
+      /** Paged (limit 1..200, default 50); log_data is only a summary (counts, errors): logs via getSessionLogs. */
+      listSessions: (params: { limit?: number; offset?: number } = {}) =>
+        request<{ sessions: any[]; total?: number; limit?: number; offset?: number; hasMore?: boolean }>(
+          `/troubleshoot/audit/sessions?limit=${params.limit ?? 50}&offset=${params.offset ?? 0}`),
       getSession: (id: string) => request<{ session: any }>(`/troubleshoot/audit/sessions/${id}`),
       restoreSession: (id: string) =>
         request<{ success: boolean; flows: any[]; entryCount: number }>(`/troubleshoot/audit/sessions/${id}/restore`, {
           method: 'POST'
         }),
-      getSessionLogs: (id: string) => request<{ logData: any }>(`/troubleshoot/audit/sessions/${id}/logs`),
+      /** One page of the collected log: flows (flowOffset/flowLimit, max 5000) and entries (entryOffset/entryLimit, max 1000). */
+      getSessionLogs: (id: string, page: { flowOffset?: number; flowLimit?: number; entryOffset?: number; entryLimit?: number } = {}) =>
+        request<{ logData: any }>(`/troubleshoot/audit/sessions/${id}/logs?${logPageQuery(page)}`),
       cancelSession: (id: string) =>
         request<{ success: boolean }>(`/troubleshoot/audit/sessions/${id}/cancel`, {
           method: 'POST'
@@ -501,7 +549,13 @@ export const api = {
   checkHostCompliance: (hostId: string) => request<{
     hostId: string;
     hostname: string;
-    status: 'compliant' | 'drifted' | 'unknown' | 'error';
+    /** Other values may be added by newer APIs: render them neutrally. */
+    status: 'compliant' | 'drifted' | 'unknown' | 'error' | (string & {});
+    /** Why the host is drifted beyond a hash mismatch, e.g. 'bypass_possible' (with the rules listed in bypassRules). */
+    reason?: string;
+    bypassRules?: string[];
+    message?: string | null;
+    activeSession?: { kind: 'learning' | 'policy_test'; id: string; status: string } | null;
     currentHash: string | null;
     expectedHash: string | null;
     backend: 'nftables' | 'iptables' | 'firewalld' | 'ufw';
@@ -540,7 +594,10 @@ export const api = {
     results: Array<{
       hostId: string;
       hostname: string;
-      status: 'compliant' | 'drifted' | 'unknown' | 'error';
+      status: 'compliant' | 'drifted' | 'unknown' | 'error' | (string & {});
+      reason?: string;
+      bypassRules?: string[];
+      message?: string | null;
       currentHash: string | null;
       expectedHash: string | null;
       error?: string;
@@ -732,14 +789,19 @@ export const api = {
 
   // === Capability 6: Policy Testing ===
   policyTest: {
-    listSessions: (params?: { hostId?: string; status?: string }) => {
+    /** Paged (limit 1..200, default 50); raw_log_data is only a summary: the log comes from getSession / logs. */
+    listSessions: (params?: { hostId?: string; status?: string; limit?: number; offset?: number }) => {
       const q = new URLSearchParams();
       if (params?.hostId) q.append('hostId', params.hostId);
       if (params?.status) q.append('status', params.status);
+      if (params?.limit) q.append('limit', String(params.limit));
+      if (params?.offset) q.append('offset', String(params.offset));
       const qs = q.toString();
-      return request<{ sessions: any[] }>(`/policy-test/sessions${qs ? `?${qs}` : ''}`);
+      return request<{ sessions: any[]; total?: number; limit?: number; offset?: number; hasMore?: boolean }>(`/policy-test/sessions${qs ? `?${qs}` : ''}`);
     },
-    getSession: (id: string) => request<{ session: any }>(`/policy-test/sessions/${id}`),
+    /** raw_log_data is paged like the logs endpoints (entryOffset/entryLimit, flowOffset/flowLimit). */
+    getSession: (id: string, page: { flowOffset?: number; flowLimit?: number; entryOffset?: number; entryLimit?: number } = {}) =>
+      request<{ session: any }>(`/policy-test/sessions/${id}?${logPageQuery(page)}`),
     start: (b: { policyVersionId: string; hostId: string; durationMinutes?: number }) =>
       request<{ session: any; message: string; compiled?: any }>('/policy-test/start', { method: 'POST', body: JSON.stringify(b) }),
     stop: (id: string) => request<{ session: any; message: string; flowCount: number; entryCount: number }>(`/policy-test/sessions/${id}/stop`, { method: 'POST' }),
@@ -769,7 +831,7 @@ export const api = {
     testConnection: (clusterId: string) =>
       request<{ ok: boolean; serverVersion?: string; message?: string }>(`/k8s/clusters/${clusterId}/test-connection`, { method: 'POST', body: '{}' }),
     applyPolicy: (clusterId: string, npId: string, b: { dryRun?: boolean; overwrite?: boolean } = {}) =>
-      request<{ ok: boolean; dryRun?: boolean; replaced?: boolean; replaces?: boolean; message?: string; networkPolicy?: any }>(`/k8s/clusters/${clusterId}/network-policies/${npId}/apply`, { method: 'POST', body: JSON.stringify(b) }),
+      request<{ ok: boolean; dryRun?: boolean; replaced?: boolean; replaces?: boolean; reconciled?: boolean; message?: string; networkPolicy?: any }>(`/k8s/clusters/${clusterId}/network-policies/${npId}/apply`, { method: 'POST', body: JSON.stringify(b) }),
     checkPolicy: (clusterId: string, npId: string) =>
       request<{ ok: boolean; state: 'IN_SYNC' | 'DRIFTED' | 'MISSING'; managedBySegmentra: boolean | null }>(`/k8s/clusters/${clusterId}/network-policies/${npId}/check`, { method: 'POST', body: '{}' }),
     removePolicy: (clusterId: string, npId: string) =>
@@ -848,7 +910,8 @@ export const api = {
 
   // === Security Audit ===
   securityAudit: {
-    scan: () => request<{ findings: any[]; summary: any; scanId: string; scannedAt: string }>('/security-audit/scan'),
+    /** Runs a new scan (POST; GET /scan only returns the latest result). */
+    scan: () => request<{ findings: any[]; summary: any; scanId: string; scannedAt: string }>('/security-audit/scan', { method: 'POST', body: '{}' }),
     latest: () => request<{ findings: any[]; summary: any; scanId?: string; scannedAt?: string; triggeredBy?: string }>('/security-audit/latest'),
     history: () => request<{ history: any[] }>('/security-audit/history'),
     summary: () => request<{ summary: any }>('/security-audit/summary'),

@@ -90,7 +90,7 @@ Open `http://localhost:5173` and login with:
 - **Username:** `admin`
 - **Password:** `admin123` (development default; if `SEGMENTRA_ADMIN_PASSWORD` was set when the database was first seeded, use that instead. Production installs use the `SEGMENTRA_ADMIN_PASSWORD` from `.env`.)
 
-Change the password immediately after first login.
+Change the password immediately after first login: **Change password** in the sidebar (every local user has it) asks for the current and the new password. A new password needs at least 12 characters in a production install (8 in development), at most 72 bytes, and must differ from the current one. Changing it ends your other sessions; the dialog keeps the current one.
 
 ### Step 3: Configure the Deployment Executor
 
@@ -123,11 +123,11 @@ Keys, passphrases and passwords are encrypted at rest using AES-256-GCM. The sud
 
 ### Step 5: (Optional) Configure Management VLAN
 
-In **Admin → Management VLAN (Baseline SSH Access)**, select the VLAN used for SSH management access. This enables:
+In **Admin → Management VLAN (Baseline SSH Access)**, select the VLAN used for SSH management access (the VLAN needs a subnet, and not `0.0.0.0/0` or `::/0`). This enables:
 - Automatic SSH baseline rules in compiled policies (SSH from the management VLAN subnet is always allowed)
 - Safety guardrails that prevent deployments from locking out administrators
 
-Without a management VLAN, SSH is allowed from any source so hosts cannot be locked out.
+Without a management VLAN, SSH is allowed from any source so hosts cannot be locked out. Once set, only an admin can change the management VLAN's subnet, and the VLAN cannot be deleted while it is the management VLAN (`409 management_vlan_in_use`). If the setting points to a VLAN that no longer has a usable subnet, deployments, renders and session starts are refused with `management_vlan_invalid` until an admin fixes it.
 
 ---
 
@@ -138,14 +138,14 @@ Without a management VLAN, SSH is allowed from any source so hosts cannot be loc
 Go to **Inventory → Tags** tab and create tags that describe your server roles:
 - `web-server`, `db-server`, `app-server`, `monitoring`, `dmz`, etc.
 
-Tags are the primary way to group hosts for policy targeting. A tag (or VLAN) cannot be deleted while policy or template rules reference it (`409`).
+Tags are the primary way to group hosts for policy targeting. Tag names are trimmed and unique ignoring case. A tag (or VLAN) cannot be deleted while policy or template rules, or an SSH credential's scope, reference it (`409`). Assigning or removing a tag or VLAN that an SSH credential is scoped to (on a host, in bulk, by CSV import or through a tag rule) needs an admin (`403 credential_scope_change_requires_admin`), because it changes which credential a host uses.
 
 ### Step 2: Create VLANs
 
 Go to **Inventory → VLANs** tab and add your network VLANs:
 - **VLAN Tag:** The 802.1Q tag number (e.g., 100)
 - **Name:** Descriptive name (e.g., "Production Data")
-- **Subnet:** CIDR notation (e.g., `10.0.100.0/24`) — used for management baseline and CIDR matching
+- **Subnet:** CIDR notation (e.g., `10.0.100.0/24`) — used for management baseline and CIDR matching. Changing the subnet of a VLAN that a discovery profile scans needs an admin, and such a VLAN cannot be deleted
 
 ### Step 3: Add Hosts
 
@@ -155,12 +155,12 @@ Go to **Inventory → Hosts** tab. Long lists are paged: a bar below the table s
 - Click **+ Add Host**
 - Enter hostname, management IP, SSH port (default 22)
 - Select firewall backend (`auto`, `nftables`, `iptables`, `firewalld`, or `ufw`)
-- **Docker** section: mark the host as a Docker Swarm node (swarm name, manager/worker, address) so the cluster ports between the nodes are always allowed, and optionally apply your inbound rules to Docker-published ports (they never reach the INPUT chain, so ordinary rules do not restrict them). iptables and nftables only; see [docker-swarm.md](docker-swarm.md)
-- Assign VLAN and tags
+- **Docker** section: mark the host as a Docker Swarm node (swarm name, manager/worker, address; these three fields are admin-only) so the cluster ports between the nodes are always allowed, and optionally apply your inbound rules to Docker-published ports (they never reach the INPUT chain, so ordinary rules do not restrict them). iptables and nftables only; see [docker-swarm.md](docker-swarm.md)
+- Assign VLAN and tags. Hostnames are unique ignoring case
 - *SSH credential* (admins only): leave *Automatic (by credential scope)* or assign a credential explicitly
 
 **Bulk import via CSV:**
-- Click **Bulk Import** and upload a CSV file with the header `hostname,mgmt_ip,ssh_port,vlan,tags,firewall_backend,enabled` (`vlan` = VLAN name or tag number, `tags` = comma-separated tag names; only `hostname` is required)
+- Click **Bulk Import** and upload a CSV file with the header `hostname,mgmt_ip,ssh_port,vlan,tags,firewall_backend,enabled` (`vlan` = VLAN name or tag number, `tags` = comma-separated tag names; only `hostname` is required). Header names must be these columns (case, spaces and `-` versus `_` do not matter); other columns are ignored and listed in the result, and a duplicated column is refused. For an existing host, a missing column or an empty cell keeps the stored value; `enabled` must be a valid boolean
 - `firewall_backend` accepts `auto`, `nftables`, `iptables`, `firewalld`, and `ufw`.
 
 ### Step 4: Add Network Interfaces
@@ -170,7 +170,9 @@ For hosts with multiple NICs, add interfaces through the API (there is no UI for
 - **role:** e.g., `management`, `data`, `backup`, `storage`, `dmz`
 - **ip address:** (optional)
 
-Interface roles are used when policies target specific interface roles instead of all interfaces.
+Interface roles are used when policies target specific interface roles instead of all interfaces. Interface names are unique per host, and a host has at most one primary interface (marking a new one demotes the old one).
+
+A host cannot be deleted while a learning or policy-test session is running on it (`409 host_has_active_session`).
 
 ### Step 5: Verify Host Readiness
 
@@ -191,9 +193,11 @@ Instead of adding hosts by hand, use **Inventory → Discovery**:
 3. Choose a schedule (manual only, or every N minutes/hours) and the tag for new hosts (default `new-server`).
 4. Click **Run Now** (operator/admin) or wait for the schedule.
 
+Saving a profile records the subnets its VLAN targets resolve to. If an admin later changes such a VLAN's subnet, runs are refused (`409 discovery_targets_changed`; scheduled runs end FAILED) until an admin opens the profile and saves it again.
+
 A run TCP-probes the SSH port on every address, logs in read-only with the target set's credential, and imports hosts that are not in inventory yet; existing hosts are left untouched. Each imported host is assigned the credential that logged in. Credentials added inline are stored as *Not assigned* unless you make them global, so they never change the credential of other hosts. The run history shows per-address results (imported, already present, login failed and why).
 
-Limits: IPv4 only, at most a /20 (4096 addresses) per network and 8192 addresses per run; one run per profile at a time. Runs left running when the API restarts are marked FAILED.
+Limits: IPv4 only, at most a /20 (4096 addresses) per network and 8192 addresses per run; one run per profile at a time. A running run refreshes a heartbeat every 30 seconds; at startup and in the scheduler only runs whose heartbeat is older than two minutes (or that are older than six hours) are marked FAILED.
 
 ---
 
@@ -246,12 +250,14 @@ A background job evaluates all enabled rules every 5 minutes. **Run All Rules No
 
 Go to **Policy Sets** in the sidebar and click **+ Create Policy Set**:
 
-- **Name:** e.g., "Web Server Firewall"
+- **Name:** e.g., "Web Server Firewall" (unique ignoring case)
 - **Scope Type:**
   - `TAG` — applies to all hosts with a specific tag
   - `VLAN` — applies to all hosts in a VLAN
   - `HOST_LIST` — applies to explicitly selected hosts
 - **Scope Target:** Select the tag, VLAN, or hosts
+
+The scope is also checked at deployment: targets outside it need a deployment approval (see [Deploying Policies](#9-deploying-policies)).
 
 ### Step 2: Create a Policy Version
 
@@ -275,7 +281,7 @@ Add firewall rules to the version. Each rule specifies:
 | **Direction** | IN, OUT, BOTH, FORWARD (through a gateway) | `IN` |
 | **Action** | ALLOW, DENY | `ALLOW` |
 | **Protocol** | tcp, udp, icmp, any | `tcp` |
-| **Ports** | Single, comma-separated, or range | `80,443` or `8000-9000` |
+| **Ports** | Single, comma-separated, or range (stored without leading zeros: `00080` becomes `80`) | `80,443` or `8000-9000` |
 | **Source Type** | CIDR, TAG, VLAN, HOST | `TAG` |
 | **Source Value** | IP/CIDR or entity ID | Select "app-server" tag |
 | **Destination Type / Value** | FORWARD rules only: IoT device, CIDR, VLAN, TAG, HOST | an IoT device |
@@ -286,7 +292,7 @@ FORWARD rules filter traffic routed *through* a host, such as an IoT/OT gateway;
 
 ### Step 4: Preview Compiled Output
 
-There is no render button in the UI. Operators and admins can call `GET /api/policy-versions/:versionId/render/host/:hostId` to see the nftables/iptables rules or native firewalld/UFW artifact generated for one host. It returns:
+There is no render button in the UI. Operators, approvers and admins can call `GET /api/policy-versions/:versionId/render/host/:hostId` to see the nftables/iptables rules or native firewalld/UFW artifact generated for one host. It returns:
 - The compiled ruleset text
 - SHA-256 hash of the output
 - Which firewall backend will be used
@@ -295,8 +301,8 @@ In **Inventory → Hosts**, **View Visualization** shows a diagram of the polici
 
 ### Rule Evaluation Order
 
-Rules are evaluated in `order_index` order. The compiled output follows:
-1. Baseline rules (loopback, established/related, management SSH)
+Rules are evaluated in `order_index` order. Each rule of a version has its own order index: a second rule with the same index is refused (`409 duplicate_order_index`), and **+ Add Rule** proposes the next free one. The compiled output follows:
+1. Baseline rules (loopback, established/related, management SSH, DHCPv6 client replies; the output chain also starts with loopback and established/related accepts, so outbound DENY rules only affect new connections)
 2. User-defined rules (in order_index order)
 3. Default deny for **inbound** traffic. Outbound traffic is allowed unless an OUT rule denies it, and forwarded traffic is only filtered for devices protected by a gateway.
 
@@ -329,11 +335,11 @@ Click the template and add rules (same fields as policy rules, including FORWARD
 
 ### Step 3: Instantiate
 
-Click **Instantiate** to create a real policy set + version + rules from the template. The created version starts in DRAFT status and goes through the normal approval workflow.
+Click **Instantiate** to create a real policy set + version + rules from the template. The created version starts in DRAFT status and goes through the normal approval workflow. A HOST_LIST instantiation needs at least one host (`400 host_ids_required`).
 
 ### Auto-Apply
 
-If auto-apply is enabled and a host gains the template's target tag (manual tagging, CSV import, auto-tagging rules or discovery), Segmentra automatically creates a policy set scoped to that tag with a DRAFT version from the template (once per template and tag). This connects the auto-tagging pipeline to policy creation; the version still needs approval before it can be deployed.
+If auto-apply is enabled and a host gains the template's target tag (manual tagging, CSV import, auto-tagging rules or discovery), Segmentra automatically creates a policy set scoped to that tag with a DRAFT version from the template (once per template and tag). The version is attributed to the user whose change assigned the tag, or to the system when an auto-tagging rule or discovery assigned it, and the template's author and last editor are recorded as editors of the version (so they cannot approve it). This connects the auto-tagging pipeline to policy creation; the version still needs approval before it can be deployed.
 
 ---
 
@@ -380,6 +386,8 @@ All rules go into one `HOST_LIST` policy set with a DRAFT version, and every hos
 On the policy set page, click **Submit for Approval** next to the DRAFT version (or **Resubmit for Approval** for a REJECTED one). A dialog asks for a **reason / description** (optional, up to 1000 characters): what changed and why, for example a ticket number. For a resubmission the dialog also shows why the version was rejected. When you send it, the system automatically:
 - Evaluates high-risk patterns (broad source ranges, ALL_INTERFACES scope, sensitive ports)
 - Flags the version as high-risk if applicable
+- Refuses the submission (`400 version_not_submittable`, with the list of problems) when a rule no longer passes validation, a TAG/VLAN/HOST source or FORWARD destination no longer exists, or an interface-name/role scope is empty
+- Asks for confirmation before submitting a version without rules (`empty_version`; confirmed with `allowEmpty: true`)
 - Changes status from DRAFT to PENDING_APPROVAL
 - Stores your reason with the version; the approver sees it, and it is written to the audit log
 
@@ -398,7 +406,7 @@ Go to **Approvals** in the sidebar (a number next to it counts the versions wait
 
 **Actions per row:**
 
-- **Approve**: approves the version.
+- **Approve**: approves the version. The page sends the submission time it showed (`expectedSubmittedAt`); if the version was resubmitted since, the approval is refused (`409 version_changed`) and the list reloads. The approval stores a hash of the approved rules (`approved_rules_hash`).
 - **Reject**: opens a dialog asking for the **reason for rejection** (required). The author sees it and can fix and resubmit.
 - **View Rules**: opens a dialog with the version's rules (direction, action, protocol, ports, source, destination, comment), who asked and why, and **Approve** / **Reject** buttons. A collapsible **Impact analysis** compares the version with an earlier approved or deployed one on sample hosts (new allows, removed allows, new denies, removed denies per host). **Open full page** goes to the version page.
 
@@ -418,6 +426,9 @@ Every submission, approval and rejection is an Audit Log entry with the complete
 - Nobody can approve their own changes: the approver must not be the creator, the submitter or anyone who edited the version (separation of duties). This applies to admins too.
 - Only users with `approver` or `admin` roles can approve or reject
 - Only DRAFT and REJECTED versions can be edited; APPROVED, DEPLOYED and PENDING_APPROVAL versions can be archived
+- Admins can create accounts and reset passwords, so an admin can in practice act as a second approver; separation of duties does not protect against an admin acting alone (both actions are in the audit log)
+- Tags, VLANs, hosts and IoT assets in rules are resolved when the version is compiled, not at approval. Adding a host to a tag, changing a VLAN subnet or a management IP changes the addresses an approved version allows on its next deployment, retry or expiry revert, without a new approval
+- Version numbers are never reused within a policy set, even after a version is deleted
 
 ---
 
@@ -435,12 +446,12 @@ Go to **Deployments** and click **+ Create Deployment**:
 
    `FULL` deploys every host even if some fail. Canary and progressive gates apply to the SSH Direct executor only; the Ansible executor deploys all hosts in one run. Hosts that were not deployed because the rollout halted are marked SKIPPED and can be deployed later with **Retry Failed Hosts**.
 3. **Target Type:** Tag, VLAN or specific hosts (only enabled hosts are included)
-4. **Schedule Deployment:** (optional) start at a future time (e.g., maintenance window); a background job starts it automatically when it is due
+4. **Schedule Deployment:** (optional) start at a future time (e.g., maintenance window); a background job starts it automatically when it is due. Through the API the time needs a timezone offset (`2026-12-01T22:00:00+01:00`), and a time in the past is refused (`400 scheduled_at_in_past`). A run that is due more than `SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES` (default 60; `0` = no limit) late, for example after the API was down, fails with an audit entry and a `DEPLOYMENT_FAILED` notification, and so does a run whose creator has been deactivated or deleted
 5. **Policy Expires At / On Expiry:** (optional) see [Policy Expiry](#20-policy-expiry-time-limited-deployments)
 
 The deployments list can be filtered by search text, mode, status, **Created by** (the user who created the deployment), tag, VLAN and date; hover the mode in the list, or **what is this?** next to the Mode filter, for what canary, progressive and full mean.
 
-If the policy version is high-risk (for example broad sources or many targets), the deployment needs a second person: an approver or admin clicks **Approve** on the deployment before it can be started.
+If the policy version is high-risk (for example broad sources or many targets), or the targets include hosts outside the policy set's scope, the deployment needs a second person: an approver or admin clicks **Approve** on the deployment before it can be started. The reason is shown after creating the deployment and on the deployment page. The scope is checked again at **Start**.
 
 On the policy set page, each version shows where it is in use: **Active on N hosts**, or *Not active (superseded or removed)*.
 
@@ -450,11 +461,11 @@ When the deployment is created, Segmentra automatically:
 - Compiles the policy for each target host
 - Checks that SSH access from the management VLAN is preserved in the compiled ruleset
 - In **FULL mode**: refuses to create the deployment if SSH access would be lost
-- In **CANARY/PROGRESSIVE**: warns but allows it
+- In **CANARY/PROGRESSIVE**: warns but allows it (the warnings are shown after creating the deployment)
 
 ### Step 3: Start the Deployment
 
-Click **Start**. Depending on your configured executor, one of two paths executes (see below). Running deployments can be paused, resumed and stopped. If hosts failed, open the deployment and click **Retry Failed Hosts**: only failed hosts (and hosts skipped by a halted canary/progressive rollout) are redeployed; hosts that succeeded are left alone.
+Click **Start**. Depending on your configured executor, one of two paths executes (see below). Running deployments can be paused, resumed and stopped. Stopping marks hosts that have not started as SKIPPED; hosts already running finish and keep their real outcome. If hosts failed, open the deployment and click **Retry Failed Hosts**: only failed hosts (and hosts skipped by a halted canary/progressive rollout) are redeployed; hosts that succeeded are left alone.
 
 ---
 
@@ -479,7 +490,9 @@ Segmentra API Server                              Target Host
    nftables: table inet segmentra                   nft.ruleset.<timestamp>
    iptables: SEGMENTRA-IN/OUT(/FWD) chains          iptables.<timestamp> (+ ip6tables.<timestamp>)
              and their jumps                        (full iptables-save kept as <file>.full)
-   (deployment aborts if the backup fails)
+   (deployment aborts if the backup fails, and also, before anything
+    is changed, if the backup would not load again: nft -c /
+    iptables-restore --test)
 
 4. scp compiled policy → ~/.segmentra-*.policy ─► Upload to the SSH user's home
 
@@ -499,6 +512,9 @@ Segmentra API Server                              Target Host
    If the host is unreachable, the scheduled revert restores the backup (lockout protection)
 
 9. Cancel the scheduled revert             ─────► Deployment confirmed
+   Save the boot file (validated first; an
+   invalid one is not written) and keep the
+   newest 10 backups of each kind
 ```
 
 ### Key Details
@@ -508,8 +524,9 @@ Segmentra API Server                              Target Host
 - **SSH host keys**: trust-on-first-use — `StrictHostKeyChecking=accept-new` with the known_hosts file from `SEGMENTRA_KNOWN_HOSTS` (default `~/.ssh/known_hosts`); a changed host key fails the connection
 - **All commands use `sudo`**: The SSH user doesn't need to be root, but needs full sudo rights. Each root step is one `sudo sh -c '…'` (`sudo -n` without a password, `sudo -k -S -p ''` with the password on stdin)
 - **Missing tool**: If the tool for the policy's backend (`nft` or `iptables-restore`) is missing on the host, the deployment fails for that host before anything is changed
-- **Automatic rollback**: If `nft -f` or `iptables-restore` fails, the backup is restored at once; if the host stops answering after the apply, the scheduled revert restores it
-- **Timeout**: Hosts that don't finish within the stale-host timeout (default 60 minutes or more, `SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS`) are marked as FAILED by a background job; deployments interrupted by an API restart are failed and finalized at startup
+- **Automatic rollback**: If `nft -f` or `iptables-restore` fails, the backup is restored at once; if the host stops answering after the apply, the scheduled revert restores it. The deployment records a rollback only when the immediate restore succeeded or the scheduled revert is known to have finished
+- **Keys**: the SSH executor writes decrypted keys to a private temp directory of the API process, never to the bundle, and removes them after the host (leftovers of a crashed process are removed at the next start)
+- **Timeout**: Hosts that don't finish within the stale-host timeout (default 60 minutes or more, `SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS`) are marked as FAILED by a background job; deployments interrupted by an API restart are failed and finalized at startup (hosts that were running are recorded as "outcome unknown"; check them before retrying)
 
 ### SSH Direct Pros and Cons
 
@@ -538,7 +555,9 @@ When the executor is set to **Ansible**, Segmentra generates a deployment bundle
 │     - host_rules/<host>.nft|     │
 │       .iptables (+ .ip6tables)   │
 │     - .secrets/ keys, host_vars/ │
-│       (deleted after the run)    │
+│       (written once the host     │
+│       locks are held, deleted    │
+│       after the run)             │
 │  3. Execute:                     │
 │     docker exec                  │
 │       segmentra-ansible-runner   │
@@ -586,8 +605,8 @@ When the executor is set to **Ansible**, Segmentra generates a deployment bundle
 /bundles/<deploymentId>/
 ├── inventory.ini          # Ansible inventory with per-host variables (no secrets)
 ├── manifest.json          # Deployment metadata
-├── ansible.stdout.log     # Ansible stdout (written during execution)
-├── ansible.stderr.log     # Ansible stderr
+├── ansible.<runId>.stdout.log  # Ansible stdout of one run (a retry writes its own pair)
+├── ansible.<runId>.stderr.log  # Ansible stderr of that run
 ├── .secrets/              # Private key files (0600), only during the run
 ├── host_vars/<host>.yml   # ansible_password / ansible_become_password (0600), only during the run
 └── host_rules/
@@ -597,7 +616,7 @@ When the executor is set to **Ansible**, Segmentra generates a deployment bundle
     └── dbserver01.ip6tables  # IPv6 rules for dbserver01 (when present)
 ```
 
-Key files and `host_vars` are deleted as soon as the playbook finishes. Passphrase-protected keys are loaded into an `ssh-agent` inside the runner; the passphrase is never written to disk (see [security.md](security.md#how-secrets-are-used-when-connecting-to-hosts)).
+Bundle files are mode 0600 and directories 0700; `bundle_hash` covers the manifest and every rule file. Key files and `host_vars` are deleted as soon as the playbook finishes, and any left by a crashed process are removed at the next API start. Passphrase-protected keys are loaded into an `ssh-agent` inside the runner; the passphrase is never written to disk (see [security.md](security.md#how-secrets-are-used-when-connecting-to-hosts)).
 
 ### Generated Inventory File
 
@@ -623,6 +642,8 @@ For `firewalld`/`ufw`, it delegates to `apply-manager.yml`: install the one-shot
 6. **Copy policy file** to `/etc/segmentra.policy` (mode 0600; `/etc/segmentra.policy6` for IPv6)
 7. **Apply rules** (`nft -f`, replacing only `table inet segmentra`, or the iptables chains and their `INPUT`/`OUTPUT`(/`FORWARD`) jumps)
 8. **On failure: rollback** from this run's backup and fail with an error message
+9. **Lockout protection**: an unattended revert (systemd-run timer, otherwise a `nohup` watchdog) is armed before the apply and cancelled only after a fresh SSH connection through the new rules succeeds; the revert script removes itself when it fires or is cancelled
+10. **Retention**: keep the newest 10 backups of each kind in `/var/backups/segmentra`
 
 Both the raw and the native-manager Ansible paths check reachability after applying, and revert by themselves if the host cannot be reached. All Ansible backends ignore canary/progressive gates.
 
@@ -632,7 +653,7 @@ Both the raw and the native-manager Ansible paths check reachability after apply
 |------|------|
 | Parallel execution across hosts | Requires Docker container |
 | Built-in rollback block/rescue | Requires Docker socket access (not available with the hardened override) |
-| Industry-standard tooling | No raw-backend lockout auto-revert; no canary/progressive gates |
+| Industry-standard tooling | No canary/progressive gates |
 | | More complex setup, slightly slower startup |
 
 ---
@@ -645,7 +666,7 @@ Firewall Learning discovers what traffic actually flows to/from a server, so you
 
 ### How It Works (Agentless)
 
-The key insight: **the Linux kernel is the sensor**. Every Linux server has netfilter built in. Segmentra SSHes in and temporarily reconfigures it to log-everything/block-nothing mode.
+The key insight: **the Linux kernel is the sensor**. Every Linux server has netfilter built in. Segmentra SSHes in and temporarily reconfigures it to log-new-connections/block-nothing mode.
 
 ### Step-by-Step
 
@@ -655,24 +676,31 @@ The key insight: **the Linux kernel is the sensor**. Every Linux server has netf
 4. Set the duration (e.g., 60 minutes)
 5. Click **Start Audit**
 
+One start takes at most `SEGMENTRA_LEARNING_MAX_HOSTS` hosts (default 50). Every start sends a `FIREWALL_SESSION_STARTED` notification to subscribed channels and is written to the audit log. Hosts with backend `auto` are detected first (and the detected backend is stored); if detection fails, that host's session fails without changes on the host.
+
 ### What Happens on the Host
 
 ```
 Time 0:00  ─── Segmentra SSHes into the host
                1. Back up Segmentra's own state (scoped, like a deployment):
                   /var/backups/segmentra/nft.audit-backup.<ts>
-                  (or iptables.audit-backup.<ts>)
+                  (or iptables.audit-backup.<ts>, with an IPv6 backup)
+                  An unloadable backup stops the start with no change
 
                2. Configure rsyslog:
                   Create /etc/rsyslog.d/99-segmentra-audit.conf
-                  Route "FW-AUDIT" kernel messages to /var/log/segmentra-audit-<host>-<ts>.log
+                  Route kernel-facility messages containing "FW-AUDIT" to
+                  /var/log/segmentra-audit-<host>-<ts>.log (mode 0600)
                   Restart rsyslog
 
                3. Deploy a log-only policy into Segmentra's own table/chains
                   (table inet segmentra, or SEGMENTRA-IN/OUT/FWD):
-                    every packet is logged with prefix "FW-AUDIT: ..." and accepted
+                    new connections are logged with prefix "FW-AUDIT: ..."
+                    (at most 100/s per rule, burst 500) and all traffic is accepted;
+                    loopback and established traffic are not logged
+                    (iptables: IPv4 and IPv6)
 
-               Result: ALL traffic is logged, NOTHING is blocked; other tools' rules are untouched
+               Result: new connections are logged, NOTHING is blocked; other tools' rules are untouched
 
 Time 0:01-0:59 ─── Normal traffic flows, the kernel logs it:
 
@@ -681,18 +709,26 @@ Time 0:01-0:59 ─── Normal traffic flows, the kernel logs it:
 
 Time 1:00  ─── Background job detects the session expired
                1. SSH in and restore Segmentra's previous state from the backup
-                  (if the restore fails, the session stays RUNNING and is retried)
+                  (if the restore fails, the session stays RUNNING and is retried;
+                   after repeated failures a notification is sent)
 
-               2. Retrieve the log file
+               2. Retrieve the log file (at most SEGMENTRA_SESSION_LOG_MAX_BYTES,
+                  default 50 MB; the file is removed from the host afterwards)
 
                3. Clean up the rsyslog config and restart rsyslog
 
-               4. Parse logs into structured flows:
+               4. Parse logs into structured flows (only kernel-format lines;
+                  at most SEGMENTRA_SESSION_MAX_FLOWS flows, default 20000,
+                  and a sample of SEGMENTRA_SESSION_MAX_ENTRIES entries, default 500).
+                  Once the rules are restored the session completes even if
+                  collecting or parsing the log fails (shown as a log warning):
                   10.0.1.50 → 10.0.2.10 : TCP/443   (1,247 packets, IN)
                   10.0.2.10 → 10.0.1.100 : TCP/5432  (892 packets, OUT)
 ```
 
-A running session can also be cancelled from **Active Audit Sessions**, which restores the rules right away.
+A running session can also be cancelled from **Active Audit Sessions**, which restores the rules right away. If a deployment succeeded on the host after the session started, the restore is skipped (so the newer rules stay) and only the session's files are removed.
+
+Automatic restores, restore failures and recovery of an interrupted start are written to the audit log (`FIREWALL_LEARNING_AUTO_RESTORE`, `FIREWALL_LEARNING_RESTORE_FAILED`, `FIREWALL_LEARNING_INTERRUPTED_RECOVERY`).
 
 ### Viewing Results
 
@@ -700,6 +736,8 @@ After the session completes:
 1. Go to **Troubleshoot → Firewall Learning**
 2. Select the completed session
 3. View communication flows grouped by source/destination/port with packet counts
+
+The session list is paged (`GET /api/troubleshoot/audit/sessions?limit=&offset=&hostId=`, default 50, at most 200) and contains no log data; flows and entries of a session are read page by page from `GET /api/troubleshoot/audit/sessions/:id/logs`.
 
 ---
 
@@ -744,17 +782,19 @@ Test a specific policy against real traffic before enforcing it.
 
 Go to **Policy Impact Analysis** in the sidebar (operator, approver or admin):
 1. Click **+ Start Policy Test**
-2. Select a **Policy Version**. Operators can test APPROVED or DEPLOYED versions; approvers and admins can also test DRAFT or PENDING_APPROVAL versions (e.g. while reviewing)
+2. Select a **Policy Version**. Operators can test APPROVED or DEPLOYED versions; approvers and admins can also test DRAFT or PENDING_APPROVAL versions (e.g. while reviewing). Such a test replaces the host's enforced rules with log-only rules for its duration without any approval
 3. Select a **Target Host** (one running test per host)
 4. Set **Duration (minutes)** (1 to 1440, default 30)
 
 ### Step 2: What Happens
 
-The system deploys the policy in log-only mode (same mechanism as firewall learning: nothing is blocked), collects the traffic log and restores the original rules when the timer expires. **Peek Logs** shows the traffic collected so far; **Stop & Collect** ends the test early.
+The system deploys the policy in log-only mode (same mechanism as firewall learning: nothing is blocked), collects the traffic log and restores the original rules when the timer expires. **Peek Logs** shows the traffic collected so far; **Stop & Collect** ends the test early. The start sends a `FIREWALL_SESSION_STARTED` notification. If the automatic restore fails, it is retried with a growing delay (2, 4, 8 … up to 60 minutes; **Stop** retries at once), an `AUDIT_RESTORE_FAILED` notification is sent at the third failure and every tenth after, and the failure is shown on the session (`restore_error`). Restores, restore failures and interrupted-start recovery are audited (`POLICY_TEST_AUTO_RESTORE`, `POLICY_TEST_RESTORE_FAILED`, `POLICY_TEST_INTERRUPTED_RECOVERY`).
+
+The session list (`GET /api/policy-test/sessions?limit=&offset=`, default 50, at most 200) contains no log data; entries and flows are read page by page from `GET /api/policy-test/sessions/:id` or `GET /api/policy-test/sessions/:id/logs`.
 
 ### Step 3: Analyze Results
 
-Click **Analyze** after the test has been collected. The analysis shows:
+Click **Analyze** after the test has been collected (only a COLLECTING or COMPLETED test can be analyzed; otherwise `409 not_analyzable`). If the version's rules changed since the test started, the result says so (`rulesChangedSinceTest`). The analysis shows:
 
 | Category | Meaning | Color |
 |----------|---------|-------|
@@ -762,7 +802,7 @@ Click **Analyze** after the test has been collected. The analysis shows:
 | **DENY Rule Hits** | Active traffic that matches a DENY rule — would be blocked | Red |
 | **Unmatched Flows** | Traffic with no matching rule — default-deny would block it | Yellow |
 
-**Coverage percentage** = matched flows / total flows
+**Coverage percentage** = matched flows / total flows (empty when no flows were recorded)
 
 ### When to Use
 
@@ -796,6 +836,8 @@ The system analyzes all deployed policies on both the source and destination hos
 - Which specific rules match
 - The blocking/allowing rule details
 
+A host or gateway with an active learning or policy-test session is treated as accepting everything, with a note, because its enforced rules are replaced for the session.
+
 ### Policy Lookup (Search Tools)
 
 - **Search by IP**: Find all policy rules that reference a specific IP address
@@ -812,8 +854,8 @@ Detect when hosts have been manually modified after a deployment.
 
 1. Right after a successful deployment, Segmentra reads Segmentra's own live state from the host and stores its hash (`v2:` fingerprint)
 2. The compliance check SSHes into the host and reads the same state again: `table inet segmentra` (nftables) or the `SEGMENTRA-IN/OUT` chains and their jumps (iptables). Rules of other tools (Docker, Kubernetes, fail2ban) are not part of the hash
-3. It hashes the current state and compares it to the stored hash. The jumps from `INPUT`/`OUTPUT`/`FORWARD` must be exactly the unconditional jump Segmentra installs: a jump with a match condition (source, interface, protocol, ...) filters only part of the traffic and is reported as drift, as is an unconditional `ACCEPT`/`DROP`/`REJECT` placed ahead of the jump (the jump would never run). Other tools' conditional rules ahead of it (fail2ban, Docker) are not drift
-4. Status: **compliant** (match), **drifted** (mismatch), **unknown** (never deployed, or last deployed by an older version that hashed the whole ruleset — redeploy once), or **error** (SSH failure)
+3. It hashes the current state and compares it to the stored hash. The jumps from `INPUT`/`OUTPUT`/`FORWARD` must be exactly the unconditional jump Segmentra installs: a jump with a match condition (source, interface, protocol, ...) filters only part of the traffic and is reported as drift, as is an unconditional `ACCEPT`/`DROP`/`REJECT` placed ahead of the jump (the jump would never run). Other tools' conditional rules ahead of it (fail2ban, Docker) are not drift, except on iptables when an `ACCEPT` ahead of the jump in `INPUT` or `FORWARD` (other than loopback or established-only) lets traffic skip Segmentra's rules: the status is then **drifted** with `reason: bypass_possible` and the rules listed in `bypassRules`
+4. Status: **compliant** (match), **drifted** (mismatch), **unknown** (never deployed, or last deployed by an older version that hashed the whole ruleset — redeploy once), or **error** (SSH failure). While a learning or policy-test session runs on the host, the result says so (`activeSession`)
 
 ### Using Compliance Checks
 
@@ -829,10 +871,10 @@ Go to **Integrations** in the sidebar (admin only) and click **+ New Integration
 
 | Type | What it does |
 |------|-------------|
-| **SIEM (Syslog Forwarder)** | Forwards audit events to a syslog receiver (UDP or TCP). Config: `{"host": "siem.company.com", "port": 514, "protocol": "udp", "facility": 13, "severity": 6}`. Every Audit Log entry (deployments, SSH credentials, users and roles, approvals, inventory, LDAP, integrations, ...) is forwarded once to every enabled SIEM integration; see [security.md](security.md) for how it works. |
-| **Threat Intelligence (AbuseIPDB)** | **Sync** downloads the AbuseIPDB blacklist into Segmentra's threat-intel entries. Config: `{"apiKey": "...", "confidenceMinimum": 90, "maxResults": 100, "expiryDays": 7, "autoBlock": false}`. The entries are shown under **Threat Intelligence**. With `autoBlock: true` and `autoBlockPolicySetId`, new malicious IPs are added as DENY rules to a DRAFT version of that policy set (an open auto-block draft is reused; IPs already blocked are skipped), which still needs approval and deployment. |
+| **SIEM (Syslog Forwarder)** | Forwards audit events to a syslog receiver (UDP or TCP). Config: `{"host": "siem.company.com", "port": 514, "protocol": "udp", "facility": 13, "severity": 6}`. Every Audit Log entry (deployments, SSH credentials, users and roles, approvals, inventory, LDAP, integrations, ...) is forwarded at least once to every enabled SIEM integration (a duplicate after a crash carries the same `eventId`); see [security.md](security.md) for how it works. |
+| **Threat Intelligence (AbuseIPDB)** | **Sync** downloads the AbuseIPDB blacklist into Segmentra's threat-intel entries. Config: `{"apiKey": "...", "confidenceMinimum": 90, "maxResults": 100, "expiryDays": 7, "autoBlock": false}`. The entries are shown under **Threat Intelligence**. With `autoBlock: true` and `autoBlockPolicySetId`, new malicious IPs are added as DENY rules to a DRAFT version of that policy set (an open auto-block draft is reused; IPs already blocked are skipped), which still needs approval and deployment. Accepted ranges: `confidenceMinimum` 25–100, `maxResults` 1–10000, `expiryDays` 1–365. |
 
-**SOAR** and **Vulnerability DB** are listed as *planned* and cannot be selected. **Test** checks the connection (for SIEM it sends a test message), **Sync** runs the threat-intel download, and the event log shows each test and sync. API keys and tokens are masked in API responses.
+**SOAR** and **Vulnerability DB** are listed as *planned* and cannot be selected. **Test** checks the connection (for SIEM it sends a test message), **Sync** runs the threat-intel download, and the event log shows each test and sync. API keys and tokens are masked in API responses. When an integration's destination host changes, its secrets must be entered again (`400 secrets_required_for_new_destination`).
 
 ---
 
@@ -878,8 +920,8 @@ Workload discovery is not implemented. On the **Workloads** tab, **+ Add workloa
 
 1. Select the cluster and click **Generate NetworkPolicy**
 2. Pick an APPROVED or DEPLOYED policy version, the namespace and a policy name
-3. Segmentra builds an **Ingress-only** NetworkPolicy from the version's inbound ALLOW rules (IN/BOTH; sources are resolved to `ipBlock` CIDRs, ports are kept; outbound rules are not emitted because egress is not restricted). DENY, ICMP, FORWARD and other rules that NetworkPolicy cannot express exactly are skipped with a warning instead of being widened
-4. On the **Network Policies** tab use **Apply** (create or update on the cluster; **Dry run** validates first), **Check** (detects drift against the live policy) and **Remove**. Or use **Copy kubectl apply** / **Download JSON** and apply it yourself. Segmentra refuses to overwrite or delete a same-named policy it did not create
+3. Segmentra builds an **Ingress-only** NetworkPolicy from the version's inbound ALLOW rules (IN/BOTH; sources are resolved to `ipBlock` CIDRs, ports are kept; outbound rules are not emitted because egress is not restricted). ICMP, FORWARD and outbound rules are skipped with a warning. An inbound DENY is not emitted itself but is subtracted from the later ALLOW rules it overlaps (`ipBlock.except`, or the peer is dropped); a DENY that cannot be subtracted exactly refuses generation with `422 deny_not_expressible` instead of widening the policy (see [kubernetes.md](kubernetes.md))
+4. On the **Network Policies** tab use **Apply** (create or update on the cluster; **Dry run** validates first), **Check** (detects drift against the live policy) and **Remove**. Or use **Copy kubectl apply** / **Download JSON** and apply it yourself. Segmentra refuses to overwrite or delete a same-named policy it did not create. **Remove** also works on a FAILED record when the live policy carries that record's annotation
 
 ---
 
@@ -924,17 +966,18 @@ Flow collectors, enforcement points (switch ACLs) and traffic baselines exist on
 4. Choose **On Expiry**:
    - **Notify Only** — sends an alert; the rules stay active (default)
    - **Remove** — automatically removes Segmentra's rules (`table inet segmentra`, or the `SEGMENTRA-*` chains and their jumps) from every host that still runs this deployment's policy
-   - **Revert** — automatically redeploys the previous successfully deployed version of the same policy set to the hosts that ran it, as a new system-created deployment (no new approval, but that version must still be APPROVED or DEPLOYED)
+   - **Revert** — automatically redeploys the version of the same policy set that was last applied on each host before the expiring deployment (whatever that deployment's status is now, as long as its rules were not removed on expiry) to the hosts that ran it, as a new system-created deployment (no new approval, but that version must still be APPROVED or DEPLOYED)
 
 ### What Happens Automatically
 
 - **24 hours before expiry**: A `POLICY_EXPIRING_SOON` notification is sent to subscribed channels
 - **At expiry** (checked every minute): the deployment is marked expired, the expiry action runs, and a `POLICY_EXPIRED` notification is sent. The per-host result of REMOVE is shown in the **On Expiry** column of the deployment's hosts table
 - **Audit trail**: the warning, the expiry and the action are logged as audit events (actor *system*)
+- **Interrupted actions**: the deployment is claimed first and marked `EXPIRED` only when the action has finished; a REMOVE or REVERT interrupted by an API restart is resumed at startup (hosts already handled are skipped), and a claim whose process died is taken over after its lease
 
 ### Limitations
 
-- If a REMOVE or REVERT action fails on a host, the error is recorded and a notification is sent, but it is **not retried** automatically.
+- If a REMOVE or REVERT action fails on a host, the error is recorded and a notification is sent, but it is **not retried** automatically (only an interrupted action is resumed). **Retry Failed Hosts** is refused on an expired deployment.
 - REVERT only redeploys to hosts that actually ran the previous version; other hosts keep the expired policy and are listed in the notification.
 
 ### Manually Restoring the Previous Ruleset
@@ -989,9 +1032,11 @@ This is the recommended approach for production environments as it keeps the ful
 
 The three policy events carry the approval trail: `POLICY_SUBMITTED` has the author's `reason` and `submittedBy`/`submittedAt`; `POLICY_APPROVED` has `approvedBy`/`approvedAt`, `requestedBy`/`requestedAt` and the author's reason as `requestReason`; `POLICY_REJECTED` has `rejectedBy`/`rejectedAt`, the rejection reason as `reason`, and the same `requestedBy`/`requestedAt`/`requestReason`.
 
-Available events: `POLICY_SUBMITTED`, `POLICY_APPROVED`, `POLICY_REJECTED`, `DEPLOYMENT_STARTED`, `DEPLOYMENT_COMPLETED`, `DEPLOYMENT_FAILED`, `COMPLIANCE_DRIFT`, `POLICY_EXPIRING_SOON`, `POLICY_EXPIRED`, `EXCESSIVE_RULES_DETECTED`. `COMPLIANCE_DRIFT` can be selected but is currently never sent. A subscription's optional filter is stored but not applied yet: every event of the subscribed type is sent. The API also accepts `AUDIT_RESTORE_FAILED` (a firewall-learning restore failed).
+Available events: `POLICY_SUBMITTED`, `POLICY_APPROVED`, `POLICY_REJECTED`, `DEPLOYMENT_STARTED`, `DEPLOYMENT_COMPLETED`, `DEPLOYMENT_FAILED`, `COMPLIANCE_DRIFT`, `POLICY_EXPIRING_SOON`, `POLICY_EXPIRED`, `EXCESSIVE_RULES_DETECTED`, `AUDIT_RESTORE_FAILED` (a learning or policy-test restore failed; `kind` says which), `FIREWALL_SESSION_STARTED` (a learning or policy-test session put hosts into log-only mode). `COMPLIANCE_DRIFT` can be selected but is currently never sent. A subscription's optional filter (API) is applied: a JSON object whose keys name fields of the event body (dotted paths such as `host.name`); every key must match, an array value matches any of its elements, and an empty filter matches every event of the type.
 
-Webhook URLs pointing to loopback, link-local or cloud-metadata addresses are refused unless `SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true` (RFC1918 addresses are allowed). Webhook URLs and auth headers are masked in API responses.
+Channels are sent in parallel, each within 25 seconds, with one retry after 2 seconds for timeouts, network errors, HTTP 429 and 5xx. Channel updates and deletions and subscription changes are audited (`NOTIFICATION_CHANNEL_UPDATE`, `NOTIFICATION_CHANNEL_DELETE`, `NOTIFICATION_RULE_ADD`, `NOTIFICATION_RULE_DELETE`).
+
+Webhook URLs pointing to loopback, link-local or cloud-metadata addresses are refused unless `SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true` (RFC1918 addresses are allowed). Webhook URLs and auth headers are masked in API responses. When a channel's URL points to a different host, its secrets must be entered again (`400 secrets_required_for_new_destination`); masked values are never sent to a new destination.
 
 ### Example Configuration
 
@@ -1008,7 +1053,7 @@ Webhook URLs pointing to loopback, link-local or cloud-metadata addresses are re
 ### Running a Scan
 
 1. Go to **Security Audit** in the sidebar
-2. Click **Run Security Scan**
+2. Click **Run Security Scan** (operator or admin; `POST /api/security-audit/scan`). `GET /api/security-audit/scan` and `/latest` only return the latest result and never start a scan
 3. Review findings grouped by severity (critical → high → medium → low)
 4. Click severity cards to filter
 5. Each finding shows the affected policy, rule details, and remediation guidance
@@ -1039,10 +1084,11 @@ Segmentra runs several background jobs automatically:
 | **Expired audit sessions** | 1 min | Restores firewall rules and collects logs when learning sessions expire |
 | **Tag rule evaluation** | 5 min | Re-evaluates all enabled auto-tagging rules against hosts |
 | **Deployment expiry** | 1 min | Runs the expiry action (notify / remove / revert) for expired deployments, sends 24h expiry warnings |
-| **Discovery scheduler** | 1 min | Starts discovery runs whose schedule is due (at startup, runs left RUNNING by a previous process are marked FAILED) |
-| **Policy test expiry** | 1 min | Restores the original rules and collects logs for test sessions past their end time (retried if the restore fails) |
+| **Discovery scheduler** | 1 min | Starts discovery runs whose schedule is due (at startup, runs whose heartbeat is stale are marked FAILED) |
+| **Policy test expiry** | 1 min | Restores the original rules and collects logs for test sessions past their end time (retried with backoff if the restore fails), and restores tests whose start was interrupted |
+| **Operational log retention** | daily (and at start) | Deletes notification log, integration event and security-audit result rows older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (default 180; the newest scan is kept) |
 
-These jobs run as `setInterval` callbacks in the API process — no external scheduler needed.
+These jobs run as `setInterval` callbacks in the API process — no external scheduler needed. Only one API process per database runs them (the *primary instance*, holding a PostgreSQL advisory lock): it also runs restart recovery (interrupted deployments, expiry actions, session restore leases, discovery runs, leftover secrets) and the SIEM forwarder. A second process on the same database serves requests, logs a warning and takes over if the primary stops. A single API instance is the supported setup.
 
 ---
 
@@ -1054,9 +1100,9 @@ These jobs run as `setInterval` callbacks in the API process — no external sch
 | **Connection** | Direct SSH from API server | Docker exec → Ansible → SSH to hosts |
 | **Dependencies** | `ssh` + `scp` (+ `sshpass` for passwords) | Docker container + Docker socket |
 | **Rollback on apply failure** | Automatic (restore this run's backup) | Automatic (block/rescue) |
-| **Lockout protection** | Scheduled auto-revert, cancelled after a reachability check | None |
+| **Lockout protection** | Scheduled auto-revert, cancelled after a reachability check | Same (unattended revert armed before the apply, cancelled after a fresh SSH connection) |
 | **Canary / progressive gates** | Yes | No (all hosts at once) |
-| **Logging** | Combined stdout/stderr files | Ansible-format logs |
+| **Logging** | Combined stdout/stderr files, one pair per run | Ansible-format logs, one pair per run |
 | **Setup** | Minimal (works with the hardened compose override) | Requires `segmentra-ansible-runner` container |
 
 ---
@@ -1107,13 +1153,17 @@ No backups                     →  /var/backups/segmentra/
 
 **Files created on target hosts:**
 - `/etc/segmentra.policy` — Current active policy (0600); `/etc/segmentra.policy6` — IPv6 rules on iptables hosts
-- `/var/backups/segmentra/` — Backup directory (0700)
+- `/var/backups/segmentra/` — Backup directory (0700). Before anything is changed, each backup is checked to load again (`nft -c` / `iptables-restore --test`); a host whose current Segmentra state cannot be backed up loadably is refused. The newest 10 backups of each kind (`nft.ruleset`, `iptables`, `nft.audit-backup`, `iptables.audit-backup`, `revert-fired`, ...) are kept, older ones are deleted after each deployment
 - `/var/backups/segmentra/nft.ruleset.<timestamp>` — nftables backups (`table inet segmentra` only)
 - `/var/backups/segmentra/iptables.<timestamp>` / `ip6tables.<timestamp>` — iptables backups (Segmentra chains; the full `iptables-save` is kept as `<file>.full`)
+- `/var/backups/segmentra/nft.audit-backup.<ts>` / `iptables.audit-backup.<ts>` — backups taken at the start of a learning or policy-test session (iptables: IPv4 and IPv6)
+- `/var/backups/segmentra/revert-fired.<ts>` — marker (with `.rc`) written when the unattended lockout revert of a deployment fired; its revert script `revert-fired.<ts>.sh` deletes itself when it fires or is cancelled
 - `/var/backups/segmentra/segmentra-nft.sh`, `segmentra-iptables.sh` — helper scripts used for unattended restores (they are never run at boot)
 - Reboot persistence, written into the distribution's own files (see [Persistence across reboots](coexistence-and-persistence.md#persistence-across-reboots)):
   - nftables: `/etc/nftables.d/segmentra.nft` (Debian/Ubuntu) or `/etc/nftables/segmentra.nft` (RHEL family), plus one `include` line (with a `# managed by Segmentra` marker) at the end of `/etc/nftables.conf` or `/etc/sysconfig/nftables.conf`
   - iptables: Segmentra's chains and jumps merged into `/etc/iptables/rules.v4` / `rules.v6` (Debian/Ubuntu) or `/etc/sysconfig/iptables` / `ip6tables` (RHEL family); all other lines are left unchanged
+  - every boot file is validated (`nft -c` / `iptables-restore --test`) before it is written; an invalid one is not written and the deployment reports persistence as not persisted (`boot_file_invalid`)
   - `/var/backups/segmentra/persist/` — previous version of each of those files before Segmentra changed it
-- `/var/log/segmentra-audit-<host>-<ts>.log` — Firewall learning logs (temporary, during audit sessions only)
-- `/etc/rsyslog.d/99-segmentra-audit.conf` — Rsyslog config (temporary, during audit sessions only)
+- `/var/log/segmentra-audit-<host>-<ts>.log` — Firewall learning / policy-test logs (mode 0600, with `.offsets` and `.selftest` companions; removed once the log was collected after the session's rules were restored)
+- `/etc/segmentra-audit.policy` (`.policy6`) — log-only rules of a running session (temporary)
+- `/etc/rsyslog.d/99-segmentra-audit.conf` — Rsyslog config (temporary, during sessions only; matches kernel-facility messages containing `FW-AUDIT`)

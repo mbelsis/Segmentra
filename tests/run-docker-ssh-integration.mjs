@@ -270,9 +270,10 @@ async function createPolicies(operatorToken, approverToken, createdHosts) {
       });
     }
 
+    // A host without allowFrom gets a version with no rules on purpose (default deny + SSH baseline only).
     await apiRequest('POST', `/policy-versions/${versionResponse.version.id}/submit-approval`, {
       token: operatorToken,
-      body: {}
+      body: host.allowFrom ? {} : { allowEmpty: true }
     });
 
     await apiRequest('POST', `/policy-versions/${versionResponse.version.id}/approve`, {
@@ -566,7 +567,7 @@ async function runAnsibleRound(adminToken, operatorToken, policy) {
     if (result.deployment.status !== 'SUCCEEDED') {
       throw new Error(`Ansible deployment finished as ${result.deployment.status}: ${JSON.stringify(result.hostStatuses).slice(0, 800)}`);
     }
-    const recap = await run('docker', ['exec', 'segmentra-it-ansible-runner', 'sh', '-c', `cat /bundles/${deploymentId}/ansible.stdout.log`]);
+    const recap = await run('docker', ['exec', 'segmentra-it-ansible-runner', 'sh', '-c', `cat /bundles/${deploymentId}/ansible.*.stdout.log`]);
     if (!/PLAY RECAP[\s\S]*target-d\s+:\s+ok=\d+\s+changed=[1-9]\d*\s+unreachable=0\s+failed=0/.test(recap.stdout)) {
       throw new Error('The Ansible play recap for target-d is missing or reports failures');
     }
@@ -779,7 +780,7 @@ async function verifyScheduledReadiness(adminToken, operatorToken, approverToken
   const host = (await apiRequest('POST', '/hosts', { token: adminToken, body: { hostname: 'sched-fresh', mgmtIp: '172.29.0.33', sshPort: 22, firewallBackend: 'iptables', enabled: true } })).host;
   const set = (await apiRequest('POST', '/policy-sets', { token: operatorToken, body: { name: 'Scheduled readiness', scopeType: 'HOST_LIST', hostIds: [host.id] } })).policySet;
   const version = (await apiRequest('POST', `/policy-sets/${set.id}/versions`, { token: operatorToken, body: { changeSummary: 'test', interfaceScopeType: 'ALL_INTERFACES' } })).version;
-  await apiRequest('POST', `/policy-versions/${version.id}/submit-approval`, { token: operatorToken, body: {} });
+  await apiRequest('POST', `/policy-versions/${version.id}/submit-approval`, { token: operatorToken, body: { allowEmpty: true } });
   await apiRequest('POST', `/policy-versions/${version.id}/approve`, { token: approverToken, body: {} });
 
   // A real webhook receiver for the notification.

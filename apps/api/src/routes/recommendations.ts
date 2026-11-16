@@ -4,9 +4,11 @@ import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { generateRecommendations, applyRecommendation, RecommendationError } from '../services/recommendation-engine.js';
+import { rejectNulBodies } from '../lib/policy-editors.js';
 
 export const recommendationsRouter = Router();
 recommendationsRouter.use(requireAuth);
+recommendationsRouter.use(rejectNulBodies);
 
 // List recommendations
 recommendationsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {

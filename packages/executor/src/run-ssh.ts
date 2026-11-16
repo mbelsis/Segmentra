@@ -8,6 +8,7 @@ import { hashLiveRuleset, liveRulesReadScript } from './read-rules.js';
 import {
   HOST_IPTABLES_SCRIPT,
   SEGMENTRA_BACKUP_DIR,
+  backupRetentionSnippet,
   installHostScriptsSnippet,
   persistSnippet,
   scopedBackupSnippet,
@@ -59,7 +60,11 @@ export interface SshExecutionResult {
   skipped?: boolean; // true if skipped due to cancellation
   /** Remote path of the pre-deployment backup created in this run. */
   backupPath?: string;
-  /** True if the previous ruleset was restored (apply failure) or an automatic revert is pending/fired. */
+  /**
+   * True only when Segmentra's previous state is known to be back on the host: the immediate rollback succeeded, or the
+   * automatic revert fired and finished (state 'done'). False when the revert failed, did not fire, is still pending /
+   * running, or its state could not be determined (host unreachable).
+   */
   rolledBack?: boolean;
   /**
    * "v2:"-prefixed sha256 of Segmentra's own live state (nft table / SEGMENTRA chains +
@@ -283,6 +288,15 @@ export function revertScriptFile(marker: string): string {
 }
 
 /**
+ * Body of the nohup revert watchdog (hosts without systemd): sleep, then run the revert script. The cancel sends TERM
+ * to this shell; the trap also stops its `sleep`, so a cancelled revert leaves no orphaned sleep behind.
+ * Same text as infra/ansible-runner/playbooks/apply-firewall.yml.
+ */
+export function nohupWatchdog(delaySec: number, firingFile: string): string {
+  return `trap 'kill $seg_s 2>/dev/null; exit 143' TERM; sleep ${Math.floor(delaySec)} & seg_s=$!; wait $seg_s; trap - TERM; /bin/sh ${shq(firingFile)}`;
+}
+
+/**
  * Root script printing the state of the scheduled revert: pending (not fired yet), running
  * (firing now), done (fired and the restore succeeded), failed (fired, but the restore failed:
  * non-zero `<marker>.rc`, or the transient .service ended failed / with Result != success, e.g.
@@ -498,7 +512,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     // The script lives in a file: systemd 252 (RHEL 9, Debian 12) corrupts an inline "sh -c" command when its transient
     // unit is re-read, and any daemon-reload before the timer fires does that (applying firewalld runs "systemctl enable").
     const firingFile = revertScriptFile(marker);
-    const watchdog = `sleep ${delay}; /bin/sh ${shq(firingFile)}`;
+    const watchdog = nohupWatchdog(delay, firingFile);
     const scheduleScript = [
       `printf '%s\\n' ${shq(firingScript)} > ${shq(firingFile)} && chmod 700 ${shq(firingFile)} || exit 1`,
       'if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ] &&',
@@ -546,6 +560,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
 
     if (applyResult.exitCode !== 0) {
       stdout += '\n=== Rollback (apply failed) ===\n';
+      let revertState: RevertState = 'unknown';
       const rb = await sudo(restoreScript);
       add(rb);
       let outcome: string;
@@ -561,12 +576,14 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
         }
       } else {
         stderr += `Immediate rollback failed (exit ${rb.exitCode}); waiting for the automatic revert (${delay}s after scheduling)\n`;
-        outcome = `immediate rollback FAILED; ${describeRevertState(await settleRevert(), backupPath)}`;
+        revertState = await settleRevert();
+        outcome = `immediate rollback FAILED; ${describeRevertState(revertState, backupPath)}`;
       }
       const rbPersist = parsePersistenceOutput(rb.stdout);
       return fail(applyResult.exitCode, `Firewall apply failed${applyResult.exitCode === 124 ? ' (timed out)' : ''}; ${outcome}`, {
         backupPath,
-        rolledBack: true,
+        // Only when the previous state is known to be back: restored right away, or by the revert that finished.
+        rolledBack: rb.exitCode === 0 || revertState === 'done',
         ...(rbPersist.status !== 'unknown' ? { persistence: rbPersist } : {})
       });
     }
@@ -591,7 +608,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
       const state = await settleRevert();
       return fail(1, `Host not reachable over a new SSH connection after apply; ${describeRevertState(state, backupPath)}`, {
         backupPath,
-        rolledBack: state !== 'failed'
+        rolledBack: state === 'done'
       });
     }
 
@@ -608,14 +625,14 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
       const msg9 = state === 'done' ? revertFiredMsg
         : state === 'failed' ? `The automatic revert already fired and the deployment is NOT active; ${describeRevertState(state, backupPath)}`
         : `${revertFiredMsg}; ${describeRevertState(state, backupPath)}`;
-      return fail(9, msg9, { backupPath, rolledBack: state !== 'failed' });
+      return fail(9, msg9, { backupPath, rolledBack: state === 'done' });
     }
     if (cancelResult.exitCode !== 0) {
       stderr += `Could not cancel the automatic revert (${token}); waiting for it to restore ${backupPath}\n`;
       const state = await settleRevert();
       return fail(cancelResult.exitCode, `Could not cancel the automatic revert (${token}); ${describeRevertState(state, backupPath)}`, {
         backupPath,
-        rolledBack: state !== 'failed'
+        rolledBack: state === 'done'
       });
     }
     stdout += 'Reachability verified; automatic revert cancelled\n';
@@ -630,7 +647,10 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     // a revert or rollback before this point leaves the previous boot configuration in place.
     // Never fails the deployment; missing pieces (firewalld, package not installed, unsupported
     // distro) are reported as warnings.
-    const persistRes = await sudo(persistSnippet(host.backend, 'persist', 'installed'));
+    // Old backups are pruned in the same step (the newest BACKUP_RETENTION of every kind are kept).
+    const persistRes = await sudo(
+      [persistSnippet(host.backend, 'persist', 'installed'), 'seg_prc=$?', backupRetentionSnippet(), '(exit $seg_prc)'].join('\n')
+    );
     add(persistRes);
     const persistence = parsePersistenceOutput(persistRes.stdout);
     stdout += `Reboot persistence: ${persistenceSummary(persistence)}\n`;
@@ -654,7 +674,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     // Step 10: Read back live ruleset for drift detection (same read + normalization as readHostFirewallRules)
     let liveRulesHash: string | undefined;
     const live = await sudo(liveRulesReadScript(host.backend));
-    if (live.exitCode === 0) {
+    if (live.exitCode === 0 && !live.outputTruncated) {
       liveRulesHash = hashLiveRuleset(host.backend, live.stdout);
     } else {
       stderr += `Warning: could not read back live ruleset: ${live.stdout.trim()} ${live.stderr.trim()}\n`;

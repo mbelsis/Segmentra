@@ -15,6 +15,57 @@ export interface ReadRulesResult {
    * (iptables, IPv4; plus the FORWARD jump when SEGMENTRA-FWD exists) are missing from the live ruleset. Set only on success.
    */
   segmentraPresent?: boolean;
+  /**
+   * iptables backend: 1-based position of the `-A INPUT -j SEGMENTRA-IN` jump among the IPv4 INPUT rules (1 = first);
+   * null when the jump is missing or the backend is not iptables. Not part of rulesHash.
+   */
+  jumpPosition?: number | null;
+  /**
+   * iptables backend: ACCEPT rules (conditional or not) of INPUT / FORWARD that come before the Segmentra jump, so the
+   * traffic they match is accepted before Segmentra's rules ever see it ("iptables: <rule>" / "ip6tables: <rule>").
+   * Accepts of loopback or of established/related traffic only are not listed (Segmentra accepts those itself).
+   * Empty for the other backends (an accept in another nft table cannot override Segmentra's drop). Not part of rulesHash.
+   */
+  bypassRules?: string[];
+}
+
+/**
+ * ACCEPT rules ahead of the Segmentra jumps in INPUT and FORWARD of an iptables live read (see liveRulesReadScript), and
+ * the IPv4 INPUT jump position. FORWARD counts as entered at the DOCKER-USER jump when DOCKER-USER starts with the
+ * SEGMENTRA-FWD jump (Docker re-inserts its own FORWARD rules above Segmentra's direct jump).
+ */
+export function iptablesBypassInfo(text: string): { jumpPosition: number | null; bypassRules: string[] } {
+  const [v4text, v6text] = text.split(IP6TABLES_SECTION_MARKER);
+  const bypassRules: string[] = [];
+  let jumpPosition: number | null = null;
+  for (const [tool, sec] of [['iptables', v4text], ['ip6tables', v6text]] as const) {
+    if (sec === undefined) continue;
+    const filter: string[] = [];
+    let inFilter = false;
+    for (const raw of sec.split(/\r?\n/)) {
+      const l = raw.trim().replace(/\s+/g, ' ');
+      if (l.startsWith('*')) { inFilter = l === '*filter'; continue; }
+      if (inFilter && l.startsWith('-A ')) filter.push(l);
+    }
+    const duFirst = filter.find((l) => l.startsWith('-A DOCKER-USER '));
+    const duEntersFwd = duFirst === '-A DOCKER-USER -j SEGMENTRA-FWD';
+    for (const [chain, target] of [['INPUT', 'SEGMENTRA-IN'], ['FORWARD', 'SEGMENTRA-FWD']] as const) {
+      const rules = filter.filter((l) => l.startsWith(`-A ${chain} `));
+      const entry = rules.findIndex((l) => l === `-A ${chain} -j ${target}` || (chain === 'FORWARD' && duEntersFwd && l === '-A FORWARD -j DOCKER-USER'));
+      if (chain === 'INPUT' && tool === 'iptables' && rules.some((l) => l === `-A INPUT -j ${target}`)) {
+        jumpPosition = rules.indexOf(`-A INPUT -j ${target}`) + 1;
+      }
+      if (entry < 0) continue; // no jump: Segmentra does not filter this chain (reported through segmentraPresent)
+      for (const l of rules.slice(0, entry)) {
+        if (!/ -j ACCEPT$/.test(l)) continue;
+        if (/^-A \S+ -i lo -j ACCEPT$/.test(l)) continue;
+        const st = / (?:--ctstate|--state) (\S+)/.exec(l);
+        if (st && !/ ! --(?:ct)?state /.test(l) && st[1].split(',').every((s) => s === 'ESTABLISHED' || s === 'RELATED')) continue;
+        bypassRules.push(`${tool}: ${l}`);
+      }
+    }
+  }
+  return { jumpPosition, bypassRules };
 }
 
 /**
@@ -56,24 +107,29 @@ export async function readHostFirewallRules(host: SshHostInfo, opts: SshConnecti
 
   const result = await runSshSudo(host, liveRulesReadScript(backend), opts);
 
-  if (result.exitCode !== 0) {
+  if (result.exitCode !== 0 || result.outputTruncated) {
     return {
       hostname: host.hostname,
       success: false,
       rulesText: '',
       rulesHash: '',
       backend,
-      error: (result.stderr || result.stdout || 'Failed to read firewall rules').trim()
+      error: result.outputTruncated
+        ? 'The live ruleset is larger than the output limit (SEGMENTRA_SSH_MAX_OUTPUT_BYTES); it cannot be hashed'
+        : (result.stderr || result.stdout || 'Failed to read firewall rules').trim()
     };
   }
 
+  const bypass = backend === 'iptables' ? iptablesBypassInfo(result.stdout) : { jumpPosition: null, bypassRules: [] };
   return {
     hostname: host.hostname,
     success: true,
     rulesText: result.stdout, // Full ruleset, kept for display
     rulesHash: hashLiveRuleset(backend, result.stdout),
     backend,
-    segmentraPresent: extractSegmentraState(backend, result.stdout).present
+    segmentraPresent: extractSegmentraState(backend, result.stdout).present,
+    jumpPosition: bypass.jumpPosition,
+    bypassRules: bypass.bypassRules
   };
 }
 

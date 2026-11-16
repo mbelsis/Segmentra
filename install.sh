@@ -12,7 +12,9 @@ HARDENED_COMPOSE_FILE="docker-compose.yml:docker-compose.hardened.yml"
 
 install_usage() {
   echo "Usage: ./install.sh --development | --production [--hardened] [--yes] [--check]"
-  echo "  --development  Install for local development (Node.js + Docker DB)"
+  echo "  Without --production the installer installs for DEVELOPMENT (default admin/admin123,"
+  echo "  dev secrets, CORS open): never use that on a server others can reach."
+  echo "  --development  Install for local development (Node.js + Docker DB). The default."
   echo "  --production   Install for production (all Docker containers)"
   echo "  --hardened     With --production: use docker-compose.hardened.yml too (no Docker socket,"
   echo "                 read-only containers, only nginx published; requires the SSH Direct executor)."
@@ -34,6 +36,9 @@ for arg in "${@:---development}"; do
     *) install_usage ;;
   esac
 done
+# No mode flag (no arguments at all, or only --yes / --check): development.
+MODE_DEFAULTED=0
+if [ "$#" -eq 0 ] || [ -z "$MODE" ]; then MODE_DEFAULTED=1; fi
 [ -n "$MODE" ] || MODE="development"
 if [ "$HARDENED" = "1" ] && [ "$MODE" != "production" ]; then
   echo "ERROR: --hardened is only valid with --production."
@@ -44,6 +49,12 @@ echo "========================================"
 echo " Segmentra Installer ($MODE)"
 echo "========================================"
 echo
+if [ "$MODE_DEFAULTED" = "1" ]; then
+  echo "NOTE: no --development / --production flag given, so this is a DEVELOPMENT install"
+  echo "      (default admin/admin123, development secrets, API and CORS open for local use)."
+  echo "      For a server, stop now (Ctrl+C) and run: ./install.sh --production"
+  echo
+fi
 
 # ---------------------------------------------------------------------------------------------
 # Prerequisites: report everything first, then fix what can be fixed, asking before each change.

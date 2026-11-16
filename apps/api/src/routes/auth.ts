@@ -5,71 +5,293 @@ import { z } from 'zod';
 import { sessionClaims, signJwt } from '../services/jwt.js';
 import { requireAuth } from '../middleware/auth.js';
 import { canonicalLdapUsername, ldapLogin } from '../services/ldap.js';
-import { verifyPassword, hashPassword, burnPasswordCheck } from '../services/password.js';
+import { verifyPassword, hashPassword, burnPasswordCheck, needsRehash, passwordSchema, firstIssueMessage } from '../services/password.js';
+import { auditIpFromRequest, auditRequest, createAuditEvent } from '../services/audit.js';
 import { pool } from '../db/pool.js';
 
 export const authRouter = Router();
 
 const loginSchema = z.object({
-  username: z.string().min(1),
-  password: z.string().min(1)
+  username: z.string().min(1).max(512),
+  password: z.string().min(1).max(4096)
 });
 
-// Simple in-memory rate limiter for FAILED login attempts (per client IP).
-// Keyed on req.ip, which honours the TRUST_PROXY setting when running behind a reverse proxy.
-const failedLogins = new Map<string, { count: number; resetAt: number }>();
-const MAX_FAILED_LOGINS = 10; // per window
-const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+/** Placeholder entity id for audit events without a user row (failed login for an unknown name). */
+const NO_ENTITY = '00000000-0000-0000-0000-000000000000';
 
-function isRateLimited(ip: string): boolean {
-  const entry = failedLogins.get(ip);
-  if (!entry) return false;
-  if (Date.now() > entry.resetAt) {
-    failedLogins.delete(ip);
-    return false;
+// ---------------------------------------------------------------------------------------------------------
+// Login throttling (in memory, one API instance is the supported topology).
+//
+// Per client IP (req.ip, which honours TRUST_PROXY): at most IP_MAX_ATTEMPTS failed attempts per window.
+// The attempt is counted BEFORE the password check (a concurrent burst cannot run more checks than the
+// limit) and refunded when the login succeeds, so a success never clears failures recorded against other
+// usernames from the same address.
+// Per username (case-insensitive, whether or not the account exists, so the answer reveals nothing): after
+// USER_FREE_FAILURES failures every further attempt waits an exponentially growing backoff (30 s, 1 min, ...,
+// at most 15 min), also counted before the check; a successful login clears it.
+// Both maps are bounded and pruned.
+// ---------------------------------------------------------------------------------------------------------
+export const IP_MAX_ATTEMPTS = 10;
+const IP_WINDOW_MS = 15 * 60 * 1000;
+export const USER_FREE_FAILURES = 5;
+const USER_BACKOFF_BASE_MS = 30 * 1000;
+const USER_BACKOFF_MAX_MS = 15 * 60 * 1000;
+const USER_ENTRY_TTL_MS = 30 * 60 * 1000;
+const MAX_TRACKED_KEYS = 50_000;
+
+const ipAttempts = new Map<string, { count: number; resetAt: number }>();
+const userFailures = new Map<string, { failures: number; last: number }>();
+
+function boundMap<K, V>(map: Map<K, V>, max: number) {
+  // Map iteration order is insertion order: drop the oldest entries first.
+  while (map.size > max) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
   }
-  return entry.count >= MAX_FAILED_LOGINS;
 }
 
-function recordFailedLogin(ip: string) {
-  const now = Date.now();
-  const entry = failedLogins.get(ip);
-  if (!entry || now > entry.resetAt) {
-    failedLogins.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+function loginUserKey(username: string): string {
+  return username.trim().toLowerCase().slice(0, 256);
+}
+
+function userBackoffMs(failures: number): number {
+  if (failures < USER_FREE_FAILURES) return 0;
+  return Math.min(USER_BACKOFF_MAX_MS, USER_BACKOFF_BASE_MS * 2 ** Math.min(failures - USER_FREE_FAILURES, 10));
+}
+
+/** Milliseconds until this IP may try again (0 = allowed now). */
+export function ipRetryAfterMs(ip: string, now = Date.now()): number {
+  const e = ipAttempts.get(ip);
+  if (!e) return 0;
+  if (now > e.resetAt) {
+    ipAttempts.delete(ip);
+    return 0;
+  }
+  return e.count >= IP_MAX_ATTEMPTS ? e.resetAt - now : 0;
+}
+
+/** Milliseconds until this username may be tried again (0 = allowed now). */
+export function userRetryAfterMs(username: string, now = Date.now()): number {
+  const e = userFailures.get(loginUserKey(username));
+  if (!e) return 0;
+  const wait = e.last + userBackoffMs(e.failures) - now;
+  return wait > 0 ? wait : 0;
+}
+
+/** Count one attempt for the IP and the username before the password is checked. */
+export function reserveLoginAttempt(ip: string, username: string, now = Date.now()) {
+  const ipEntry = ipAttempts.get(ip);
+  if (!ipEntry || now > ipEntry.resetAt) {
+    ipAttempts.delete(ip);
+    ipAttempts.set(ip, { count: 1, resetAt: now + IP_WINDOW_MS });
+    boundMap(ipAttempts, MAX_TRACKED_KEYS);
   } else {
-    entry.count++;
+    ipEntry.count++;
+  }
+  const key = loginUserKey(username);
+  const userEntry = userFailures.get(key);
+  if (!userEntry || now - userEntry.last > USER_ENTRY_TTL_MS + userBackoffMs(userEntry.failures)) {
+    userFailures.delete(key);
+    userFailures.set(key, { failures: 1, last: now });
+    boundMap(userFailures, MAX_TRACKED_KEYS);
+  } else {
+    userEntry.failures++;
+    userEntry.last = now;
   }
 }
 
-function resetFailedLogins(ip: string) {
-  failedLogins.delete(ip);
+/** A successful login: refund this attempt for the IP (other failures stay) and clear the username's failures. */
+export function loginSucceeded(ip: string, username: string) {
+  const ipEntry = ipAttempts.get(ip);
+  if (ipEntry && ipEntry.count > 0) ipEntry.count--;
+  userFailures.delete(loginUserKey(username));
 }
 
-// Periodically prune expired entries so the map can't grow without bound
+/** For tests: forget all throttling and collapsed-audit state. */
+export function resetLoginThrottleForTests() {
+  ipAttempts.clear();
+  userFailures.clear();
+  pwChangeFailures.clear();
+  collapsedAudit.clear();
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Audit of failed / rate-limited logins, collapsed so brute force cannot flood audit_events: per
+// (action, IP, username) the first event is written at once; further ones within COLLAPSE_WINDOW_MS are
+// counted in memory and written as ONE row with `count` when the window ends. Rows for the same key are
+// therefore at least a minute apart. When too many keys are tracked, new ones share one catch-all key.
+// ---------------------------------------------------------------------------------------------------------
+export const COLLAPSE_WINDOW_MS = 60 * 1000;
+const MAX_COLLAPSE_KEYS = 10_000;
+type CollapsedEntry = {
+  action: string;
+  ip: string | null;
+  username: string;
+  entityId: string;
+  windowStart: number;
+  suppressed: number;
+  firstSuppressedAt: number | null;
+  metadata: Record<string, unknown>;
+};
+const collapsedAudit = new Map<string, CollapsedEntry>();
+
+function writeAuthEvent(e: { action: string; ip: string | null; entityId: string; metadata: Record<string, unknown> }) {
+  return createAuditEvent({ actorUserId: null, action: e.action, entityType: 'user', entityId: e.entityId, ipAddress: e.ip, metadata: e.metadata })
+    .catch((err) => {
+      // eslint-disable-next-line no-console
+      console.error(`[Auth] Could not write audit event ${e.action}:`, err?.message ?? err);
+    });
+}
+
+function flushCollapsed(entry: CollapsedEntry, now: number, extra = 0) {
+  const count = entry.suppressed + extra;
+  if (count <= 0) return Promise.resolve();
+  const p = writeAuthEvent({
+    action: entry.action,
+    ip: entry.ip,
+    entityId: entry.entityId,
+    metadata: {
+      ...entry.metadata,
+      username: entry.username,
+      count,
+      collapsed: true,
+      firstAt: new Date(entry.firstSuppressedAt ?? now).toISOString(),
+      lastAt: new Date(now).toISOString()
+    }
+  });
+  entry.windowStart = now;
+  entry.suppressed = 0;
+  entry.firstSuppressedAt = null;
+  return p;
+}
+
+/** Record LOGIN_FAILED / LOGIN_RATE_LIMITED (collapsed per IP + username + minute). Never throws. */
+export async function auditCollapsedLoginEvent(
+  action: 'LOGIN_FAILED' | 'LOGIN_RATE_LIMITED',
+  req: { ip?: string | null },
+  username: string,
+  metadata: Record<string, unknown>,
+  entityId: string = NO_ENTITY,
+  now = Date.now()
+): Promise<void> {
+  const ip = auditIpFromRequest(req);
+  let name = username.trim().slice(0, 128);
+  // A username that is backed off is collapsed per username whatever address the attempts come from (a
+  // distributed attack on one account gives one row per minute; the row keeps the first address and the
+  // metadata the last one).
+  const perUsername = action === 'LOGIN_RATE_LIMITED' && metadata.scope === 'username';
+  if (perUsername) metadata = { ...metadata, lastIp: ip };
+  let key = `${action}|${perUsername ? '' : ip ?? ''}|${name.toLowerCase()}`;
+  if (!collapsedAudit.has(key) && collapsedAudit.size >= MAX_COLLAPSE_KEYS) {
+    key = `${action}|*|*`;
+    name = '(many)';
+    entityId = NO_ENTITY;
+  }
+  const entry = collapsedAudit.get(key);
+  if (!entry) {
+    collapsedAudit.set(key, { action, ip: key.endsWith('|*|*') ? null : ip, username: name, entityId, windowStart: now, suppressed: 0, firstSuppressedAt: null, metadata });
+    await writeAuthEvent({ action, ip: key.endsWith('|*|*') ? null : ip, entityId, metadata: { ...metadata, username: name, count: 1 } });
+    return;
+  }
+  entry.metadata = metadata;
+  entry.entityId = entityId;
+  if (now - entry.windowStart < COLLAPSE_WINDOW_MS) {
+    if (entry.suppressed === 0) entry.firstSuppressedAt = now;
+    entry.suppressed++;
+    return;
+  }
+  // The window ended before the timer flushed it: write the suppressed attempts plus this one.
+  if (entry.suppressed === 0) entry.firstSuppressedAt = now;
+  await flushCollapsed(entry, now, 1);
+}
+
+/**
+ * Write rows for windows that ended; forget idle keys. Called by the timer below (exported for tests) and, with
+ * `{ all: true }` (every suppressed count, open windows included), by the API's shutdown handler.
+ */
+export async function flushCollapsedLoginAudit(now = Date.now(), opts: { all?: boolean } = {}) {
+  const writes: Promise<unknown>[] = [];
+  for (const [key, entry] of collapsedAudit) {
+    if (!opts.all && now - entry.windowStart < COLLAPSE_WINDOW_MS) continue;
+    if (entry.suppressed > 0) writes.push(flushCollapsed(entry, now));
+    else collapsedAudit.delete(key);
+  }
+  await Promise.all(writes);
+}
+
+// change-password: wrong current passwords per user (a stolen token must not allow guessing the password).
+export const PW_CHANGE_MAX_FAILURES = 5;
+const PW_CHANGE_WINDOW_MS = 15 * 60 * 1000;
+const pwChangeFailures = new Map<string, { count: number; resetAt: number }>();
+
+// Periodically prune expired entries so the maps can't grow without bound, and flush collapsed audit rows.
 setInterval(() => {
   const now = Date.now();
-  for (const [ip, entry] of failedLogins) {
-    if (now > entry.resetAt) failedLogins.delete(ip);
+  for (const [ip, entry] of ipAttempts) {
+    if (now > entry.resetAt) ipAttempts.delete(ip);
   }
-}, 5 * 60 * 1000).unref();
+  for (const [key, entry] of userFailures) {
+    if (now - entry.last > USER_ENTRY_TTL_MS + userBackoffMs(entry.failures)) userFailures.delete(key);
+  }
+  for (const [key, entry] of pwChangeFailures) {
+    if (now > entry.resetAt) pwChangeFailures.delete(key);
+  }
+  void flushCollapsedLoginAudit(now);
+}, 15 * 1000).unref();
 
 // Generic error message to prevent username/account enumeration
 const GENERIC_LOGIN_ERROR = 'Invalid username or password';
+
+function ldapFailureReason(message: string): string {
+  if (message === 'ldap_not_configured' || message === 'invalid_credentials' || /invalid ?credentials/i.test(message)) return 'invalid_credentials';
+  return 'ldap_error';
+}
 
 authRouter.post('/login', async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
-  // Rate limiting (only failed attempts count)
-  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-  if (isRateLimited(clientIp)) {
-    return res.status(429).json({ error: 'too_many_attempts', message: 'Too many failed login attempts. Please try again in 15 minutes.' });
-  }
-
+  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
   const { username, password } = parsed.data;
-  const fail = () => {
-    recordFailedLogin(clientIp);
+
+  // Throttling is checked and the attempt counted before any password work (see above).
+  const ipWait = ipRetryAfterMs(clientIp);
+  const userWait = ipWait ? 0 : userRetryAfterMs(username);
+  if (ipWait || userWait) {
+    // An IP-wide block is collapsed per IP (whatever usernames are sprayed), a username block per username.
+    await auditCollapsedLoginEvent(
+      'LOGIN_RATE_LIMITED', req, ipWait ? '(any)' : username,
+      ipWait ? { scope: 'ip', lastUsername: username.trim().slice(0, 128) } : { scope: 'username' }
+    );
+    const seconds = Math.max(1, Math.ceil((ipWait || userWait) / 1000));
+    res.setHeader?.('Retry-After', String(seconds));
+    return res.status(429).json({
+      error: 'too_many_attempts',
+      message: ipWait
+        ? 'Too many failed login attempts. Please try again in 15 minutes.'
+        : `Too many failed login attempts for this account. Please try again in ${seconds} seconds.`
+    });
+  }
+  reserveLoginAttempt(clientIp, username);
+
+  const fail = async (reason: string, entityId?: string, method: 'local' | 'ldap' = 'local') => {
+    await auditCollapsedLoginEvent('LOGIN_FAILED', req, username, { reason, method }, entityId);
     return res.status(401).json({ error: 'invalid_credentials', message: GENERIC_LOGIN_ERROR });
+  };
+  const succeeded = async (user: { id: string; username: string }, method: 'local' | 'ldap') => {
+    loginSucceeded(clientIp, username);
+    await createAuditEvent({
+      actorUserId: user.id,
+      action: 'LOGIN_SUCCESS',
+      entityType: 'user',
+      entityId: user.id,
+      ipAddress: auditIpFromRequest(req),
+      metadata: { username: user.username, method }
+    }).catch((err) => {
+      // eslint-disable-next-line no-console
+      console.error('[Auth] Could not write audit event LOGIN_SUCCESS:', err?.message ?? err);
+    });
   };
 
   // First, try local authentication (users with password_hash)
@@ -86,12 +308,16 @@ authRouter.post('/login', async (req, res) => {
     // All failure cases return the same generic error to prevent enumeration. The password is checked
     // before is_active so a disabled account answers in the same time as a wrong password.
     const passwordValid = await verifyPassword(password, user.password_hash);
-    if (!passwordValid || !user.is_active) {
-      return fail();
-    }
+    if (!passwordValid) return fail('invalid_credentials', user.id);
+    if (!user.is_active) return fail('account_disabled', user.id);
 
-    // Update last login
-    await pool.query(`UPDATE users SET last_login_at=now() WHERE id=$1`, [user.id]);
+    // Update last login (and bring a hash made with an older bcrypt cost up to the current one)
+    if (needsRehash(user.password_hash)) {
+      const rehashed = await hashPassword(password);
+      await pool.query(`UPDATE users SET last_login_at=now(), password_hash=$2 WHERE id=$1 AND password_hash=$3`, [user.id, rehashed, user.password_hash]);
+    } else {
+      await pool.query(`UPDATE users SET last_login_at=now() WHERE id=$1`, [user.id]);
+    }
 
     // Get user roles
     const roleRows = await pool.query(
@@ -104,10 +330,10 @@ authRouter.post('/login', async (req, res) => {
     const roles = roleRows.rows.map((r) => r.name);
     if (roles.length === 0) {
       // No roles = can't use the app, but don't reveal account exists
-      return fail();
+      return fail('no_roles', user.id);
     }
 
-    resetFailedLogins(clientIp);
+    await succeeded(user, 'local');
     const token = signJwt({ sub: user.username, roles, uid: user.id, tv: Number(user.token_version ?? 0) });
     return res.json({ token, user: { id: user.id, username: user.username, display_name: user.display_name, email: user.email }, roles });
   }
@@ -124,9 +350,8 @@ authRouter.post('/login', async (req, res) => {
     // All LDAP failures return generic error — no enumeration
     // eslint-disable-next-line no-console
     console.error('[Auth] Login failed:', e.message);
-    return fail();
+    return fail(ldapFailureReason(String(e?.message ?? '')), undefined, 'ldap');
   }
-
   // Directory usernames are case-insensitive: the account is stored under the canonical (lower-cased)
   // name and found case-insensitively, so "JDoe" and "jdoe" never become two Segmentra users.
   const canonicalUsername = canonicalLdapUsername(username);
@@ -145,9 +370,11 @@ authRouter.post('/login', async (req, res) => {
   );
   const roles = roleRows.map((r) => r.name);
 
+  const ip = auditIpFromRequest(req);
   const client = await pool.connect();
   let userRow: { id: string; username: string; display_name: string | null; email: string | null; token_version: number } | null = null;
   let outcome: 'ok' | 'no_roles' | 'local_collision' = 'ok';
+  let failedUserId: string | undefined;
   try {
     await client.query('BEGIN');
     // Existing account: by case-insensitive username (a local account first, so it is never shadowed; then the exact canonical name, then
@@ -172,17 +399,35 @@ authRouter.post('/login', async (req, res) => {
       existing = bySubject.rows[0];
     }
 
+    const previousRoles: string[] = existing && !existing.password_hash
+      ? (await client.query(
+          `SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id=$1 ORDER BY r.name`,
+          [existing.id]
+        )).rows.map((r: { name: string }) => r.name)
+      : [];
+    const newRoles = [...roles].sort();
+    const rolesChanged = previousRoles.join(',') !== newRoles.join(',');
+
     if (existing?.password_hash) {
       // A local account with the same name (any case): never let a directory login take it over.
       outcome = 'local_collision';
+      failedUserId = existing.id;
     } else if (roles.length === 0) {
       // The user no longer maps to any role: revoke what an earlier login granted (roles and live tokens).
       outcome = 'no_roles';
       if (existing) {
+        failedUserId = existing.id;
         await client.query(`DELETE FROM user_roles WHERE user_id=$1`, [existing.id]);
         await client.query(`UPDATE users SET token_version = token_version + 1 WHERE id=$1`, [existing.id]);
+        if (rolesChanged) {
+          await createAuditEvent({
+            actorUserId: null, action: 'LDAP_ROLES_SYNCED', entityType: 'user', entityId: existing.id, ipAddress: ip,
+            metadata: { username: existing.username, oldRoles: previousRoles, newRoles, sessionsRevoked: true }
+          }, client);
+        }
       }
     } else {
+      let provisioned = false;
       if (existing) {
         // Keep the account's name when it was found by subject under a different login name; otherwise
         // rewrite it to the canonical form. directory_subject is rewritten too (older releases stored a
@@ -203,6 +448,7 @@ authRouter.post('/login', async (req, res) => {
           [canonicalUsername, ldap.displayName, ldap.email, directorySubject]
         );
         userRow = ins.rows[0];
+        provisioned = true;
       }
 
       // Sync user_roles
@@ -211,6 +457,17 @@ authRouter.post('/login', async (req, res) => {
         `INSERT INTO user_roles (user_id, role_id) SELECT $1, id FROM roles WHERE name = ANY($2::text[])`,
         [userRow!.id, roles]
       );
+      if (provisioned) {
+        await createAuditEvent({
+          actorUserId: null, action: 'LDAP_USER_PROVISIONED', entityType: 'user', entityId: userRow!.id, ipAddress: ip,
+          metadata: { username: userRow!.username, directorySubject, roles: newRoles }
+        }, client);
+      } else if (rolesChanged) {
+        await createAuditEvent({
+          actorUserId: null, action: 'LDAP_ROLES_SYNCED', entityType: 'user', entityId: userRow!.id, ipAddress: ip,
+          metadata: { username: userRow!.username, oldRoles: previousRoles, newRoles }
+        }, client);
+      }
     }
     await client.query('COMMIT');
   } catch (e: any) {
@@ -218,28 +475,30 @@ authRouter.post('/login', async (req, res) => {
     if (e?.code === '23505') {
       // eslint-disable-next-line no-console
       console.error('[Auth] LDAP login failed: username collides with an existing account');
-      return fail();
+      client.release();
+      return fail('local_collision', undefined, 'ldap');
     }
-    throw e;
-  } finally {
     client.release();
+    throw e;
   }
+  client.release();
 
   if (outcome !== 'ok' || !userRow) {
     // eslint-disable-next-line no-console
     console.error(`[Auth] LDAP login refused for "${canonicalUsername}": ${outcome === 'no_roles' ? 'no mapped roles' : 'a local account with this name exists'}`);
-    return fail();
+    return fail(outcome === 'ok' ? 'ldap_error' : outcome, failedUserId, 'ldap');
   }
 
   // A deactivated directory user must not get a token
   const active = await pool.query(`SELECT is_active FROM users WHERE id=$1`, [userRow.id]);
   if (active.rows[0] && active.rows[0].is_active === false) {
-    return fail();
+    return fail('account_disabled', userRow.id, 'ldap');
   }
 
-  resetFailedLogins(clientIp);
+  await succeeded(userRow, 'ldap');
   const { token_version: ldapTv, ...ldapUser } = userRow;
-  const token = signJwt({ sub: ldapUser.username, roles, uid: ldapUser.id, tv: Number(ldapTv ?? 0) });
+  // Directory sessions are short-lived (SEGMENTRA_LDAP_TOKEN_TTL_MINUTES): roles are only re-synced at login.
+  const token = signJwt({ sub: ldapUser.username, roles, uid: ldapUser.id, tv: Number(ldapTv ?? 0) }, { directory: true });
   return res.json({ token, user: ldapUser, roles });
 });
 
@@ -252,10 +511,19 @@ authRouter.post('/logout', async (req, res) => {
   const m = (req.header('authorization') ?? '').match(/^Bearer\s+(.+)$/i);
   const claims = m ? sessionClaims(m[1]) : null;
   if (claims) {
-    await pool.query(
+    const upd = await pool.query(
       `UPDATE users SET token_version = token_version + 1 WHERE id::text = $1 AND username = $2 AND token_version = $3`,
       [claims.uid, claims.sub, claims.tv]
     );
+    if (upd.rowCount) {
+      await createAuditEvent({
+        actorUserId: claims.uid, action: 'LOGOUT', entityType: 'user', entityId: claims.uid, ipAddress: auditIpFromRequest(req),
+        metadata: { username: claims.sub, sessionsRevoked: true }
+      }).catch((err) => {
+        // eslint-disable-next-line no-console
+        console.error('[Auth] Could not write audit event LOGOUT:', err?.message ?? err);
+      });
+    }
   }
   return res.json({ ok: true });
 });
@@ -268,13 +536,13 @@ authRouter.get('/me', requireAuth, async (req, res) => {
 });
 
 const changePasswordSchema = z.object({
-  currentPassword: z.string().min(1),
-  newPassword: z.string().min(8)
+  currentPassword: z.string().min(1).max(4096),
+  newPassword: passwordSchema()
 });
 
 authRouter.post('/change-password', requireAuth, async (req, res) => {
   const parsed = changePasswordSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: firstIssueMessage(parsed.error) });
 
   const { currentPassword, newPassword } = parsed.data;
 
@@ -295,10 +563,30 @@ authRouter.post('/change-password', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'ldap_user_cannot_change_password' });
   }
 
+  // Throttle wrong current passwords per user (counted before the check, so a burst is limited too).
+  const now = Date.now();
+  let attempts = pwChangeFailures.get(user.id);
+  if (attempts && now > attempts.resetAt) {
+    pwChangeFailures.delete(user.id);
+    attempts = undefined;
+  }
+  if (attempts && attempts.count >= PW_CHANGE_MAX_FAILURES) {
+    await auditCollapsedLoginEvent('LOGIN_RATE_LIMITED', req, user.username, { scope: 'change_password' }, user.id);
+    res.setHeader?.('Retry-After', String(Math.max(1, Math.ceil((attempts.resetAt - now) / 1000))));
+    return res.status(429).json({ error: 'too_many_attempts', message: 'Too many wrong current passwords. Please try again in 15 minutes.' });
+  }
+  if (!attempts) pwChangeFailures.set(user.id, { count: 1, resetAt: now + PW_CHANGE_WINDOW_MS });
+  else attempts.count++;
+
   // Verify current password
   const passwordValid = await verifyPassword(currentPassword, user.password_hash);
   if (!passwordValid) {
-    return res.status(401).json({ error: 'invalid_current_password' });
+    return res.status(401).json({ error: 'invalid_current_password', message: 'The current password is wrong.' });
+  }
+  pwChangeFailures.delete(user.id);
+
+  if (newPassword === currentPassword || (await verifyPassword(newPassword, user.password_hash))) {
+    return res.status(400).json({ error: 'password_unchanged', message: 'The new password must differ from the current one.' });
   }
 
   // Hash and update new password
@@ -310,9 +598,14 @@ authRouter.post('/change-password', requireAuth, async (req, res) => {
     `UPDATE users SET password_hash=$1, token_version = token_version + 1 WHERE id=$2 RETURNING token_version`,
     [newPasswordHash, user.id]
   );
+  await auditRequest(req, {
+    action: 'PASSWORD_CHANGE', entityType: 'user', entityId: user.id,
+    metadata: { username: user.username, sessionsRevoked: true }
+  }).catch((err) => {
+    // eslint-disable-next-line no-console
+    console.error('[Auth] Could not write audit event PASSWORD_CHANGE:', err?.message ?? err);
+  });
   const token = signJwt({ sub: user.username, roles: req.auth!.roles, uid: user.id, tv: Number(upd.rows[0].token_version) });
 
   return res.json({ ok: true, token });
 });
-
-

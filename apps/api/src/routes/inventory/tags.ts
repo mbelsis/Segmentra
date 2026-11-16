@@ -15,14 +15,25 @@ tagsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), asyn
 });
 
 const tagSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().trim().min(1, 'tag name must not be blank').max(100),
   description: z.string().optional()
 });
+
+/** Tag names are unique ignoring case ("Web" and "web" would be indistinguishable in selectors and imports). */
+async function tagNameTaken(name: string, exceptId: string | null): Promise<boolean> {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM tags WHERE lower(name) = lower($1) AND ($2::uuid IS NULL OR id <> $2::uuid) LIMIT 1`,
+    [name, exceptId]
+  );
+  return !!rows[0];
+}
+const TAG_EXISTS = { error: 'tag_exists', message: 'A tag with this name already exists (tag names are compared ignoring case).' } as const;
 
 // Write operations require operator/admin
 tagsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = tagSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
+  if (await tagNameTaken(parsed.data.name, null)) return res.status(409).json(TAG_EXISTS);
   const { rows } = await pool.query(
     `INSERT INTO tags (name, description) VALUES ($1, $2) RETURNING *`,
     [parsed.data.name, parsed.data.description ?? null]
@@ -38,7 +49,8 @@ tagsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
 
 tagsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = tagSchema.partial().safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
+  if (parsed.data.name && (await tagNameTaken(parsed.data.name, req.params.id))) return res.status(409).json(TAG_EXISTS);
 
   // Prevent renaming system tags
   const { rows: existing } = await pool.query(`SELECT is_system, name FROM tags WHERE id=$1`, [req.params.id]);
@@ -78,6 +90,19 @@ tagsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res) => 
       error: 'tag_in_use',
       message: `Tag is used as a source or destination by ${refs.policyRules} policy rule(s) and ${refs.templateRules} template rule(s). Change those rules first.`,
       usage: refs
+    });
+  }
+
+  // A credential scoped to the tag would silently stop matching (hosts switch to another credential).
+  const { rows: creds } = await pool.query(
+    `SELECT name FROM ssh_credentials WHERE scope_type = 'TAG' AND scope_id = $1 ORDER BY name`,
+    [req.params.id]
+  );
+  if (creds.length > 0) {
+    return res.status(409).json({
+      error: 'tag_in_use_by_ssh_credential',
+      message: `SSH credential(s) ${creds.map((c: any) => `"${c.name}"`).join(', ')} are scoped to this tag. Change their scope first.`,
+      credentials: creds.map((c: any) => c.name)
     });
   }
 

@@ -28,7 +28,10 @@ export const NFT_BACKUP_V2_HEADER = '# segmentra-backup v2 nft';
  * backup:  writes `table inet segmentra` (`nft list table`) behind a "# segmentra-backup v2 nft"
  *          header, or only the header "# segmentra-backup v2 nft: absent" when the table does
  *          not exist. `nft list ruleset` is additionally saved as <backup-file>.full for manual
- *          disaster recovery only (it is never replayed).
+ *          disaster recovery only (it is never replayed). The listing is repaired (fix_listing: nft
+ *          1.0.6 prints "0x50 [invalid type]" for some set elements) and checked with `nft -c`; a
+ *          backup that cannot be loaded again fails with exit 4 before anything is changed, unless the
+ *          third argument is `keep-unloadable` (removal: the backup is only kept for reference).
  * restore: ONE atomic `nft -f` transaction: `add table inet segmentra` + `delete table inet
  *          segmentra` + the backed-up table block (if any). Other tables are never touched and
  *          `flush ruleset` is never used. Pre-v2 backups (a complete `nft list ruleset` dump)
@@ -43,7 +46,8 @@ export const NFT_BACKUP_V2_HEADER = '# segmentra-backup v2 nft';
  *            distro config (/etc/nftables.conf, /etc/sysconfig/nftables.conf) gets exactly one
  *            include line, and nftables.service is enabled (never started) unless firewalld is
  *            active/enabled. No live table -> same as unpersist. A live log-only (learning/test)
- *            policy is never persisted (the boot file keeps the last enforced policy).
+ *            policy (marker chain log_only_mode) is never persisted (the boot file keeps the last enforced
+ *            policy). A boot file that fails `nft -c` is never written (not_persisted, boot_file_invalid).
  * unpersist: removes the include line and the file (nftables.service is left as it is).
  * check:     reports what persist would do / whether the boot file matches the live table,
  *            without changing anything. Always exits 0 unless the table cannot be read (4).
@@ -54,6 +58,7 @@ set -u
 PATH="$PATH:/usr/sbin:/sbin"; export PATH
 mode=\${1:-}
 bfile=\${2:-}
+lenient=\${3:-}
 case "$mode" in
   backup|restore) if [ -z "$bfile" ]; then echo "segmentra-nft: $mode needs a backup file argument" >&2; exit 2; fi ;;
   persist|unpersist|check) ;;
@@ -85,6 +90,32 @@ extract_table() {
   ' "$1"
 }
 
+# nft 1.0.6 (Debian 12) lists elements of an anonymous set on "ct original proto-dst" as "0x50 [invalid type]",
+# which nft -f refuses: print the listing in $1 with every "0x<hex> [invalid type]" value (outside the trailing
+# rule comment) turned back into its decimal value.
+fix_listing() {
+  awk '
+    function hexval(h,   i, v) { v = 0; h = tolower(h); for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; return v }
+    {
+      s = $0; tail = ""; c = index(s, " comment \\"")
+      if (c > 0) { tail = substr(s, c); s = substr(s, 1, c - 1) }
+      out = ""
+      while (match(s, /0x[0-9a-fA-F]+ \\[invalid type\\]/)) {
+        tok = substr(s, RSTART, RLENGTH)
+        out = out substr(s, 1, RSTART - 1) hexval(substr(tok, 3, index(tok, " ") - 3))
+        s = substr(s, RSTART + RLENGTH)
+      }
+      print out s tail
+    }' "$1"
+}
+
+# nft_loadable <table-block-file>: "add table + delete table + block" passes nft -c (check only, nothing changes).
+# Errors are left in $tmpd/chkerr.
+nft_loadable() {
+  { echo 'add table inet segmentra'; echo 'delete table inet segmentra'; cat "$1"; } > "$tmpd/chk.nft" || return 1
+  nft -c -f "$tmpd/chk.nft" > "$tmpd/chkerr" 2>&1
+}
+
 backup_table() {
   umask 077
   if ! nft list tables > "$tmpd/tables" 2>"$tmpd/err"; then
@@ -94,8 +125,17 @@ backup_table() {
     if ! nft list table inet segmentra > "$tmpd/table" 2>"$tmpd/err"; then
       echo "segmentra-nft: nft list table inet segmentra failed: $(tr '\\n' ' ' < "$tmpd/err")" >&2; exit 4
     fi
-    if ! extract_table "$tmpd/table" > "$tmpd/block" || [ ! -s "$tmpd/block" ]; then
+    if ! extract_table "$tmpd/table" > "$tmpd/block0" || [ ! -s "$tmpd/block0" ]; then
       echo "segmentra-nft: could not parse the output of nft list table inet segmentra" >&2; exit 4
+    fi
+    fix_listing "$tmpd/block0" > "$tmpd/block" || exit 4
+    # A backup that cannot be loaded again would make the rollback, the lockout revert and session restores fail
+    # AFTER the firewall was changed: refuse now, before anything is changed.
+    if ! nft_loadable "$tmpd/block"; then
+      if [ "$lenient" != keep-unloadable ]; then
+        echo "segmentra-nft: the current table inet segmentra cannot be loaded again from its listing (nft -c: $(tr '\\n' ' ' < "$tmpd/chkerr" | cut -c1-400)); no backup written, nothing was changed" >&2; exit 4
+      fi
+      echo "[segmentra:nft] warning: the backup of table inet segmentra cannot be loaded again (kept for reference only)"
     fi
     { echo "$HDR"; echo "# Only table inet segmentra; other tables are never backed up or restored."; cat "$tmpd/block"; } > "$tmpd/out" || exit 4
     state=present
@@ -127,6 +167,8 @@ restore_table() {
       fi
       fmt=full-ruleset ;;
   esac
+  # Backups written before the listing was validated may hold nft 1.0.6's unloadable "[invalid type]" values.
+  fix_listing "$tmpd/block" > "$tmpd/block.fixed" && mv -f "$tmpd/block.fixed" "$tmpd/block" || exit 4
   { echo 'add table inet segmentra'; echo 'delete table inet segmentra'; cat "$tmpd/block"; } > "$tmpd/restore.nft" || exit 4
   if ! nft -f "$tmpd/restore.nft"; then echo "segmentra-nft: nft -f failed; nothing was changed" >&2; exit 4; fi
   if [ -s "$tmpd/block" ]; then
@@ -147,13 +189,18 @@ nft_paths() {
 }
 
 # Boot-time file for the live table -> $tmpd/persist.nft.
-# Returns 1 = no live table, 2 = live table is a log-only (learning/test) policy, 3 = read error.
+# Returns 1 = no live table, 2 = live table is a log-only (learning/test) policy, 3 = read error,
+# 4 = the rendered boot file cannot be loaded (nft -c; details in $tmpd/chkerr).
 nft_render() {
   nft list tables > "$tmpd/ptables" 2>/dev/null || return 3
   grep -qx 'table inet segmentra' "$tmpd/ptables" || return 1
   nft -s list table inet segmentra > "$tmpd/plist" 2>/dev/null || return 3
-  if ! extract_table "$tmpd/plist" > "$tmpd/pblock" || [ ! -s "$tmpd/pblock" ]; then return 3; fi
-  if grep -q 'FW-AUDIT: ALLOW: catch-all' "$tmpd/pblock"; then return 2; fi
+  if ! extract_table "$tmpd/plist" > "$tmpd/pblock0" || [ ! -s "$tmpd/pblock0" ]; then return 3; fi
+  fix_listing "$tmpd/pblock0" > "$tmpd/pblock" || return 3
+  # Log-only tables carry an empty marker chain the compiler declares (no rule text can produce that line); the exact
+  # catch-all rule line identifies log-only tables deployed by older versions.
+  if grep -Eq '^[[:space:]]*(chain log_only_mode [{]|log prefix "FW-AUDIT: ALLOW: catch-all: " accept[[:space:]]*$)' "$tmpd/pblock"; then return 2; fi
+  nft_loadable "$tmpd/pblock" || return 4
   {
     echo '#!/usr/sbin/nft -f'
     echo "# Managed by Segmentra: table inet segmentra, loaded at boot by nftables.service through"
@@ -185,6 +232,13 @@ nft_persist() {
   nft_render; rr=$?
   case "$rr" in
     3) pwarn read_failed "could not read table inet segmentra"; presult not_persisted none error; exit 4 ;;
+    4)
+      pwarn boot_file_invalid "the listing of table inet segmentra cannot be loaded at boot (nft -c: $(tr '\\n' ' ' < "$tmpd/chkerr" | cut -c1-300)); the boot file was not updated"
+      # An unloadable boot file makes nftables.service reject the WHOLE distro configuration at boot.
+      if [ "$pm" = persist ] && [ -f "$NFILE" ] && ! nft -c -f "$NFILE" >/dev/null 2>&1; then
+        if drop_include "$NCONF" "$NINC" && rm -f "$NFILE"; then pwarn boot_file_removed "the previous boot file $NFILE could not be loaded either and was removed (with its include line), so $NCONF still loads at boot"; fi
+      fi
+      presult not_persisted none error; return 0 ;;
     1)
       if [ "$pm" = persist ]; then nft_unpersist; return 0; fi
       if [ -f "$NFILE" ] || grep -qxF -- "$NINC" "$NCONF" 2>/dev/null; then state=differs; else state=none; fi ;;

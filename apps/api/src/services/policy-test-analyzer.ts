@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import { parseRuleAddresses } from '@segmentra/compiler';
 
 import { pool } from '../db/pool.js';
@@ -64,9 +66,33 @@ interface AnalysisResult {
     uncertain: number;
     /** FORWARD flows among totalFlows (evaluated against FORWARD rules / protected devices) */
     forwarded: number;
-    coveragePercent: number;
+    /** null when no flow was captured: nothing was validated, so there is no coverage to report. */
+    coveragePercent: number | null;
   };
+  /** The version's rules (or interface scope) differ from the ones the test was started with (G-13). */
+  rulesChangedSinceTest: boolean | null;
 }
+
+/**
+ * Hash of what a policy test tested: the rules' matching fields in rule order and the version's interface scope.
+ * Stored at test start (policy_test_sessions.rules_hash) and compared at analysis time.
+ */
+export function testedRulesHash(version: any, rules: any[]): string {
+  const norm = (v: unknown) => (v === undefined ? null : v);
+  const sorted = [...rules].sort((a, b) => Number(a.order_index) - Number(b.order_index) || String(a.id).localeCompare(String(b.id)));
+  const doc = {
+    scope: [norm(version?.interface_scope_type), norm(version?.interface_scope_roles), norm(version?.interface_scope_names)],
+    rules: sorted.map((r) => [
+      Number(r.order_index), norm(r.direction), norm(r.action), norm(r.protocol), norm(r.ports), norm(r.source_type), norm(r.source_value),
+      norm(r.destination_type), norm(r.destination_value), !!r.use_policy_interface_scope, norm(r.interface_scope_type),
+      norm(r.interface_scope_roles), norm(r.interface_scope_names),
+    ]),
+  };
+  return createHash('sha256').update(JSON.stringify(doc)).digest('hex');
+}
+
+const notAnalyzable = (status: string) =>
+  Object.assign(new Error(`The test is ${status}; only a stopped test whose logs were collected (COLLECTING or COMPLETED) can be analyzed.`), { code: 'not_analyzable' });
 
 /**
  * The remote addresses a rule matches, resolved exactly like the deployment compiler resolves them:
@@ -180,10 +206,11 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
   );
   if (!sessions[0]) throw new Error('Test session not found');
   const session = sessions[0];
+  if (session.status !== undefined && !['COLLECTING', 'COMPLETED'].includes(session.status)) throw notAnalyzable(session.status);
 
   // Get policy rules
   const { rows: rules } = await pool.query(
-    `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC`,
+    `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
     [session.policy_version_id]
   );
   const { rows: versionRows } = await pool.query(
@@ -191,6 +218,7 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
     [session.policy_version_id]
   );
   const v = versionRows[0] ?? {};
+  const rulesChangedSinceTest = session.rules_hash ? session.rules_hash !== testedRulesHash(v, rules) : null;
   // Same mapping as the deployment compile: anything but ALL_INTERFACES / INTERFACE_NAME is INTERFACE_ROLE.
   const policyScope: Scope =
     v.interface_scope_type === 'ALL_INTERFACES'
@@ -240,7 +268,8 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
     unexpectedBlocks: [],
     unexpectedAllows: [],
     uncertainFlows: [],
-    summary: { totalFlows: 0, matched: 0, unmatched: 0, unexpectedBlocks: 0, unexpectedAllows: 0, uncertain: 0, forwarded: 0, coveragePercent: 0 },
+    summary: { totalFlows: 0, matched: 0, unmatched: 0, unexpectedBlocks: 0, unexpectedAllows: 0, uncertain: 0, forwarded: 0, coveragePercent: null },
+    rulesChangedSinceTest,
   };
 
   for (const flow of flows) {
@@ -310,13 +339,15 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
   result.summary.unmatched = result.summary.unexpectedAllows;
   result.summary.coveragePercent = result.summary.totalFlows > 0
     ? Math.round((result.summary.matched / result.summary.totalFlows) * 10000) / 100
-    : 100;
+    : null;
 
-  // Save analysis results
-  await pool.query(
-    `UPDATE policy_test_sessions SET analysis_results = $2, status = 'COMPLETED', completed_at = now() WHERE id = $1`,
+  // Save analysis results (only from a collected state: a session restored or failed meanwhile is not overwritten).
+  const saved = await pool.query(
+    `UPDATE policy_test_sessions SET analysis_results = $2, status = 'COMPLETED', completed_at = now()
+      WHERE id = $1 AND status IN ('COLLECTING', 'COMPLETED')`,
     [sessionId, JSON.stringify(result)]
   );
+  if (session.status !== undefined && saved.rowCount === 0) throw notAnalyzable('no longer COLLECTING');
 
   return result;
 }

@@ -8,11 +8,10 @@ import {
   hostIpOnly,
   isValidCidr,
   isValidIp,
-  portSpecCoversRange,
   portSpecIncludes,
-  portSpecIntersectsRange,
 } from './ip-utils.js';
 import { createSourceResolver } from './source-resolver.js';
+import { getManagementVlanCidrs, isManagementVlanError } from './management-vlan.js';
 import { addDestinationSets, compilerDestination, getProtectedDestinations } from './forward-rules.js';
 import { getDockerCompileInput } from './swarm.js';
 
@@ -64,8 +63,11 @@ function scopeOf(type: string | null | undefined, roles: unknown, names: unknown
 
 /**
  * Check whether deploying a policy version would preserve SSH access from the management
- * network, by evaluating the ordered rules against what the compiler emits (inbound baseline
- * before policy rules; no established exception on the output chain).
+ * network, by evaluating the ordered rules against what the compiler emits: the inbound
+ * management-SSH baseline comes before policy rules, and the output path accepts loopback and
+ * established/related traffic before any OUT rule (nftables, iptables and UFW in the compiled
+ * chains; firewalld in its own filter_OUTPUT before policies), so OUT/BOTH DENY rules cannot drop
+ * the replies of management SSH.
  * Returns safety check result with warnings/errors.
  */
 export async function checkDeploymentSafety(params: {
@@ -81,18 +83,16 @@ export async function checkDeploymentSafety(params: {
     blockingRules: []
   };
 
-  // Get management VLAN CIDRs (same source the deployment compiler uses for its baseline)
-  const mgmtVlanRes = await pool.query(
-    `SELECT value FROM system_settings WHERE key='management_vlan_id'`
-  );
-  const mgmtVlanId = mgmtVlanRes.rows[0]?.value || null;
-
+  // Get management VLAN CIDRs (same source the deployment compiler uses for its baseline). A dangling setting (VLAN
+  // deleted, subnet cleared) is an error: deployments refuse it instead of widening SSH to any source.
   let mgmtSshCidrs: string[] = [];
-  if (mgmtVlanId) {
-    const vlanRes = await pool.query(`SELECT subnet FROM vlans WHERE id=$1`, [mgmtVlanId]);
-    if (vlanRes.rows[0]?.subnet && isValidCidr(String(vlanRes.rows[0].subnet))) {
-      mgmtSshCidrs = [String(vlanRes.rows[0].subnet)];
-    }
+  try {
+    mgmtSshCidrs = await getManagementVlanCidrs();
+  } catch (e) {
+    if (!isManagementVlanError(e)) throw e;
+    result.errors.push(e.message);
+    result.safe = false;
+    return result;
   }
 
   if (mgmtSshCidrs.length === 0) {
@@ -124,12 +124,12 @@ export async function checkDeploymentSafety(params: {
 
   // Get rules, in evaluation order
   const rulesRes = await pool.query(
-    `SELECT order_index, direction, action, protocol, ports, source_type, source_value, comment,
+    `SELECT id, order_index, direction, action, protocol, ports, source_type, source_value, comment,
             use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
             destination_type, destination_value
      FROM policy_rules
      WHERE policy_version_id=$1
-     ORDER BY order_index ASC`,
+     ORDER BY order_index ASC, id ASC`,
     [params.policyVersionId]
   );
 
@@ -149,6 +149,7 @@ export async function checkDeploymentSafety(params: {
       continue;
     }
     evalRules.push({
+      id: r.id,
       orderIndex: Number(r.order_index),
       direction: (r.direction ?? 'IN') as 'IN' | 'OUT' | 'BOTH',
       action: r.action,
@@ -197,6 +198,7 @@ export async function checkDeploymentSafety(params: {
         },
         policyInterfaceScope,
         rules: (evalRules.map((r) => ({
+          id: r.id, // compiler tie-break key (same order as ORDER BY order_index, id)
           orderIndex: r.orderIndex,
           direction: r.direction,
           action: r.action,
@@ -211,6 +213,7 @@ export async function checkDeploymentSafety(params: {
           interfaceScope: r.interfaceScope,
           remote: r.sourceType === 'CIDR' ? { kind: 'CIDR' as const } : { kind: 'SET' as const, setName: setNameFor(r.sourceType, r.sourceValue) },
         })) as PolicyRule[]).concat(forwardRows.map((r: any) => ({
+          id: r.id,
           orderIndex: Number(r.order_index),
           direction: 'FORWARD' as const,
           action: r.action,
@@ -262,32 +265,9 @@ export async function checkDeploymentSafety(params: {
       }
     }
 
-    // 3) Outbound replies. The output chain has NO established/related exception, so an OUT
-    //    (or BOTH) DENY toward the management subnet drops the SSH server's reply packets
-    //    (tcp sport <sshPort> → client ephemeral port) and locks operators out. The reply targets are
-    //    every source the baseline accepts SSH from, per family (incl. the "any IPv4/IPv6" fallbacks).
-    const replyTargets = mgmt.sources;
-    let hostPreserved = true;
-    for (const target of replyTargets) {
-      const verdict = evaluateOutboundReplies(evalRules, target);
-      if (verdict.kind === 'blocked') {
-        hostPreserved = false;
-        result.safe = false;
-        result.errors.push(
-          `Host ${host.hostname}: rule #${verdict.rule.orderIndex} (OUT ${verdict.rule.action} ${describe(verdict.rule)}) ` +
-            `drops SSH reply traffic to the management network ${target} — deploying would lock out SSH`
-        );
-        result.blockingRules.push(toBlocking(verdict.rule));
-      } else if (verdict.partial.length > 0) {
-        for (const pr of verdict.partial) {
-          result.warnings.push(
-            `Host ${host.hostname}: rule #${pr.orderIndex} (OUT DENY ${describe(pr)}) may drop some SSH reply traffic to ${target}`
-          );
-          result.blockingRules.push(toBlocking(pr));
-        }
-      }
-    }
-    if (!hostPreserved) allHostsPreserved = false;
+    // 3) Outbound replies need no check: the compiled output path accepts established/related traffic before any
+    //    OUT rule on every backend, so an OUT/BOTH DENY only blocks connections the host itself opens.
+
 
     // 4) The caller's own IP (proper CIDR containment, first match wins).
     if (userIp && isValidIp(userIp)) {
@@ -304,12 +284,6 @@ export async function checkDeploymentSafety(params: {
             'inbound traffic from it (including SSH) will be dropped by the default policy'
         );
       }
-      const outbound = evaluateOutboundReplies(evalRules, userIp.includes(':') ? `${userIp}/128` : `${userIp}/32`);
-      if (outbound.kind === 'blocked') {
-        result.warnings.push(
-          `Host ${host.hostname}: rule #${outbound.rule.orderIndex} drops outbound traffic to your IP (${userIp}); replies to you will be lost`
-        );
-      }
     }
   }
 
@@ -318,6 +292,7 @@ export async function checkDeploymentSafety(params: {
 }
 
 type EvalRule = {
+  id: string;
   orderIndex: number;
   direction: 'IN' | 'OUT' | 'BOTH';
   action: 'ALLOW' | 'DENY';
@@ -330,9 +305,6 @@ type EvalRule = {
   usePolicyInterfaceScope: boolean;
   interfaceScope?: InterfaceScope;
 };
-
-const EPHEMERAL_FROM = 1024;
-const EPHEMERAL_TO = 65535;
 
 function setNameFor(sourceType: string, sourceValue: string): string {
   return `src_${String(sourceType).toLowerCase()}_${String(sourceValue).replace(/-/g, '')}`;
@@ -347,47 +319,6 @@ function describe(r: EvalRule): string {
   return `${r.sourceType}:${r.sourceValue} ${r.protocol}${ports}`;
 }
 
-function toBlocking(r: EvalRule) {
-  return {
-    ruleIndex: r.orderIndex,
-    action: r.action,
-    source: `${r.sourceType}:${r.sourceValue}`,
-    protocol: r.protocol,
-    ports: r.ports ?? undefined,
-    comment: r.comment ?? undefined,
-  };
-}
-
 function firstMatch(rules: EvalRule[], pred: (r: EvalRule) => boolean): EvalRule | undefined {
   return rules.find(pred);
-}
-
-/**
- * Walk OUT/BOTH rules in order for TCP packets toward `target` with an ephemeral destination
- * port (SSH replies). Output default policy is accept.
- *  - A DENY that fully covers the target and the ephemeral range before any covering ALLOW → blocked.
- *  - DENYs that only partially overlap are reported as partial.
- */
-function evaluateOutboundReplies(
-  rules: EvalRule[],
-  target: string
-): { kind: 'blocked'; rule: EvalRule } | { kind: 'ok'; partial: EvalRule[] } {
-  const partial: EvalRule[] = [];
-  for (const r of rules) {
-    if (r.direction === 'IN') continue;
-    if (!protoCoversTcp(r.protocol)) continue;
-    if (!portSpecIntersectsRange(r.ports, EPHEMERAL_FROM, EPHEMERAL_TO)) continue;
-    const overlaps = r.addrs.some((a) => cidrsOverlap(a, target));
-    if (!overlaps) continue;
-    const coversAddr = r.addrs.some((a) => cidrContains(a, target));
-    const coversPorts = portSpecCoversRange(r.ports, EPHEMERAL_FROM, EPHEMERAL_TO);
-    const full = coversAddr && coversPorts;
-    if (r.action === 'ALLOW') {
-      if (full) break; // everything after this is shadowed for the reply traffic
-      continue;
-    }
-    if (full) return { kind: 'blocked', rule: r };
-    partial.push(r);
-  }
-  return { kind: 'ok', partial };
 }

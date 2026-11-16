@@ -17,7 +17,7 @@ Segmentra never changes a firewall on its own. Every change goes through the sam
 - **Kubernetes:** register each cluster under **Kubernetes** with its CNI and credentials, and optionally map workloads (pod labels) to tags. See [docs/kubernetes.md](kubernetes.md).
 
 **2. Create a policy set and choose its scope** (*Policy Sets*)
-A policy set decides **where** its rules apply: all hosts with certain **tags**, hosts in a **VLAN**, or a **specific list of hosts**. You can start from scratch, from a **Template** (a reusable rule set such as "Web Server"; a template with auto-apply creates a DRAFT policy when its tag is first assigned), from the **Topology** page (draw flows between groups and generate a draft policy from them), from recommendations after **Firewall Learning**, or from a YAML file ([Policy as Code](policy-as-code.md)). All of these only ever produce a `DRAFT`.
+A policy set decides **where** its rules apply: all hosts with certain **tags**, hosts in a **VLAN**, or a **specific list of hosts**. A deployment can still target hosts outside the scope, but then it needs a deployment approval by a second person (step 5). You can start from scratch, from a **Template** (a reusable rule set such as "Web Server"; a template with auto-apply creates a DRAFT policy when its tag is first assigned), from the **Topology** page (draw flows between groups and generate a draft policy from them), from recommendations after **Firewall Learning**, or from a YAML file ([Policy as Code](policy-as-code.md)). All of these only ever produce a `DRAFT`.
 
 **3. Add rules to a version** (*Policy Sets → New Version*)
 Each change is a new version. Add allow/deny rules (direction, protocol, ports, source; on gateways also FORWARD rules with a destination or IoT device). Before asking for approval you can check the effect with **Policy Impact Analysis**, **Troubleshoot** (would this traffic be allowed?) and the **Security Audit** for risky rules.
@@ -29,7 +29,7 @@ The author submits the version with an optional reason; it becomes `PENDING_APPR
 After approval the version is only `APPROVED`; no rule is on any host yet. An operator or admin then:
 1. opens **Deployments → + Create Deployment** and selects the approved version, the target hosts and a mode (**Full**, **Canary** to try a few hosts first, or **Progressive** in batches);
 2. optionally **schedules** it for a maintenance window (it then starts by itself at that time) and sets an **expiry** (notify only, remove the rules, or revert to the previous version);
-3. clicks **Start** (high-risk deployments first need a second person's deployment approval).
+3. clicks **Start** (high-risk deployments and deployments to hosts outside the policy set's scope first need a second person's deployment approval).
 
 Segmentra backs up each host, applies the rules over SSH or Ansible, checks it can still reach the host (and rolls back if not), and records the result per host. The version then becomes `DEPLOYED`. For **IoT gateways** this is the same flow: their policy set is deployed to the gateway. For **Kubernetes**, open the approved version and **Generate NetworkPolicy**, then **Apply** it to a cluster (also a manual step); Segmentra can check and remove what it applied.
 
@@ -60,7 +60,7 @@ This is the typical path from an empty installation to enforced firewall rules. 
 
 ### 3. Policy Sets: decide where a policy applies (`operator` or `admin`)
 
-A **policy set** is a named policy with a **scope**: the hosts it applies to, chosen by tag, VLAN or an explicit host list. Create one under **Policy Sets → + Create Policy Set**.
+A **policy set** is a named policy with a **scope**: the hosts it applies to, chosen by tag, VLAN or an explicit host list. Create one under **Policy Sets → + Create Policy Set**; names are unique ignoring case. Deploying the set to hosts outside its scope is possible but needs a deployment approval (see step 5); the reason is shown on the deployment.
 
 ### 4. Versions and rules: describe the access (`operator` or `admin`)
 
@@ -68,18 +68,18 @@ A **policy set** is a named policy with a **scope**: the hosts it applies to, ch
 - Add **rules**: direction (in / out / both, or FORWARD on gateways), allow or deny, protocol, ports, and source (CIDR, tag, VLAN or host). Rules are evaluated in order. Anything not allowed inbound is dropped; outbound is allowed by default.
 - You never need rules for loopback, established connections or management SSH. Segmentra adds those automatically.
 - On IoT/OT gateways (hosts tagged `iot-gateway`), use direction **FORWARD (through gateway)** for traffic routed *through* the gateway. A FORWARD rule has a source and a **destination** (CIDR, tag, VLAN, host or IoT device). Traffic to the IoT devices assigned to that gateway is denied unless a FORWARD rule allows it. Other forwarded traffic is not affected. See [docs/iot.md](iot.md).
-- When the version is ready, go back to the policy set and click **Submit for Approval**. The version becomes `PENDING_APPROVAL` and can no longer be edited.
+- When the version is ready, go back to the policy set and click **Submit for Approval**. The version becomes `PENDING_APPROVAL` and can no longer be edited. Submitting is refused when a rule no longer validates, a source or destination it references was deleted, or an interface scope is empty; submitting a version without rules asks for confirmation first.
 
 ### 5. Approvals: a second person reviews (`approver` or `admin`, but not the author)
 
 - New versions must be approved by a user with the **`approver` or `admin` role who did not create, edit or submit that version**. The app blocks self-approval ("You cannot approve a policy version that you created, edited or submitted").
 - When sending a version for approval the author can type a **reason**; the reviewer sees it on the **Approvals** page. **View Rules** opens a dialog with the rules (and an optional **Impact analysis** against an earlier version); **Reject** opens its own dialog and asks for a reason. The author sees the outcome on the Dashboard (**Your approval requests**), in a counter next to Policy Sets, and on the policy set page. Every submission, approval and rejection is written to the audit log with who asked, when, why, who decided and when.
-- A rejected version can be fixed and resubmitted. An approved version becomes `APPROVED` and can be deployed.
-- **High-risk deployments** (rules that open sensitive or management ports to very broad sources, "any/any"-style rules, or a wide interface scope across many hosts) also need a deployment-level approval by an `approver`/`admin` other than the person who created the deployment.
+- A rejected version can be fixed and resubmitted. An approved version becomes `APPROVED` and can be deployed. The approval applies to the submission shown to the reviewer: if the version was resubmitted while the dialog was open, the approval is refused and the list reloads.
+- **High-risk deployments** (rules that open sensitive or management ports to very broad sources, "any/any"-style rules, or a wide interface scope across many hosts) also need a deployment-level approval by an `approver`/`admin` other than the person who created the deployment. The same approval is required when a deployment targets hosts outside the policy set's scope.
 
 ### 6. Deployments: push the rules to hosts (`operator` or `admin`)
 
-- **Deployments → + Create Deployment:** pick an approved version, the targets and a mode (`FULL`, `CANARY` or `PROGRESSIVE`). You can also schedule it for later and set an expiry date with an action (notify only, remove the rules, or revert to the previous version).
+- **Deployments → + Create Deployment:** pick an approved version, the targets and a mode (`FULL`, `CANARY` or `PROGRESSIVE`). You can also schedule it for later (a future date with a timezone; a run that is more than 60 minutes late, or whose creator has been deactivated, fails instead of starting) and set an expiry date with an action (notify only, remove the rules, or revert to the version applied before).
 - Click **Start**. Each host is backed up first, the rules are applied, and Segmentra checks that it can still reach the host over SSH. If not, the change is reverted automatically after about two minutes.
 - Follow progress on the deployment page. If some hosts fail, use **Retry Failed Hosts** once the problem is fixed. A successful deployment marks the version `DEPLOYED`, and the policy set page shows which version is **active** on how many hosts.
 - Only Segmentra's own firewall rules are replaced. Rules from Docker, Kubernetes or fail2ban are left alone.
@@ -87,7 +87,7 @@ A **policy set** is a named policy with a **scope**: the hosts it applies to, ch
 ### 7. Operate: verify, troubleshoot and audit
 
 - **Inventory → Active Rules:** answers "what exactly is enforced on this host right now?" (policy version, rules, drift status, live versus expected ruleset).
-- **Inventory → Check Compliance:** detects drift when someone changes Segmentra's rules on a host by hand.
+- **Inventory → Check Compliance:** detects drift when someone changes Segmentra's rules on a host by hand, and on iptables hosts reports `drifted` (bypass possible) when another rule accepts traffic ahead of Segmentra's jump.
 - **Troubleshoot:** simulate whether traffic between two IPs would be allowed, search which policies affect an IP or host, or run **Firewall Learning** (log-only mode) to discover real traffic.
 - **Policy Impact Analysis:** run a version in log-only mode on a host before enforcing it, then analyze which observed traffic it would allow or block.
 - **Security Audit, Audit Log, Notifications and Integrations:** scan for risky rules, review who did what, get alerts (Slack or webhook), and forward the audit log to a SIEM.

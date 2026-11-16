@@ -1,7 +1,25 @@
 import { pool } from '../db/pool.js';
+import {
+  RULE_ORDER_SQL,
+  assertPolicySetNameAvailable,
+  availablePolicySetName,
+  recordPolicyVersionEditor,
+  uniqueOrderIndexes
+} from '../lib/policy-editors.js';
+import { normalizePorts } from '../lib/rule-validation.js';
+import { replaceHostList, resolveScope, type ScopeType } from '../lib/policy-scope.js';
+
+/** A request that cannot be instantiated (unknown template, bad scope type). */
+export class TemplateInstantiateError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+    this.name = 'TemplateInstantiateError';
+  }
+}
 
 export async function instantiateTemplate(
   templateId: string,
+  /** The user who instantiates; null = system (auto-apply triggered without a user). */
   userId: string | null,
   options?: {
     name?: string; scopeType?: string; scopeTagId?: string; scopeVlanId?: string; hostIds?: string[];
@@ -11,60 +29,74 @@ export async function instantiateTemplate(
      * for the same tag cannot both create one.
      */
     onlyIfAbsentForTag?: boolean;
+    /** Audit metadata for system-triggered runs (e.g. { trigger: 'template_auto_apply', tagId }). */
+    auditContext?: Record<string, unknown>;
   }
 ): Promise<{ policySet: any; version: any; rulesCreated: number }> {
   const { rows: templates } = await pool.query(`SELECT * FROM policy_templates WHERE id = $1`, [templateId]);
-  if (!templates[0]) throw new Error('Template not found');
+  if (!templates[0]) throw new TemplateInstantiateError(404, 'not_found', 'Template not found');
   const template = templates[0];
 
   const { rows: templateRules } = await pool.query(
-    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY order_index ASC`,
+    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
     [templateId]
   );
+
+  const scopeType = (options?.scopeType ?? (template.target_tag_id ? 'TAG' : 'HOST_LIST')) as ScopeType;
+  if (!['TAG', 'VLAN', 'HOST_LIST'].includes(scopeType)) {
+    throw new TemplateInstantiateError(400, 'invalid_scope_type', `Unknown scope type ${scopeType}`);
+  }
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    // Create policy set
-    const scopeType = options?.scopeType ?? (template.target_tag_id ? 'TAG' : 'HOST_LIST');
-    const scopeTagId = options?.scopeTagId ?? template.target_tag_id;
+    // The same scope validation as POST /policy-sets: the columns of the other scope types are always null, every
+    // referenced tag / VLAN / host must exist, and HOST_LIST needs at least one host.
+    const scope = await resolveScope(client, {
+      scopeType,
+      scopeTagId: scopeType === 'TAG' ? options?.scopeTagId ?? template.target_tag_id ?? null : null,
+      scopeVlanId: scopeType === 'VLAN' ? options?.scopeVlanId ?? null : null,
+      hostIds: scopeType === 'HOST_LIST' ? options?.hostIds ?? [] : null
+    });
 
-    if (options?.onlyIfAbsentForTag && scopeTagId) {
-      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`segmentra-template-apply:${templateId}:${scopeTagId}`]);
+    if (options?.onlyIfAbsentForTag && scope.scopeTagId) {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`segmentra-template-apply:${templateId}:${scope.scopeTagId}`]);
       const existing = await client.query(
         `SELECT id FROM policy_sets WHERE source_template_id = $1 AND scope_tag_id = $2 LIMIT 1`,
-        [templateId, scopeTagId]
+        [templateId, scope.scopeTagId]
       );
       if (existing.rows[0]) {
         await client.query('ROLLBACK');
         return { policySet: null, version: null, rulesCreated: 0 };
       }
     }
+
+    // Names are unique (case-insensitive): an explicit name must be free, a generated one gets a suffix.
+    let name: string;
+    if (options?.name) {
+      name = options.name.trim();
+      await assertPolicySetNameAvailable(client, name);
+    } else {
+      name = await availablePolicySetName(client, `${template.name} (from template)`);
+    }
+
     const psRes = await client.query(
       `INSERT INTO policy_sets (name, description, scope_type, scope_tag_id, scope_vlan_id, source_template_id, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
       [
-        options?.name ?? `${template.name} (from template)`,
+        name,
         template.description ?? `Auto-created from template: ${template.name}`,
         scopeType,
-        scopeTagId ?? null,
-        options?.scopeVlanId ?? null,
+        scope.scopeTagId,
+        scope.scopeVlanId,
         templateId,
         userId
       ]
     );
     const policySet = psRes.rows[0];
 
-    // If HOST_LIST scope, add hosts
-    if (scopeType === 'HOST_LIST' && options?.hostIds?.length) {
-      for (const hostId of options.hostIds) {
-        await client.query(
-          `INSERT INTO policy_set_hosts (policy_set_id, host_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-          [policySet.id, hostId]
-        );
-      }
-    }
+    if (scope.hostIds) await replaceHostList(client, policySet.id, scope.hostIds);
 
     // Create version
     const vRes = await client.query(
@@ -83,10 +115,15 @@ export async function instantiateTemplate(
       ]
     );
     const version = vRes.rows[0];
+    // Separation of duties: whoever instantiated it, and whoever wrote the template's rules, may not approve it.
+    await recordPolicyVersionEditor(client, version.id, userId);
+    await recordPolicyVersionEditor(client, version.id, template.created_by);
+    await recordPolicyVersionEditor(client, version.id, template.updated_by);
 
-    // Clone template rules into policy rules
+    // Clone template rules into policy rules (template rules may share an order index; versions may not)
+    const orderIndexes = uniqueOrderIndexes(templateRules.map((r: any) => Number(r.order_index)));
     let rulesCreated = 0;
-    for (const rule of templateRules) {
+    for (const [i, rule] of templateRules.entries()) {
       await client.query(
         `INSERT INTO policy_rules
           (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value,
@@ -95,11 +132,11 @@ export async function instantiateTemplate(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
         [
           version.id,
-          rule.order_index,
+          orderIndexes[i],
           rule.direction,
           rule.action,
           rule.protocol,
-          rule.ports,
+          normalizePorts(rule.ports),
           rule.source_type,
           rule.source_value,
           rule.log_mode,
@@ -115,17 +152,25 @@ export async function instantiateTemplate(
       rulesCreated++;
     }
 
-    // Audit event
+    // Audit event (actor null = system; the metadata says so and why)
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
        VALUES ($1, 'TEMPLATE_INSTANTIATE', 'policy_template', $2, $3)`,
-      [userId, templateId, JSON.stringify({ policySetId: policySet.id, versionId: version.id, rulesCreated })]
+      [
+        userId,
+        templateId,
+        JSON.stringify({
+          policySetId: policySet.id, versionId: version.id, rulesCreated, name,
+          ...(userId ? {} : { actor: 'system' }),
+          ...(options?.auditContext ?? {})
+        })
+      ]
     );
 
     await client.query('COMMIT');
     return { policySet, version, rulesCreated };
   } catch (e) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();
@@ -136,13 +181,17 @@ export async function instantiateTemplate(
  * Fire-and-forget: create DRAFT policy sets from auto-apply templates for tags that hosts just
  * gained (manual tagging, CSV import, tag rules, discovery). Never fails the caller.
  */
-export function triggerTemplateAutoApply(tagIds: Iterable<string | null | undefined>): void {
+export function triggerTemplateAutoApply(
+  tagIds: Iterable<string | null | undefined>,
+  /** The user whose change gave the hosts the tags (null/omitted = system: tag rules, discovery). */
+  actorUserId: string | null = null
+): void {
   const ids = [...new Set([...tagIds].filter((t): t is string => !!t))];
   if (ids.length === 0) return;
   setImmediate(async () => {
     for (const id of ids) {
       try {
-        const { templatesApplied } = await autoApplyTemplates(id);
+        const { templatesApplied } = await autoApplyTemplates(id, actorUserId);
         // eslint-disable-next-line no-console
         if (templatesApplied > 0) console.log(`[Templates] Auto-applied ${templatesApplied} template(s) for tag ${id}`);
       } catch (e: any) {
@@ -153,7 +202,7 @@ export function triggerTemplateAutoApply(tagIds: Iterable<string | null | undefi
   });
 }
 
-export async function autoApplyTemplates(tagId: string): Promise<{ templatesApplied: number }> {
+export async function autoApplyTemplates(tagId: string, actorUserId: string | null = null): Promise<{ templatesApplied: number }> {
   const { rows: templates } = await pool.query(
     `SELECT * FROM policy_templates WHERE auto_apply = true AND target_tag_id = $1`,
     [tagId]
@@ -168,16 +217,15 @@ export async function autoApplyTemplates(tagId: string): Promise<{ templatesAppl
     );
     if (existing.length > 0) continue;
 
-    // Get system user ID for auto-apply
-    const { rows: sysUser } = await pool.query(`SELECT id FROM users WHERE username = 'admin' LIMIT 1`);
-    const systemUserId = sysUser[0]?.id ?? null;
-
-    // Re-checked under a (template, tag) advisory lock inside the creating transaction: two auto-apply runs for the
-    // same tag (e.g. CSV import + tag rule) both pass the unlocked check above, only one may create the policy set.
-    const created = await instantiateTemplate(template.id, systemUserId, {
+    // Attributed to the user whose change triggered it, or to the system (created_by NULL), never to whichever
+    // account happens to be called "admin". Re-checked under a (template, tag) advisory lock inside the creating
+    // transaction: two auto-apply runs for the same tag (e.g. CSV import + tag rule) both pass the unlocked check
+    // above, only one may create the policy set.
+    const created = await instantiateTemplate(template.id, actorUserId, {
       scopeType: 'TAG',
       scopeTagId: tagId,
-      onlyIfAbsentForTag: true
+      onlyIfAbsentForTag: true,
+      auditContext: { trigger: 'template_auto_apply', tagId, autoApply: true }
     });
     if (created.policySet) templatesApplied++;
   }
@@ -191,11 +239,11 @@ export async function previewInstantiation(templateId: string): Promise<{
   targetHosts: any[];
 }> {
   const { rows: templates } = await pool.query(`SELECT * FROM policy_templates WHERE id = $1`, [templateId]);
-  if (!templates[0]) throw new Error('Template not found');
+  if (!templates[0]) throw new TemplateInstantiateError(404, 'not_found', 'Template not found');
   const template = templates[0];
 
   const { rows: rules } = await pool.query(
-    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY order_index ASC`,
+    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
     [templateId]
   );
 

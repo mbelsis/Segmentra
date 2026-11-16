@@ -3,6 +3,9 @@ import { z } from 'zod';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
+import { PolicySetNameTakenError, assertPolicySetNameAvailable } from '../../lib/policy-editors.js';
+import { ScopeError, readPolicySetScope, replaceHostList, resolveScope, type ScopeType } from '../../lib/policy-scope.js';
+import { auditRequest } from '../../services/audit.js';
 
 export const policySetsRouter = Router();
 policySetsRouter.use(requireAuth);
@@ -23,61 +26,13 @@ policySetsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin')
 });
 
 const createPolicySetSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().trim().min(1).max(200),
   description: z.string().optional(),
   scopeType: z.enum(['TAG', 'VLAN', 'HOST_LIST']),
   scopeTagId: z.string().uuid().optional().nullable(),
   scopeVlanId: z.string().uuid().optional().nullable(),
   hostIds: z.array(z.string().uuid()).optional()
 });
-
-type ScopeType = 'TAG' | 'VLAN' | 'HOST_LIST';
-type Queryable = { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> };
-
-class ScopeError extends Error {
-  constructor(readonly code: string, message: string) {
-    super(message);
-  }
-}
-
-/**
- * Validate a policy set scope: TAG needs scopeTagId, VLAN needs scopeVlanId, HOST_LIST needs at least one
- * host; every referenced tag / VLAN / host must exist. Returns the columns to store (the scope columns
- * that do not belong to the scope type are always null).
- */
-async function resolveScope(
-  db: Queryable,
-  scope: { scopeType: ScopeType; scopeTagId: string | null; scopeVlanId: string | null; hostIds: string[] | null }
-): Promise<{ scopeTagId: string | null; scopeVlanId: string | null; hostIds: string[] | null }> {
-  if (scope.scopeType === 'TAG') {
-    if (!scope.scopeTagId) throw new ScopeError('scope_tag_required', 'A TAG-scoped policy set needs scopeTagId.');
-    const t = await db.query(`SELECT 1 FROM tags WHERE id=$1`, [scope.scopeTagId]);
-    if (!t.rows[0]) throw new ScopeError('scope_tag_not_found', 'The scope tag does not exist.');
-    return { scopeTagId: scope.scopeTagId, scopeVlanId: null, hostIds: null };
-  }
-  if (scope.scopeType === 'VLAN') {
-    if (!scope.scopeVlanId) throw new ScopeError('scope_vlan_required', 'A VLAN-scoped policy set needs scopeVlanId.');
-    const v = await db.query(`SELECT 1 FROM vlans WHERE id=$1`, [scope.scopeVlanId]);
-    if (!v.rows[0]) throw new ScopeError('scope_vlan_not_found', 'The scope VLAN does not exist.');
-    return { scopeTagId: null, scopeVlanId: scope.scopeVlanId, hostIds: null };
-  }
-  if (scope.hostIds === null) return { scopeTagId: null, scopeVlanId: null, hostIds: null }; // keep the current list
-  const hostIds = [...new Set(scope.hostIds)];
-  if (hostIds.length === 0) throw new ScopeError('host_ids_required', 'A HOST_LIST policy set needs at least one host in hostIds.');
-  const h = await db.query(`SELECT id FROM hosts WHERE id = ANY($1::uuid[])`, [hostIds]);
-  const found = new Set(h.rows.map((r) => String(r.id)));
-  const missing = hostIds.filter((id) => !found.has(id));
-  if (missing.length) throw new ScopeError('hosts_not_found', `Unknown host id(s): ${missing.join(', ')}`);
-  return { scopeTagId: null, scopeVlanId: null, hostIds };
-}
-
-async function replaceHostList(db: Queryable, policySetId: string, hostIds: string[]): Promise<void> {
-  await db.query(`DELETE FROM policy_set_hosts WHERE policy_set_id=$1 AND NOT (host_id = ANY($2::uuid[]))`, [policySetId, hostIds]);
-  await db.query(
-    `INSERT INTO policy_set_hosts (policy_set_id, host_id) SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING`,
-    [policySetId, hostIds]
-  );
-}
 
 // Write operations require operator/admin
 policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
@@ -88,6 +43,7 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await assertPolicySetNameAvailable(client, b.name);
     const scope = await resolveScope(client, {
       scopeType: b.scopeType,
       scopeTagId: b.scopeTagId ?? null,
@@ -115,6 +71,7 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     if (e instanceof ScopeError) return res.status(400).json({ error: e.code, message: e.message });
+    if (e instanceof PolicySetNameTakenError) return res.status(409).json({ error: e.code, message: e.message });
     throw e; // pg errors (unique / FK violations, ...) are mapped to 4xx by the global error handler
   } finally {
     client.release();
@@ -141,6 +98,8 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
       return res.status(404).json({ error: 'not_found' });
     }
     const current = cur.rows[0];
+    if (b.name !== undefined && b.name !== current.name) await assertPolicySetNameAvailable(client, b.name, current.id);
+    const oldScope = await readPolicySetScope(client, current);
     const scopeType = (b.scopeType ?? current.scope_type) as ScopeType;
     const typeChanged = scopeType !== current.scope_type;
     // A changed scope type starts from a clean scope: values of the old type are never carried over.
@@ -175,22 +134,26 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
       await replaceHostList(client, req.params.id, scope.hostIds);
     }
 
-    await client.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-      [
-        req.auth!.username,
-        'POLICY_SET_UPDATE',
-        'policy_set',
-        req.params.id,
-        JSON.stringify({ policySetId: req.params.id, scopeType, scopeChanged: typeChanged, hostIds: scope.hostIds ?? undefined })
-      ]
-    );
+    const newScope = await readPolicySetScope(client, rows[0]);
+    const sameHosts = oldScope.hostIds.join(',') === newScope.hostIds.join(',');
+    const scopeChanged = oldScope.type !== newScope.type || oldScope.tagId !== newScope.tagId || oldScope.vlanId !== newScope.vlanId || !sameHosts;
+    await auditRequest(req, {
+      action: 'POLICY_SET_UPDATE', entityType: 'policy_set', entityId: req.params.id,
+      metadata: {
+        policySetId: req.params.id,
+        scopeType,
+        scopeChanged,
+        ...(scopeChanged ? { oldScope, newScope } : {}),
+        ...(rows[0].name !== current.name ? { oldName: current.name, newName: rows[0].name } : {}),
+        ...((rows[0].description ?? null) !== (current.description ?? null) ? { descriptionChanged: true } : {})
+      }
+    }, client);
     await client.query('COMMIT');
     res.json({ policySet: rows[0] });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     if (e instanceof ScopeError) return res.status(400).json({ error: e.code, message: e.message });
+    if (e instanceof PolicySetNameTakenError) return res.status(409).json({ error: e.code, message: e.message });
     throw e;
   } finally {
     client.release();
@@ -198,29 +161,45 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
 });
 
 policySetsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res) => {
-  // Only allow deletion if no versions exist
-  const { rows: versionCheck } = await pool.query(
-    `SELECT COUNT(*)::int as count FROM policy_versions WHERE policy_set_id = $1`,
-    [req.params.id]
-  );
-  if (versionCheck[0]?.count > 0) {
-    return res.status(400).json({
-      error: 'has_versions',
-      message: `Cannot delete this policy set — it has ${versionCheck[0].count} version(s). Delete all versions first.`
-    });
+  // Only allow deletion if no versions exist. The policy set row is locked first: creating a version locks it too
+  // (FOR UPDATE), so a version created concurrently is either seen here or waits and then fails on the missing set.
+  const client = await pool.connect();
+  let refusal: { status: number; body: Record<string, unknown> } | null = null;
+  let name: string | null = null;
+  try {
+    await client.query('BEGIN');
+    const set = await client.query(`SELECT id, name FROM policy_sets WHERE id=$1 FOR UPDATE`, [req.params.id]);
+    if (!set.rows[0]) {
+      refusal = { status: 404, body: { error: 'not_found' } };
+    } else {
+      name = set.rows[0].name;
+      const { rows: versionCheck } = await client.query(
+        `SELECT COUNT(*)::int as count FROM policy_versions WHERE policy_set_id = $1`,
+        [req.params.id]
+      );
+      if (versionCheck[0]?.count > 0) {
+        refusal = {
+          status: 400,
+          body: {
+            error: 'has_versions',
+            message: `Cannot delete this policy set — it has ${versionCheck[0].count} version(s). Delete all versions first.`
+          }
+        };
+      } else {
+        await client.query(`DELETE FROM policy_sets WHERE id=$1`, [req.params.id]);
+        await auditRequest(req, {
+          action: 'POLICY_SET_DELETE', entityType: 'policy_set', entityId: req.params.id,
+          metadata: { policySetId: req.params.id, name }
+        }, client);
+      }
+    }
+    await client.query(refusal ? 'ROLLBACK' : 'COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
   }
-
-  const { rowCount } = await pool.query(`DELETE FROM policy_sets WHERE id=$1`, [req.params.id]);
-  if (!rowCount) return res.status(404).json({ error: 'not_found' });
-
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-    [req.auth!.username, 'POLICY_SET_DELETE', 'policy_set', req.params.id, JSON.stringify({ policySetId: req.params.id })]
-  );
-
+  if (refusal) return res.status(refusal.status).json(refusal.body);
   res.json({ ok: true });
 });
-
-
-

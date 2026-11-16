@@ -229,7 +229,7 @@
           /bin/sh {{ (d ~ '/segmentra-iptables.sh') | quote }} restore ip6tables {{ (d ~ '/ip6tables.' ~ segmentra_ts) | quote }} || rc=$?; fi;
           /bin/sh {{ (d ~ '/segmentra-iptables.sh') | quote }} persist iptables || :;
           if command -v ip6tables-save >/dev/null 2>&1; then /bin/sh {{ (d ~ '/segmentra-iptables.sh') | quote }} persist ip6tables || :; fi;
-          {% endif %}echo "$rc" > {{ (seg_revert_marker ~ '.rc') | quote }}; exit $rc
+          {% endif %}echo "$rc" > {{ (seg_revert_marker ~ '.rc') | quote }}; rm -f {{ (seg_revert_marker ~ '.sh') | quote }}; exit $rc
 
 - name: Segmentra apply firewall rules (lockout-protected apply, in batches)
   hosts: all
@@ -253,6 +253,8 @@
         mode: "0700"
         content: "{{ seg_revert_cmd }}\n"
 
+    # nohup path: same watchdog text as nohupWatchdog() in packages/executor/src/run-ssh.ts (the trap stops the sleep
+    # when the revert is cancelled, so no orphaned sleep is left behind).
     - name: Schedule the unattended revert before changing the firewall
       become: true
       shell: |
@@ -261,7 +263,7 @@
            systemd-run --quiet --unit={{ seg_revert_unit | quote }} --on-active={{ seg_revert_delay }} --timer-property=AccuracySec=1s /bin/sh {{ (seg_revert_marker ~ '.sh') | quote }} >/dev/null 2>&1; then
           echo "systemd:{{ seg_revert_unit }}"
         else
-          nohup sh -c {{ ('sleep ' ~ seg_revert_delay ~ '; /bin/sh ' ~ ((seg_revert_marker ~ '.sh') | quote)) | quote }} >/dev/null 2>&1 </dev/null &
+          nohup sh -c {{ ("trap 'kill $seg_s 2>/dev/null; exit 143' TERM; sleep " ~ seg_revert_delay ~ " & seg_s=$!; wait $seg_s; trap - TERM; /bin/sh " ~ ((seg_revert_marker ~ '.sh') | quote)) | quote }} >/dev/null 2>&1 </dev/null &
           echo "pid:$!"
         fi
       register: seg_revert_sched
@@ -295,6 +297,7 @@
           case "$(systemctl is-active {{ svc }} 2>/dev/null)" in active|activating|deactivating|reloading|refreshing) exit 9 ;; esac
           if [ -e {{ m }} ]; then exit 9; fi
           systemctl reset-failed {{ tmr }} {{ svc }} >/dev/null 2>&1
+          rm -f {{ (seg_revert_marker ~ '.sh') | quote }}
           exit 0
           {% else %}
           pid={{ tok[4:] }}
@@ -303,6 +306,7 @@
           sleep 1
           if kill -0 "$pid" 2>/dev/null; then exit 1; fi
           if [ -e {{ m }} ]; then exit 9; fi
+          rm -f {{ (seg_revert_marker ~ '.sh') | quote }}
           exit 0
           {% endif %}
         seg_revert_status_sh: |-
@@ -419,6 +423,21 @@
           register: ip6_persist
           failed_when: false
           changed_when: true
+
+        # Same text as backupRetentionSnippet() (packages/executor/src/firewall-backup.ts): keep the newest 10 backups of
+        # every kind in the backup directory (each run adds a backup, its .full dump, revert files, ...).
+        - name: Prune old backups
+          become: true
+          shell: |
+            if cd '/var/backups/segmentra' 2>/dev/null; then
+              ls -1 | sed -n 's/^\(.*\)\.\([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9a-f]*\).*$/\1 \2/p' | sort -u | sort -k1,1 -k2,2r |
+                awk -v k=10 '{ if ($1 != p) { p = $1; n = 0 } n++; if (n > k) print $1 "." $2 }' |
+                while read -r seg_g; do rm -f -- "$seg_g" "$seg_g".*; done
+              cd / || :
+            fi
+            true
+          failed_when: false
+          changed_when: false
 
         - name: Show reboot persistence result
           debug:

@@ -22,6 +22,7 @@ foreach ($a in $args) {
         $Mode = $wanted
     }
 }
+$ModeDefaulted = -not $Mode
 if (-not $Mode) { $Mode = "development" }
 if ($badArgs) {
     Write-Host "Usage: .\install.ps1 [--development | --production] [--yes] [--check]"
@@ -37,6 +38,12 @@ Write-Host "========================================"
 Write-Host " Segmentra Installer ($Mode)"
 Write-Host "========================================"
 Write-Host ""
+if ($ModeDefaulted) {
+    Write-Host "NOTE: no --development / --production flag given, so this is a DEVELOPMENT install" -ForegroundColor Yellow
+    Write-Host "      (default admin/admin123, development secrets, API and CORS open for local use)." -ForegroundColor Yellow
+    Write-Host "      For a server, stop now (Ctrl+C) and run: .\install.ps1 --production" -ForegroundColor Yellow
+    Write-Host ""
+}
 
 # Run a native command and only look at its exit code. With $ErrorActionPreference = "Stop",
 # Windows PowerShell 5.1 turns any redirected stderr line (e.g. a docker warning) into a

@@ -44,6 +44,8 @@ export function IoTPage() {
     setLoading(false);
   };
 
+  // Reload when a filter changes (load reads only these filters).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { load(); }, [filterType, filterGateway, filterVlan]);
 
   const loadGateways = async () => {

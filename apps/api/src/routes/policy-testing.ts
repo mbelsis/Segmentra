@@ -6,13 +6,15 @@ import os from 'node:os';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
-import { analyzePolicyTest } from '../services/policy-test-analyzer.js';
+import { analyzePolicyTest, testedRulesHash } from '../services/policy-test-analyzer.js';
 import { compileHostPolicy, type RuleDirection } from '@segmentra/compiler';
 import { addDestinationSets, compilerDestination, getProtectedDestinations } from '../services/forward-rules.js';
 import { getDockerCompileInput } from '../services/swarm.js';
 import { acquireHostLock, activeFirewallSession } from '../services/host-lock.js';
-import { startAuditSession, deployLogOnlyPolicy, noLogSourceMessage, restoreAuditSession, retrieveAuditLogs, type AuditLogSource } from '@segmentra/executor';
-import { parseFirewallLogs, groupCommunicationFlows } from '../services/log-parser.js';
+import { startAuditSession, deployLogOnlyPolicy, noLogSourceMessage, restoreAuditSession, type AuditLogSource } from '@segmentra/executor';
+import { pagedSessionLog, sessionLogPage, sessionLogPageSql, sessionLogSummarySql } from '../services/log-parser.js';
+import { collectSessionLog, notifySessionStarted, resolveSessionBackend } from '../services/audit-scheduler.js';
+import { getManagementVlanCidrs, isManagementVlanError } from '../services/management-vlan.js';
 import { getSshCredentialForHost, type MaterializedSshCredential } from '../services/ssh-credentials.js';
 import { createAuditEvent } from '../services/audit.js';
 import {
@@ -26,49 +28,89 @@ import {
 export const policyTestingRouter = Router();
 policyTestingRouter.use(requireAuth);
 
-// List test sessions
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** ?limit=&offset= for session lists (default 50, at most 200). */
+export function listPage(q: Record<string, unknown>): { limit: number; offset: number } {
+  const limit = z.coerce.number().int().min(1).max(200).catch(50).parse(q.limit ?? 50);
+  const offset = z.coerce.number().int().min(0).max(1_000_000).catch(0).parse(q.offset ?? 0);
+  return { limit, offset };
+}
+
+// List test sessions. Paginated (?limit=&offset=); never returns the collected logs (raw_log_data holds only a summary
+// here: counts, errors, warnings). Logs: GET /sessions/:id (paged) or /sessions/:id/logs.
 policyTestingRouter.get('/sessions', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
   const hostId = req.query.hostId ? String(req.query.hostId) : null;
   const status = req.query.status ? String(req.query.status) : null;
+  if (hostId && !UUID_RE.test(hostId)) return res.status(400).json({ error: 'invalid_host_id' });
+  const { limit, offset } = listPage(req.query as Record<string, unknown>);
 
-  let query = `SELECT pts.*, h.hostname, h.mgmt_ip,
-    pv.version_number, ps.name as policy_set_name
+  let where = `WHERE 1=1`;
+  const params: any[] = [];
+  if (hostId) {
+    params.push(hostId);
+    where += ` AND pts.host_id = $${params.length}`;
+  }
+  if (status) {
+    params.push(status);
+    where += ` AND pts.status = $${params.length}`;
+  }
+  const query = `SELECT pts.id, pts.policy_version_id, pts.host_id, pts.status, pts.duration_minutes, pts.started_at,
+      pts.scheduled_end_at, pts.completed_at, pts.created_by, pts.created_at, pts.backup_path, pts.log_file_path,
+      pts.restore_retry_at, pts.rules_hash,
+      ${sessionLogSummarySql('pts.raw_log_data')} AS raw_log_data,
+      pts.raw_log_data->>'restore_error' AS restore_error,
+      (pts.analysis_results->'summary') AS analysis_summary,
+      h.hostname, h.mgmt_ip, pv.version_number, ps.name as policy_set_name
    FROM policy_test_sessions pts
    JOIN hosts h ON h.id = pts.host_id
    JOIN policy_versions pv ON pv.id = pts.policy_version_id
    JOIN policy_sets ps ON ps.id = pv.policy_set_id
-   WHERE 1=1`;
-  const params: any[] = [];
-  let idx = 1;
-
-  if (hostId) {
-    query += ` AND pts.host_id = $${idx++}`;
-    params.push(hostId);
-  }
-  if (status) {
-    query += ` AND pts.status = $${idx++}`;
-    params.push(status);
-  }
-  query += ` ORDER BY pts.created_at DESC`;
-
-  const { rows } = await pool.query(query, params);
-  res.json({ sessions: rows });
+   ${where}
+   ORDER BY pts.created_at DESC, pts.id
+   LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+  const [{ rows }, countRes] = await Promise.all([
+    pool.query(query, [...params, limit + 1, offset]),
+    pool.query(`SELECT count(*)::int AS n FROM policy_test_sessions pts ${where}`, params),
+  ]);
+  res.json({ sessions: rows.slice(0, limit), total: countRes.rows[0]?.n ?? 0, limit, offset, hasMore: rows.length > limit });
 });
 
-// Get single test session
+// Get single test session. raw_log_data is paged: ?entryOffset=&entryLimit= (default 100, max 1000) and
+// ?flowOffset=&flowLimit= (default 1000, max 5000); entryCount / flowCount give the totals.
 policyTestingRouter.get('/sessions/:id', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
+  const page = sessionLogPage(req.query as Record<string, unknown>);
   const { rows } = await pool.query(
-    `SELECT pts.*, h.hostname, h.mgmt_ip, h.firewall_backend,
+    `SELECT pts.id, pts.policy_version_id, pts.host_id, pts.status, pts.duration_minutes, pts.started_at,
+      pts.scheduled_end_at, pts.completed_at, pts.created_by, pts.created_at, pts.backup_path, pts.log_file_path,
+      pts.restore_retry_at, pts.rules_hash, pts.analysis_results,
+      pts.raw_log_data->>'restore_error' AS restore_error,
+      ${sessionLogPageSql('pts.raw_log_data', 'log', 2)},
+      h.hostname, h.mgmt_ip, h.firewall_backend,
       pv.version_number, ps.name as policy_set_name
      FROM policy_test_sessions pts
      JOIN hosts h ON h.id = pts.host_id
      JOIN policy_versions pv ON pv.id = pts.policy_version_id
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
      WHERE pts.id = $1`,
-    [req.params.id]
+    [req.params.id, page.entryOffset, page.entryLimit, page.flowOffset, page.flowLimit]
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
-  res.json({ session: rows[0] });
+  const { log_meta: _m, log_entries: _e, log_flows: _f, ...session } = rows[0];
+  res.json({ session: { ...session, raw_log_data: pagedSessionLog(rows[0], 'log', page) } });
+});
+
+// Collected log of a test session, paged like the detail endpoint (same parameters).
+policyTestingRouter.get('/sessions/:id/logs', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
+  const page = sessionLogPage(req.query as Record<string, unknown>);
+  const { rows } = await pool.query(
+    `SELECT ${sessionLogPageSql('pts.raw_log_data', 'log', 2)} FROM policy_test_sessions pts WHERE pts.id = $1`,
+    [req.params.id, page.entryOffset, page.entryLimit, page.flowOffset, page.flowLimit]
+  );
+  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  res.json({ logData: pagedSessionLog(rows[0], 'log', page) });
 });
 
 // Start a policy test — compiles policy in log-only mode, SSHes into the host,
@@ -173,8 +215,12 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
 
   try {
     cred = await getSshCredentialForHost(host.id);
+    // A host set to `auto` gets its backend detected (and stored) first; a session must not guess it (G-14).
+    await resolveSessionBackend(host, cred);
     const auditHost = buildAuditHost(host, cred);
     const backend = auditHost.backend;
+    // The management VLAN must be usable before anything is changed on the host (a dangling setting is an error).
+    const mgmtCidrs = await getManagementVlanCidrs();
 
     // Step 1: SSH into host — backup current rules and configure logging
     const startResult = await startAuditSession(auditHost, logFilePath);
@@ -192,19 +238,11 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
 
     // Step 2: Compile the SPECIFIC policy version in log-only mode
     const { rows: rules } = await pool.query(
-      `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC`,
+      `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
       [b.policyVersionId]
     );
-
-    // Get management VLAN for baseline
-    const { rows: mgmtSetting } = await pool.query(
-      `SELECT value FROM system_settings WHERE key = 'management_vlan_id'`
-    );
-    let mgmtCidrs: string[] = [];
-    if (mgmtSetting[0]?.value) {
-      const { rows: mgmtVlan } = await pool.query(`SELECT subnet FROM vlans WHERE id = $1`, [mgmtSetting[0].value]);
-      if (mgmtVlan[0]?.subnet) mgmtCidrs = [mgmtVlan[0].subnet];
-    }
+    // What was tested: Analyze compares this with the version's rules at analysis time (G-13).
+    await pool.query(`UPDATE policy_test_sessions SET rules_hash = $2 WHERE id = $1`, [session.id, testedRulesHash(versions[0], rules)]);
 
     // Resolve TAG/VLAN/HOST sources to IP sets (same pattern as render.ts)
     const sets: Record<string, string[]> = {};
@@ -254,6 +292,7 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
                 : undefined;
         const remote = await resolveRemote(r);
         return {
+          id: r.id, // compiler tie-break key (same order as ORDER BY order_index, id)
           orderIndex: Number(r.order_index),
           direction: (r.direction ?? 'IN') as RuleDirection,
           action: r.action,
@@ -299,7 +338,8 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
 
     // Step 3: Deploy the log-only policy to the host via SSH
     policyFilePath = path.join(os.tmpdir(), `policy_test_${session.id}_${Date.now()}.${compiled.backend === 'nftables' ? 'nft' : 'iptables'}`);
-    const deployResult = await deployLogOnlyPolicy(auditHost, compiled.text, policyFilePath);
+    // iptables: the ip6tables fragment is deployed too, so IPv6 is captured (D-11)
+    const deployResult = await deployLogOnlyPolicy(auditHost, compiled.text, policyFilePath, { ip6PolicyText: compiled.ip6tablesRules });
 
     if (!deployResult.success) {
       throw new Error(`Failed to deploy log-only policy on ${host.hostname}: ${deployResult.stderr}`);
@@ -321,6 +361,15 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
         rulesCount: compiledRules.length
       })]
     );
+
+    notifySessionStarted({
+      kind: 'policy_test',
+      hosts: [host.hostname],
+      durationMinutes: b.durationMinutes,
+      startedBy: req.auth!.username ?? null,
+      sessionIds: [session.id],
+      policy: `version ${versions[0].version_number} (${versions[0].status})`
+    });
 
     res.status(201).json({
       session: { ...session, status: 'RUNNING', backup_path: backupPath, log_file_path: logFilePath },
@@ -360,6 +409,12 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
       [session.id, message.slice(0, 4000)]
     );
 
+    if (isManagementVlanError(e)) {
+      return res.status(409).json({ error: 'management_vlan_invalid', message: `${message} Nothing was changed on the host.` });
+    }
+    if (/^Cannot detect the firewall backend/.test(message)) {
+      return res.status(409).json({ error: 'backend_unknown', message: `${message} Nothing was changed on the host.` });
+    }
     if (message === 'missing_ssh_credential') {
       return res.status(400).json({ error: 'missing_ssh_credential', message: 'SSH credentials are required. Configure them in Admin → SSH Credentials.' });
     }
@@ -384,6 +439,7 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
 
 // Stop a running test — SSH into host, restore original rules, retrieve logs
 policyTestingRouter.post('/sessions/:id/stop', requireRole('operator', 'approver', 'admin'), async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
   // A test still DEPLOYING: either its start is running right now (it holds the host lock), or the API stopped in the
   // middle of it and the host may be in log-only mode. Recover the latter right away instead of answering 404.
   const pending = await pool.query(`SELECT id, status FROM policy_test_sessions WHERE id = $1 AND status IN ('PENDING', 'DEPLOYING')`, [req.params.id]);
@@ -415,7 +471,7 @@ policyTestingRouter.post('/sessions/:id/stop', requireRole('operator', 'approver
     }
   }
   const { rows: sessions } = await pool.query(
-    `SELECT pts.*, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend
+    `SELECT pts.id, pts.host_id, pts.status, h.hostname
      FROM policy_test_sessions pts
      JOIN hosts h ON h.id = pts.host_id
      WHERE pts.id = $1 AND pts.status = 'RUNNING'`,
@@ -439,27 +495,40 @@ policyTestingRouter.post('/sessions/:id/stop', requireRole('operator', 'approver
     entityType: 'policy_test_session',
     entityId: session.id,
     ipAddress: req.ip,
-    metadata: result.ok ? { hostname: session.hostname, entryCount: result.entryCount, flowCount: result.flowCount } : { hostname: session.hostname, error: result.error }
+    metadata: result.ok
+      ? { hostname: session.hostname, entryCount: result.entryCount, flowCount: result.flowCount, restoreSkipped: !!result.restoreSkipped, ...(result.logWarning ? { logWarning: result.logWarning } : {}) }
+      : { hostname: session.hostname, error: result.error, attempts: result.attempts }
   });
   if (!result.ok) {
     return res.status(502).json({
       error: 'restore_failed',
-      message: `${result.error}. The session remains RUNNING and the restore will be retried automatically.`
+      message: `${result.error}. The session remains RUNNING and the restore will be retried automatically${result.nextAttemptAt ? ` (next attempt at ${result.nextAttemptAt}; Stop retries at once)` : ''}.`,
+      attempts: result.attempts ?? null,
+      nextAttemptAt: result.nextAttemptAt ?? null
     });
   }
 
+  const restoredText = result.restoreSkipped
+    ? `Restore skipped on ${session.hostname}: a deployment succeeded on the host after the test started and replaced the test rules, so the original rules were not put back over it.`
+    : `Original rules restored on ${session.hostname}.`;
+  const warningText = result.logWarning ? ` Warning: ${result.logWarning}.` : '';
+
   if (result.startFailed) {
     return res.json({
-      session: { ...session, status: 'FAILED' },
-      message: `Original rules restored on ${session.hostname}. This test had failed to start, so no traffic was collected.`,
+      session: { id: session.id, status: 'FAILED' },
+      message: `${restoredText} This test had failed to start, so no traffic was collected.${warningText}`,
+      restoreSkipped: !!result.restoreSkipped,
       flowCount: 0,
       entryCount: 0
     });
   }
 
   res.json({
-    session: { ...session, status: 'COLLECTING' },
-    message: `Original rules restored on ${session.hostname}. ${result.entryCount} log entries collected, ${result.flowCount} unique flows identified. ${result.entryCount === 0 && result.logSource === 'none' ? noLogSourceMessage(session.hostname) : 'Click "Analyze" to compare against policy rules.'}`,
+    session: { id: session.id, status: 'COLLECTING' },
+    message: `${restoredText} ${result.entryCount} log entries collected, ${result.flowCount} unique flows identified.${warningText} ${result.entryCount === 0 && result.logSource === 'none' ? noLogSourceMessage(session.hostname) : 'Click "Analyze" to compare against policy rules.'}`,
+    restoreSkipped: !!result.restoreSkipped,
+    logWarning: result.logWarning ?? null,
+    truncated: !!result.truncated,
     flowCount: result.flowCount,
     entryCount: result.entryCount
   });
@@ -467,8 +536,9 @@ policyTestingRouter.post('/sessions/:id/stop', requireRole('operator', 'approver
 
 // Collect logs from a running session WITHOUT stopping it
 policyTestingRouter.post('/sessions/:id/collect-logs', requireRole('operator', 'approver', 'admin'), async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
   const { rows: sessions } = await pool.query(
-    `SELECT pts.*, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend
+    `SELECT pts.id, pts.host_id, pts.log_file_path, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend
      FROM policy_test_sessions pts
      JOIN hosts h ON h.id = pts.host_id
      WHERE pts.id = $1 AND pts.status = 'RUNNING'`,
@@ -487,24 +557,13 @@ policyTestingRouter.post('/sessions/:id/collect-logs', requireRole('operator', '
     }
     const auditHost = buildAuditHost(session, cred);
 
-    // Retrieve logs without restoring rules (test keeps running)
-    let logContent = '';
-    let logSource: AuditLogSource | undefined;
-    if (session.log_file_path) {
-      const localLogPath = path.join(os.tmpdir(), `policy_test_peek_${session.id}_${Date.now()}.log`);
-      try {
-        const retrieveResult = await retrieveAuditLogs(auditHost, session.log_file_path, localLogPath);
-        logSource = retrieveResult.logSource;
-        if (retrieveResult.success && fs.existsSync(localLogPath)) {
-          logContent = fs.readFileSync(localLogPath, 'utf8');
-        }
-      } finally {
-        if (fs.existsSync(localLogPath)) { try { fs.unlinkSync(localLogPath); } catch { /* ignore */ } }
-      }
-    }
-
-    const parsedEntries = parseFirewallLogs(logContent);
-    const flows = groupCommunicationFlows(parsedEntries);
+    // Retrieve logs without restoring rules (test keeps running); aggregated with bounded memory (G-01). The host keeps
+    // its copy (the executor removes it only once the session's policy file and rsyslog drop-in are gone).
+    const collected = session.log_file_path
+      ? await collectSessionLog(auditHost, session.log_file_path, `policy-test-peek-${session.id}`)
+      : null;
+    const log = collected?.log ?? { entries: [], entryCount: 0, flows: [], flowCount: 0, truncated: false, flowsTruncated: false };
+    const logSource: AuditLogSource | undefined = collected?.logSource;
 
     // Update raw_log_data with latest snapshot (preserve any restore bookkeeping keys). Only while still RUNNING: if
     // Stop/expiry restored the session meanwhile, its final log collection must not be replaced by this older peek.
@@ -512,15 +571,18 @@ policyTestingRouter.post('/sessions/:id/collect-logs', requireRole('operator', '
       `UPDATE policy_test_sessions
          SET raw_log_data = COALESCE(raw_log_data, '{}'::jsonb) || $2::jsonb
        WHERE id = $1 AND status = 'RUNNING'`,
-      [session.id, JSON.stringify({ entries: parsedEntries, flows })]
+      [session.id, JSON.stringify({ ...log, ...(collected?.warning ? { logWarning: collected.warning } : {}) })]
     );
 
     res.json({
-      message: `Collected ${parsedEntries.length} log entries, ${flows.length} unique flows from ${session.hostname}. Test is still running.${parsedEntries.length === 0 && logSource === 'none' ? ` ${noLogSourceMessage(session.hostname)}` : ''}`,
+      message: `Collected ${log.entryCount} log entries, ${log.flowCount} unique flows from ${session.hostname}. Test is still running.${collected?.warning ? ` Warning: ${collected.warning}.` : ''}${log.entryCount === 0 && logSource === 'none' ? ` ${noLogSourceMessage(session.hostname)}` : ''}`,
       logSource,
-      flowCount: flows.length,
-      entryCount: parsedEntries.length,
-      flows
+      flowCount: log.flowCount,
+      entryCount: log.entryCount,
+      truncated: !!(log.truncated || log.flowsTruncated),
+      logWarning: collected?.warning ?? null,
+      // The 200 busiest flows; the rest: GET /sessions/:id/logs
+      flows: log.flows.slice(0, 200)
     });
   } catch (e: any) {
     res.status(500).json({ error: 'collect_failed', message: e.message });
@@ -531,11 +593,17 @@ policyTestingRouter.post('/sessions/:id/collect-logs', requireRole('operator', '
 
 // Analyze: compare collected traffic flows against the policy rules
 policyTestingRouter.post('/sessions/:id/analyze', requireRole('operator', 'approver', 'admin'), async (req, res) => {
-  // Analysis marks the session COMPLETED. A session that still owns the host's firewall (log-only rules active) must be
-  // stopped first, or the expiry job would no longer restore it.
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
+  // Analysis marks the session COMPLETED. Only a test whose logs were collected can be analyzed (G-13): a session that
+  // still owns the host's firewall must be stopped first (or the expiry job would no longer restore it), and a FAILED
+  // test has no traffic to analyze (it must not turn into COMPLETED with full coverage).
   const st = await pool.query(`SELECT status FROM policy_test_sessions WHERE id = $1`, [req.params.id]);
-  if (st.rows[0] && (ACTIVE_TEST_SESSION_STATUSES as readonly string[]).includes(st.rows[0].status)) {
+  if (!st.rows[0]) return res.status(404).json({ error: 'not_found' });
+  if ((ACTIVE_TEST_SESSION_STATUSES as readonly string[]).includes(st.rows[0].status)) {
     return res.status(409).json({ error: 'test_still_running', message: `The test is ${st.rows[0].status}; stop it (which restores the original rules) before analyzing.` });
+  }
+  if (!['COLLECTING', 'COMPLETED'].includes(st.rows[0].status)) {
+    return res.status(409).json({ error: 'not_analyzable', message: `The test is ${st.rows[0].status}; only a stopped test whose logs were collected (COLLECTING or COMPLETED) can be analyzed.` });
   }
   try {
     const result = await analyzePolicyTest(req.params.id);
@@ -544,16 +612,20 @@ policyTestingRouter.post('/sessions/:id/analyze', requireRole('operator', 'appro
       [req.params.id]
     );
     const noSource = result.summary.totalFlows === 0 && stored.rows[0]?.log_source === 'none';
+    const changedNote = result.rulesChangedSinceTest
+      ? ' Note: the rules of this policy version changed after the test started; the analysis uses the current rules, not the ones that were tested.'
+      : '';
     res.json({
       analysis: result,
       logSource: stored.rows[0]?.log_source ?? null,
-      message: noSource
+      message: (noSource
         ? `Analysis complete, but no traffic was captured, so the policy could not be validated. ${noLogSourceMessage(stored.rows[0].hostname)}`
         : result.summary.totalFlows === 0
         ? 'Analysis complete, but no traffic was captured during the test, so the policy could not be validated. Check that the host logs kernel firewall messages (rsyslog/journald) and that traffic occurred during the test window.'
-        : `Analysis complete. Coverage: ${result.summary.coveragePercent}%. ${result.summary.matched} flows matched, ${result.summary.unexpectedAllows} would be blocked by default-deny, ${result.summary.unexpectedBlocks} hit DENY rules.`
+        : `Analysis complete. Coverage: ${result.summary.coveragePercent}%. ${result.summary.matched} flows matched, ${result.summary.unexpectedAllows} would be blocked by default-deny, ${result.summary.unexpectedBlocks} hit DENY rules.`) + changedNote
     });
   } catch (e: any) {
+    if (e?.code === 'not_analyzable') return res.status(409).json({ error: 'not_analyzable', message: e.message });
     res.status(400).json({ error: e.message });
   }
 });

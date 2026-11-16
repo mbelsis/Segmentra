@@ -152,6 +152,10 @@ echo [segmentra] ERROR: JWT_SECRET must be set in prod mode (at least 32 random 
 exit /b 1
 :jwt_done
 
+REM Development only: the demo lab's sample SIEM and local webhook listeners run on 127.0.0.1, which the API
+REM refuses as a notification/SIEM target unless SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true. Never set for production.
+if /I not "%MODE%"=="prod" if /I not "%NODE_ENV%"=="production" if "%SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS%"=="" set "SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true"
+
 REM Set optional environment variables with defaults
 if "%PORT%"=="" set "PORT=8080"
 if "%BUNDLES_DIR%"=="" set "BUNDLES_DIR=./data/bundles"

@@ -80,7 +80,7 @@ async function vendorsFor(macs: string[]): Promise<Map<string, string>> {
 
 async function loadGateway(id: string) {
   const { rows } = await pool.query(
-    `SELECT h.id, h.hostname, h.mgmt_ip, h.ssh_port FROM hosts h
+    `SELECT h.id, h.hostname, h.mgmt_ip, h.ssh_port, h.enabled FROM hosts h
       WHERE h.id::text = $1 AND EXISTS (SELECT 1 FROM host_tags ht JOIN tags t ON t.id = ht.tag_id WHERE ht.host_id = h.id AND t.name = 'iot-gateway')`,
     [id]
   );
@@ -169,6 +169,7 @@ iotExtrasRouter.post('/discover/import', requireRole('operator', 'admin'), async
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const gw = await loadGateway(parsed.data.gatewayId);
   if (!gw) return res.status(404).json({ error: 'gateway_not_found' });
+  if (gw.enabled === false) return res.status(409).json({ error: 'gateway_disabled', message: 'The gateway host is disabled; enable it before assigning devices to it.' });
 
   const net = await import('node:net');
   const created: Array<{ id: string; name: string; ip: string; mac: string }> = [];

@@ -77,13 +77,13 @@ export async function removeSegmentraPolicy(host: SshHostInfo, opts: SshConnecti
     'has_nft=0; if [ "$do_nft" = 1 ] && command -v nft >/dev/null 2>&1; then has_nft=1; fi',
     'has_ipt=0; if [ "$do_ipt" = 1 ] && command -v iptables-save >/dev/null 2>&1; then has_ipt=1; fi',
     'if [ "$has_nft" = 0 ] && [ "$has_ipt" = 0 ]; then echo "error: no supported firewall tooling (nft / iptables) found" >&2; exit 6; fi',
-    // --- backup (abort on failure: set -e) ---
+    // --- backup (abort on failure: set -e). Never restored by a removal: kept even when it could not be loaded again ---
     'if [ "$has_nft" = 1 ]; then',
-    `  ${scopedBackupSnippet('nftables', `${BACKUP_DIR}/nft.ruleset.${ts}`, undefined, 'installed')}`,
+    `  ${scopedBackupSnippet('nftables', `${BACKUP_DIR}/nft.ruleset.${ts}`, undefined, 'installed', { keepUnloadable: true })}`,
     `  test -s ${b('nft.ruleset')}`,
     'fi',
     'if [ "$has_ipt" = 1 ]; then',
-    `  ${scopedBackupSnippet('iptables', `${BACKUP_DIR}/iptables.${ts}`, `${BACKUP_DIR}/ip6tables.${ts}`, 'installed')}`,
+    `  ${scopedBackupSnippet('iptables', `${BACKUP_DIR}/iptables.${ts}`, `${BACKUP_DIR}/ip6tables.${ts}`, 'installed', { keepUnloadable: true })}`,
     `  test -s ${b('iptables')}`,
     'fi',
     // --- removal ---

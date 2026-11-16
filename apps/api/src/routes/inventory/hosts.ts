@@ -3,11 +3,19 @@ import { z } from 'zod';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
-import { isValidIp } from '../../services/ip-utils.js';
+import { isUsableHostAddress } from '../../services/ip-utils.js';
 import { removeSegmentraPolicy } from '@segmentra/executor';
-import { createAuditEvent } from '../../services/audit.js';
-import { acquireHostLock } from '../../services/host-lock.js';
-import { effectiveCredentialsForHosts, getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential } from '../../services/ssh-credentials.js';
+import { auditIpFromRequest, createAuditEvent } from '../../services/audit.js';
+import { acquireHostLock, acquireHostLocks, HostLockTimeoutError } from '../../services/host-lock.js';
+import {
+  CREDENTIAL_SCOPE_CHANGE_FORBIDDEN,
+  credentialScopedIds,
+  effectiveCredentialsForHosts,
+  getSshCredentialForHost,
+  sshAuthFields,
+  type MaterializedSshCredential
+} from '../../services/ssh-credentials.js';
+import { SecretDecryptError } from '../../services/crypto.js';
 import { evaluateHostAgainstRules } from '../../services/tag-rule-engine.js';
 import { triggerTemplateAutoApply } from '../../services/template-engine.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
@@ -19,6 +27,80 @@ function reevaluateHostTags(hostId: string) {
     console.error(`[Hosts] Tag rule re-evaluation for host ${hostId} failed:`, e);
   });
 }
+
+type Queryable = { query: (sql: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
+
+/** Audit event written on `db` (a client inside the caller's transaction, or the pool). */
+async function auditHost(db: Queryable, req: any, action: string, entityId: string | null, metadata: Record<string, any>) {
+  await db.query(
+    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, ip_address, metadata)
+     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, 'host', COALESCE($3::uuid, uuid_generate_v4()), $4, $5)`,
+    [req.auth!.username, action, entityId, auditIpFromRequest(req), JSON.stringify(metadata)]
+  );
+}
+
+/**
+ * Session statuses during which a learning / policy-test session owns the host's firewall or is collecting its logs.
+ * Deleting the host then would cascade the session away and nothing would ever restore the host's rules (E-08).
+ */
+const HOST_DELETE_BLOCKING_SESSION_STATUSES = ['PENDING', 'DEPLOYING', 'RUNNING', 'COLLECTING'];
+/** Bounded wait for the host lock on delete (a long-running deployment / session start holds it). */
+const HOST_DELETE_LOCK_TIMEOUT_MS = 15_000;
+
+async function hostsWithActiveSessions(hostIds: string[]): Promise<Array<{ hostname: string; kind: string; status: string }>> {
+  const { rows } = await pool.query(
+    `SELECT h.hostname, s.kind, s.status FROM (
+       SELECT host_id, 'learning' AS kind, status FROM firewall_audit_sessions WHERE host_id = ANY($1::uuid[]) AND status = ANY($2::text[])
+       UNION ALL
+       SELECT host_id, 'policy_test' AS kind, status FROM policy_test_sessions WHERE host_id = ANY($1::uuid[]) AND status = ANY($2::text[])
+     ) s JOIN hosts h ON h.id = s.host_id ORDER BY h.hostname`,
+    [hostIds, HOST_DELETE_BLOCKING_SESSION_STATUSES]
+  );
+  return rows;
+}
+
+/** HOST-scoped SSH credentials of these hosts (deleting the host would orphan them). */
+async function hostScopedCredentials(hostIds: string[]): Promise<string[]> {
+  const { rows } = await pool.query(
+    `SELECT name FROM ssh_credentials WHERE scope_type = 'HOST' AND scope_id = ANY($1::uuid[]) ORDER BY name`,
+    [hostIds]
+  );
+  return rows.map((r: any) => r.name);
+}
+
+/** Run `fn` holding the host locks of `hostIds` (bounded wait); a timeout answers 409 host_busy. */
+async function withHostDeleteLocks(res: any, hostIds: string[], fn: () => Promise<void>): Promise<void> {
+  let release: (() => Promise<void>) | null = null;
+  try {
+    release = await acquireHostLocks(hostIds, { timeoutMs: HOST_DELETE_LOCK_TIMEOUT_MS });
+  } catch (e) {
+    if (e instanceof HostLockTimeoutError) {
+      res.status(409).json({ error: 'host_busy', message: 'A deployment or firewall session is currently using this host. Try again when it has finished.' });
+      return;
+    }
+    throw e;
+  }
+  try {
+    await fn();
+  } finally {
+    await release();
+  }
+}
+
+/** Case-insensitive hostname clash (hosts.hostname is unique; names differing only in case are refused too). */
+async function hostnameTaken(db: Queryable, hostname: string, exceptId: string | null): Promise<boolean> {
+  const { rows } = await db.query(
+    `SELECT 1 FROM hosts WHERE lower(hostname) = lower($1) AND ($2::uuid IS NULL OR id <> $2::uuid) LIMIT 1`,
+    [hostname, exceptId]
+  );
+  return !!rows[0];
+}
+const HOSTNAME_EXISTS = { error: 'hostname_exists', message: 'A host with this hostname already exists (hostnames are compared ignoring case).' } as const;
+
+export const SWARM_FORBIDDEN = {
+  error: 'forbidden',
+  message: "Only admins can set or change a host's Docker Swarm settings (cluster, role, address): they open the Swarm ports to that address on the other nodes."
+} as const;
 
 /** Hosts referenced by deployment history cannot be deleted (deployment_hosts FK has no cascade). */
 async function hostsWithDeploymentHistory(hostIds: string[]): Promise<Array<{ id: string; hostname: string }>> {
@@ -76,6 +158,12 @@ export function createSshTargetForbidden(req: any, b: { mgmtIp?: string | null; 
   if (b.mgmtIp !== undefined && b.mgmtIp !== null && String(b.mgmtIp).trim() !== '') return true;
   if (b.sshPort !== undefined && b.sshPort !== null && b.sshPort !== DEFAULT_SSH_PORT) return true;
   return false;
+}
+
+/** Columns of the CSV import (header names after normalizeCsvHeader); documented in the import dialog. */
+export const CSV_COLUMNS = new Set(['hostname', 'mgmt_ip', 'ssh_port', 'vlan', 'tags', 'firewall_backend', 'enabled']);
+export function normalizeCsvHeader(h: string): string {
+  return String(h ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
 }
 
 export const hostsRouter = Router();
@@ -205,7 +293,7 @@ const createHostSchema = z.object({
     .string()
     .trim()
     .optional()
-    .refine((v) => v === undefined || v === '' || isValidIp(v), { message: 'mgmtIp must be a valid IPv4 or IPv6 address' }),
+    .refine((v) => v === undefined || v === '' || isUsableHostAddress(v), { message: 'mgmtIp must be a valid IPv4 or IPv6 host address (not 0.0.0.0, :: or an IPv4-mapped IPv6 address)' }),
   sshPort: z.number().int().min(1).max(65535).optional(),
   environment: z.string().optional(),
   osFamily: z.string().optional(),
@@ -225,7 +313,7 @@ const createHostSchema = z.object({
     .trim()
     .nullable()
     .optional()
-    .refine((v) => v === undefined || v === null || v === '' || isValidIp(v), { message: 'swarmAddr must be a valid IPv4 or IPv6 address' }),
+    .refine((v) => v === undefined || v === null || v === '' || isUsableHostAddress(v), { message: 'swarmAddr must be a valid IPv4 or IPv6 host address' }),
   /** Overlay networks use IPsec (--opt encrypted): also allow ESP between the nodes. */
   swarmEncryptedOverlay: z.boolean().optional(),
   /** Apply the inbound policy rules also to Docker-published ports (DNAT; Swarm routing mesh). */
@@ -248,11 +336,26 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   if (createSshTargetForbidden(req, b)) return res.status(403).json(SSH_TARGET_FORBIDDEN);
 
   const swarmCols = swarmColumns(b);
+  // Swarm membership opens the Swarm ports to the node's address on every other node: admin-only like mgmtIp.
+  if (!isAdmin(req) && swarmCols.cluster !== null) return res.status(403).json(SWARM_FORBIDDEN);
+  if (!isAdmin(req)) {
+    const scopedTags = await credentialScopedIds('TAG', b.tagIds ?? []);
+    const scopedVlan = await credentialScopedIds('VLAN', [b.vlanId]);
+    if (scopedTags.size > 0 || scopedVlan.size > 0) return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
+  }
 
+  // All queries run on the one client and it is released before anything else touches the pool: a handler that
+  // holds a pooled client while waiting for a second one deadlocks the API once enough requests do it at once.
+  let hostRow: any;
+  let tagRows: any[];
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    
+    if (await hostnameTaken(client, b.hostname, null)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json(HOSTNAME_EXISTS);
+    }
+
     const { rows } = await client.query(
       `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, environment, os_family, firewall_backend, vlan_id, enabled, ssh_credential_id,
                           swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, docker_published_ports)
@@ -276,7 +379,7 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
       ]
     );
     const host = rows[0];
-    
+
     // Add tags
     if (b.tagIds && b.tagIds.length > 0) {
       for (const tagId of b.tagIds) {
@@ -286,38 +389,39 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
         );
       }
     }
-    
+
+    await auditHost(client, req, 'HOST_CREATE', host.id, {
+      hostname: b.hostname,
+      ...(b.tagIds?.length ? { tagIds: b.tagIds } : {}),
+      ...(swarmCols.cluster ? { swarm: swarmCols } : {}),
+      firewallBackend: b.firewallBackend ?? 'auto',
+      dockerPublishedPorts: b.dockerPublishedPorts ?? false
+    });
     await client.query('COMMIT');
-    triggerTemplateAutoApply(b.tagIds ?? []);
-    reevaluateHostTags(host.id);
-    
+
     // Fetch host with tags and VLAN
-    const hostWithTags = await client.query(
+    hostRow = (await client.query(
       `SELECT h.*, v.vlan_tag, v.name as vlan_name
        FROM hosts h
        LEFT JOIN vlans v ON v.id = h.vlan_id
        WHERE h.id = $1`,
       [host.id]
-    );
-    const tagRows = await client.query(
+    )).rows[0];
+    tagRows = (await client.query(
       `SELECT t.id, t.name FROM host_tags ht JOIN tags t ON t.id = ht.tag_id WHERE ht.host_id = $1`,
       [host.id]
-    );
-    
-    await pool.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-      [req.auth!.username, 'HOST_CREATE', 'host', host.id, JSON.stringify({ hostname: b.hostname })]
-    );
-
-    const [hostOut] = await withEffectiveCredentials([{ ...hostWithTags.rows[0], tags: tagRows.rows }]);
-    res.status(201).json({ host: hostOut });
+    )).rows;
   } catch (e) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();
   }
+
+  triggerTemplateAutoApply(b.tagIds ?? [], req.auth?.userId ?? null);
+  reevaluateHostTags(hostRow.id);
+  const [hostOut] = await withEffectiveCredentials([{ ...hostRow, tags: tagRows }]);
+  res.status(201).json({ host: hostOut });
 });
 
 // Docker Swarm overview: hosts that carry a Swarm name, grouped by swarm, with the time of their last successful deployment.
@@ -368,8 +472,25 @@ const updateHostSchema = createHostSchema.partial().extend({
     .trim()
     .nullable()
     .optional()
-    .refine((v) => v === undefined || v === null || v === '' || isValidIp(v), { message: 'mgmtIp must be a valid IPv4 or IPv6 address' })
+    .refine((v) => v === undefined || v === null || v === '' || isUsableHostAddress(v), { message: 'mgmtIp must be a valid IPv4 or IPv6 host address (not 0.0.0.0, :: or an IPv4-mapped IPv6 address)' })
 });
+
+/** Host columns whose old and new values are recorded in HOST_UPDATE (they change what the compiler emits). */
+const AUDITED_HOST_COLUMNS = [
+  'hostname', 'mgmt_ip', 'ssh_port', 'vlan_id', 'enabled', 'firewall_backend', 'docker_published_ports',
+  'swarm_cluster', 'swarm_role', 'swarm_addr', 'swarm_encrypted_overlay', 'ssh_credential_id', 'environment', 'os_family'
+] as const;
+
+function hostColumnChanges(before: any, after: any): Record<string, { from: any; to: any }> {
+  const out: Record<string, { from: any; to: any }> = {};
+  if (!before || !after) return out;
+  for (const c of AUDITED_HOST_COLUMNS) {
+    const from = before[c] ?? null;
+    const to = after[c] ?? null;
+    if (String(from) !== String(to)) out[c] = { from, to };
+  }
+  return out;
+}
 
 hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = updateHostSchema.safeParse(req.body);
@@ -387,6 +508,9 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
   const clearMgmtIp = b.mgmtIp === null;
   const newMgmtIp = typeof b.mgmtIp === 'string' && b.mgmtIp !== '' ? b.mgmtIp : null;
 
+  // Every query runs on this one client, which is released before the pool is used again (see POST).
+  let hostRow: any;
+  let tagRows: any[];
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -408,7 +532,52 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
         return res.status(403).json(SSH_TARGET_FORBIDDEN);
       }
     }
-    
+
+    // Current row (locked) for the admin-only checks below and the old/new values in the audit event.
+    // A missing row is answered by the UPDATE (404).
+    const before = (await client.query(
+      `SELECT id, hostname, host(mgmt_ip) AS mgmt_ip, ssh_port, vlan_id, enabled, firewall_backend, docker_published_ports,
+              swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, ssh_credential_id, environment, os_family
+         FROM hosts WHERE id = $1 FOR UPDATE`,
+      [req.params.id]
+    )).rows[0] ?? null;
+    const currentTags: Array<{ tag_id: string; source: string }> = before && b.tagIds !== undefined
+      ? (await client.query(`SELECT tag_id, source FROM host_tags WHERE host_id = $1`, [req.params.id])).rows
+      : [];
+    const tagsRemoved = b.tagIds !== undefined
+      ? currentTags.filter((t) => t.source !== 'rule' && !b.tagIds!.includes(String(t.tag_id))).map((t) => String(t.tag_id))
+      : [];
+    const tagsAdded = b.tagIds !== undefined
+      ? b.tagIds.filter((id) => !currentTags.some((t) => String(t.tag_id) === id))
+      : [];
+
+    if (before && !isAdmin(req)) {
+      // Swarm membership is admin-only (like mgmtIp); the unchanged values may be resent with the whole form.
+      if (setSwarm) {
+        const same = (before.swarm_cluster ?? null) === swarmCols.cluster
+          && (before.swarm_role ?? null) === swarmCols.role
+          && (before.swarm_addr ?? null) === swarmCols.addr;
+        if (!same) {
+          await client.query('ROLLBACK');
+          return res.status(403).json(SWARM_FORBIDDEN);
+        }
+      }
+      // Tags / VLANs an SSH credential is scoped to decide which credential the host gets: admin-only.
+      const newVlan = clearVlan ? null : (b.vlanId ?? before.vlan_id ?? null);
+      const vlanChanged = String(newVlan ?? '') !== String(before.vlan_id ?? '');
+      const scopedVlans = vlanChanged ? await credentialScopedIds('VLAN', [before.vlan_id, newVlan], client) : new Set<string>();
+      const scopedTags = await credentialScopedIds('TAG', [...tagsAdded, ...tagsRemoved], client);
+      if (scopedVlans.size > 0 || scopedTags.size > 0) {
+        await client.query('ROLLBACK');
+        return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
+      }
+    }
+
+    if (b.hostname && (await hostnameTaken(client, b.hostname, req.params.id))) {
+      await client.query('ROLLBACK');
+      return res.status(409).json(HOSTNAME_EXISTS);
+    }
+
     const { rows } = await client.query(
       `UPDATE hosts
        SET hostname = COALESCE($2, hostname),
@@ -427,7 +596,7 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
            docker_published_ports = COALESCE($18, docker_published_ports),
            updated_at = now()
        WHERE id=$1
-       RETURNING *`,
+       RETURNING *, host(mgmt_ip) AS mgmt_ip_text`,
       [
         req.params.id,
         b.hostname ?? null,
@@ -454,7 +623,7 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
     }
-    
+
     // Update tags if provided. tagIds is the desired set of MANUAL tags: rule-assigned tags
     // (source='rule') are managed by tag rules and are left untouched, including their source.
     if (b.tagIds !== undefined) {
@@ -469,39 +638,40 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
         );
       }
     }
-    
+
+    const columnChanges = hostColumnChanges(before, { ...rows[0], mgmt_ip: rows[0].mgmt_ip_text ?? null });
+    await auditHost(client, req, 'HOST_UPDATE', req.params.id, {
+      hostname: rows[0].hostname,
+      changes: b,
+      ...(Object.keys(columnChanges).length ? { previous: Object.fromEntries(Object.entries(columnChanges).map(([k, v]) => [k, v.from])), current: Object.fromEntries(Object.entries(columnChanges).map(([k, v]) => [k, v.to])) } : {}),
+      ...(tagsAdded.length || tagsRemoved.length ? { tagsAdded, tagsRemoved } : {})
+    });
     await client.query('COMMIT');
-    triggerTemplateAutoApply(b.tagIds ?? []);
-    reevaluateHostTags(req.params.id);
-    
+
     // Fetch updated host with tags and VLAN
-    const hostWithTags = await client.query(
+    hostRow = (await client.query(
       `SELECT h.*, v.vlan_tag, v.name as vlan_name
        FROM hosts h
        LEFT JOIN vlans v ON v.id = h.vlan_id
        WHERE h.id = $1`,
       [req.params.id]
-    );
-    const tagRows = await client.query(
+    )).rows[0];
+    tagRows = (await client.query(
       `SELECT t.id, t.name, ht.source, ht.source_rule_id AS "sourceRuleId"
          FROM host_tags ht JOIN tags t ON t.id = ht.tag_id WHERE ht.host_id = $1 ORDER BY t.name`,
       [req.params.id]
-    );
-    
-    await pool.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-      [req.auth!.username, 'HOST_UPDATE', 'host', req.params.id, JSON.stringify({ hostname: rows[0].hostname, changes: b })]
-    );
-
-    const [hostOut] = await withEffectiveCredentials([{ ...hostWithTags.rows[0], tags: tagRows.rows }]);
-    res.json({ host: hostOut });
+    )).rows;
   } catch (e) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();
   }
+
+  triggerTemplateAutoApply(b.tagIds ?? [], req.auth?.userId ?? null);
+  reevaluateHostTags(req.params.id);
+  const [hostOut] = await withEffectiveCredentials([{ ...hostRow, tags: tagRows }]);
+  res.json({ host: hostOut });
 });
 
 hostsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res) => {
@@ -522,24 +692,42 @@ hostsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res) =>
       usage: refs
     });
   }
-  let rowCount: number | null;
-  try {
-    ({ rowCount } = await pool.query(`DELETE FROM hosts WHERE id=$1`, [req.params.id]));
-  } catch (e: any) {
-    if (e?.code === '23503') {
-      return res.status(409).json({ error: 'host_in_use', message: 'This host is still referenced by other records.' });
-    }
-    throw e;
+  const creds = await hostScopedCredentials([req.params.id]);
+  if (creds.length > 0) {
+    return res.status(409).json({
+      error: 'host_in_use_by_ssh_credential',
+      message: `SSH credential(s) ${creds.map((c) => `"${c}"`).join(', ')} are scoped to this host. Change their scope first.`,
+      credentials: creds
+    });
   }
-  if (!rowCount) return res.status(404).json({ error: 'not_found' });
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-    [req.auth!.username, 'HOST_DELETE', 'host', req.params.id, JSON.stringify({ hostId: req.params.id })]
-  );
-
-  res.json({ ok: true });
+  // Under the host lock, so a learning / policy-test session cannot start between the check and the delete.
+  await withHostDeleteLocks(res, [req.params.id], async () => {
+    const sessions = await hostsWithActiveSessions([req.params.id]);
+    if (sessions.length > 0) {
+      res.status(409).json({
+        error: 'host_has_active_session',
+        message: `A ${sessions[0].kind === 'learning' ? 'firewall learning session' : 'policy test'} (${sessions[0].status}) is active on this host. Stop it (its rules are restored) before deleting the host.`
+      });
+      return;
+    }
+    let rows: any[];
+    try {
+      ({ rows } = await pool.query(`DELETE FROM hosts WHERE id=$1 RETURNING hostname`, [req.params.id]));
+    } catch (e: any) {
+      if (e?.code === '23503') {
+        res.status(409).json({ error: 'host_in_use', message: 'This host is still referenced by other records.' });
+        return;
+      }
+      throw e;
+    }
+    if (!rows[0]) {
+      res.status(404).json({ error: 'not_found' });
+      return;
+    }
+    await auditHost(pool, req, 'HOST_DELETE', req.params.id, { hostId: req.params.id, hostname: rows[0].hostname });
+    res.json({ ok: true });
+  });
 });
 
 // Bulk operations
@@ -547,11 +735,40 @@ const bulkOperationSchema = z.object({
   hostIds: z.array(z.string().uuid()).min(1)
 });
 
+/**
+ * Re-run all tag rules in the background (enabled / VLAN changes affect which rules match); never fails the request.
+ * Requests arriving while a run is in progress are coalesced into one more run.
+ */
+let allTagsRunning = false;
+let allTagsAgain = false;
+function reevaluateAllTags(context: string) {
+  if (allTagsRunning) {
+    allTagsAgain = true;
+    return;
+  }
+  allTagsRunning = true;
+  void (async () => {
+    try {
+      const { evaluateAllRules } = await import('../../services/tag-rule-engine.js');
+      do {
+        allTagsAgain = false;
+        await evaluateAllRules();
+      } while (allTagsAgain);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error(`[Hosts] Tag rule evaluation after ${context} failed:`, e);
+    } finally {
+      allTagsRunning = false;
+    }
+  })();
+}
+
 hostsRouter.post('/bulk/delete', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = bulkOperationSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  const hostIds = [...new Set(parsed.data.hostIds)];
 
-  const referenced = await hostsWithDeploymentHistory(parsed.data.hostIds);
+  const referenced = await hostsWithDeploymentHistory(hostIds);
   if (referenced.length > 0) {
     return res.status(409).json({
       error: 'host_has_deployment_history',
@@ -560,7 +777,7 @@ hostsRouter.post('/bulk/delete', requireRole('operator', 'admin'), async (req, r
     });
   }
   const inRules: string[] = [];
-  for (const id of parsed.data.hostIds) {
+  for (const id of hostIds) {
     if ((await countRuleReferences('HOST', id)).total > 0) inRules.push(id);
   }
   if (inRules.length > 0) {
@@ -570,24 +787,38 @@ hostsRouter.post('/bulk/delete', requireRole('operator', 'admin'), async (req, r
       hostIds: inRules
     });
   }
-
-  let rowCount: number | null;
-  try {
-    ({ rowCount } = await pool.query(`DELETE FROM hosts WHERE id = ANY($1::uuid[])`, [parsed.data.hostIds]));
-  } catch (e: any) {
-    if (e?.code === '23503') {
-      return res.status(409).json({ error: 'host_in_use', message: 'One or more hosts are still referenced by other records.' });
-    }
-    throw e;
+  const creds = await hostScopedCredentials(hostIds);
+  if (creds.length > 0) {
+    return res.status(409).json({
+      error: 'host_in_use_by_ssh_credential',
+      message: `SSH credential(s) ${creds.map((c) => `"${c}"`).join(', ')} are scoped to one or more of these hosts. Change their scope first.`,
+      credentials: creds
+    });
   }
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, uuid_generate_v4(), $4)`,
-    [req.auth!.username, 'HOST_BULK_DELETE', 'host', JSON.stringify({ count: rowCount, hostIds: parsed.data.hostIds })]
-  );
-
-  res.json({ ok: true, deleted: rowCount });
+  await withHostDeleteLocks(res, hostIds, async () => {
+    const sessions = await hostsWithActiveSessions(hostIds);
+    if (sessions.length > 0) {
+      res.status(409).json({
+        error: 'host_has_active_session',
+        message: `A firewall learning session or policy test is active on ${[...new Set(sessions.map((s) => s.hostname))].join(', ')}. Stop it (its rules are restored) before deleting the host(s).`,
+        hosts: [...new Set(sessions.map((s) => s.hostname))]
+      });
+      return;
+    }
+    let rows: any[];
+    try {
+      ({ rows } = await pool.query(`DELETE FROM hosts WHERE id = ANY($1::uuid[]) RETURNING hostname`, [hostIds]));
+    } catch (e: any) {
+      if (e?.code === '23503') {
+        res.status(409).json({ error: 'host_in_use', message: 'One or more hosts are still referenced by other records.' });
+        return;
+      }
+      throw e;
+    }
+    await auditHost(pool, req, 'HOST_BULK_DELETE', null, { count: rows.length, hostIds, hostnames: rows.map((r) => r.hostname) });
+    res.json({ ok: true, deleted: rows.length });
+  });
 });
 
 hostsRouter.post('/bulk/assign-vlan', requireRole('operator', 'admin'), async (req, res) => {
@@ -595,17 +826,29 @@ hostsRouter.post('/bulk/assign-vlan', requireRole('operator', 'admin'), async (r
     vlanId: z.string().uuid().nullable()
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
-  
+
+  const { rows: current } = await pool.query(
+    `SELECT id, vlan_id FROM hosts WHERE id = ANY($1::uuid[])`,
+    [parsed.data.hostIds]
+  );
+  const changing = current.filter((h: any) => String(h.vlan_id ?? '') !== String(parsed.data.vlanId ?? ''));
+  if (!isAdmin(req) && changing.length > 0) {
+    const scoped = await credentialScopedIds('VLAN', [parsed.data.vlanId, ...changing.map((h: any) => h.vlan_id)]);
+    if (scoped.size > 0) return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
+  }
+
   const { rowCount } = await pool.query(
     `UPDATE hosts SET vlan_id = $1, updated_at = now() WHERE id = ANY($2::uuid[])`,
     [parsed.data.vlanId, parsed.data.hostIds]
   );
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, uuid_generate_v4(), $4)`,
-    [req.auth!.username, 'HOST_BULK_ASSIGN_VLAN', 'host', JSON.stringify({ count: rowCount, vlanId: parsed.data.vlanId })]
-  );
+  await auditHost(pool, req, 'HOST_BULK_ASSIGN_VLAN', null, {
+    count: rowCount,
+    vlanId: parsed.data.vlanId,
+    hostIds: parsed.data.hostIds,
+    previousVlanIds: Object.fromEntries(changing.map((h: any) => [h.id, h.vlan_id ?? null]))
+  });
+  if (rowCount) reevaluateAllTags('bulk VLAN assignment');
 
   res.json({ ok: true, updated: rowCount });
 });
@@ -615,34 +858,37 @@ hostsRouter.post('/bulk/assign-tag', requireRole('operator', 'admin'), async (re
     tagId: z.string().uuid()
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
-  
+  if (!isAdmin(req) && (await credentialScopedIds('TAG', [parsed.data.tagId])).size > 0) {
+    return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
+  }
+
   const client = await pool.connect();
+  let added = 0;
   try {
     await client.query('BEGIN');
-    let added = 0;
+    const addedHostIds: string[] = [];
     for (const hostId of parsed.data.hostIds) {
+      // Adding a tag by hand that a rule had assigned makes it a manual tag (it stays when the rule stops matching).
       const result = await client.query(
-        `INSERT INTO host_tags (host_id, tag_id, source) VALUES ($1, $2, 'manual') ON CONFLICT DO NOTHING`,
+        `INSERT INTO host_tags (host_id, tag_id, source) VALUES ($1, $2, 'manual')
+         ON CONFLICT (host_id, tag_id) DO UPDATE SET source = 'manual', source_rule_id = NULL WHERE host_tags.source = 'rule'`,
         [hostId, parsed.data.tagId]
       );
-      if (result.rowCount) added++;
+      if (result.rowCount) {
+        added++;
+        addedHostIds.push(hostId);
+      }
     }
+    await auditHost(client, req, 'HOST_BULK_ASSIGN_TAG', null, { count: added, tagId: parsed.data.tagId, hostIds: addedHostIds });
     await client.query('COMMIT');
-    triggerTemplateAutoApply([parsed.data.tagId]);
-
-    await pool.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, uuid_generate_v4(), $4)`,
-      [req.auth!.username, 'HOST_BULK_ASSIGN_TAG', 'host', JSON.stringify({ count: added, tagId: parsed.data.tagId })]
-    );
-
-    res.json({ ok: true, added });
   } catch (e) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();
   }
+  triggerTemplateAutoApply([parsed.data.tagId], req.auth?.userId ?? null);
+  res.json({ ok: true, added });
 });
 
 hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, res) => {
@@ -688,17 +934,22 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
     return res.status(400).json({ error: 'csv_too_short', message: 'CSV must have at least a header row and one data row' });
   }
 
-  const header = rows[0].map(h => h.toLowerCase().trim());
+  // Exact header names (case, surrounding spaces, '-' and ' ' vs '_' do not matter): the documented columns only.
+  // Anything else is ignored and reported, so e.g. a "description" column can never be taken for the IP.
+  const header = rows[0].map(normalizeCsvHeader);
   const dataRows = rows.slice(1);
-
-  // Expected columns (flexible - can have different names)
-  const hostnameIdx = header.findIndex(h => h.includes('hostname') || h.includes('host'));
-  const ipIdx = header.findIndex(h => h.includes('ip') || h.includes('mgmt') || h.includes('management'));
-  const sshPortIdx = header.findIndex(h => h.includes('ssh') && h.includes('port'));
-  const vlanIdx = header.findIndex(h => h.includes('vlan'));
-  const tagIdx = header.findIndex(h => h.includes('tag'));
-  const backendIdx = header.findIndex(h => h.includes('backend') || h.includes('firewall'));
-  const enabledIdx = header.findIndex(h => h.includes('enabled'));
+  const duplicateColumns = [...new Set(header.filter((h, i) => CSV_COLUMNS.has(h) && header.indexOf(h) !== i))];
+  if (duplicateColumns.length) {
+    return res.status(400).json({ error: 'duplicate_columns', message: `CSV header contains duplicate column(s): ${duplicateColumns.join(', ')}` });
+  }
+  const ignoredColumns = rows[0].filter((_, i) => header[i] && !CSV_COLUMNS.has(header[i]));
+  const hostnameIdx = header.indexOf('hostname');
+  const ipIdx = header.indexOf('mgmt_ip');
+  const sshPortIdx = header.indexOf('ssh_port');
+  const vlanIdx = header.indexOf('vlan');
+  const tagIdx = header.indexOf('tags');
+  const backendIdx = header.indexOf('firewall_backend');
+  const enabledIdx = header.indexOf('enabled');
 
   if (hostnameIdx === -1) {
     return res.status(400).json({ error: 'missing_hostname_column', message: 'CSV must have a hostname column' });
@@ -709,6 +960,8 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
   const importedTagIds: string[] = [];
   const adminImport = isAdmin(req);
   const client = await pool.connect();
+  let imported = 0;
+  let failed = 0;
 
   try {
     await client.query('BEGIN');
@@ -726,6 +979,10 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
     for (const t of tagRes.rows) {
       tagMap.set(t.name.toLowerCase(), t.id);
     }
+    // Tags / VLANs an SSH credential is scoped to (assigning or removing them is admin-only).
+    const scopeRes = await client.query(`SELECT scope_type, scope_id::text AS id FROM ssh_credentials WHERE scope_type IN ('TAG', 'VLAN') AND scope_id IS NOT NULL`);
+    const scopedTags = new Set<string>(scopeRes.rows.filter((r: any) => r.scope_type === 'TAG').map((r: any) => String(r.id)));
+    const scopedVlans = new Set<string>(scopeRes.rows.filter((r: any) => r.scope_type === 'VLAN').map((r: any) => String(r.id)));
 
     for (let i = 0; i < dataRows.length; i++) {
       const rowNumber = i + 2;
@@ -745,66 +1002,110 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
       }
 
       // ---- Validate the whole row before touching the database ----
-      const mgmtIp = ipIdx >= 0 ? row[ipIdx]?.trim() || null : null;
-      if (mgmtIp && !isValidIp(mgmtIp)) {
+      // A column that is missing, or an empty cell, keeps the existing host's value (new hosts get the default).
+      const cell = (idx: number) => (idx >= 0 ? row[idx]?.trim() ?? '' : '');
+      const mgmtIp = cell(ipIdx) || null;
+      if (mgmtIp && !isUsableHostAddress(mgmtIp)) {
         fail(`Invalid management IP: ${mgmtIp}`);
         continue;
       }
+      const setIp = mgmtIp !== null;
 
-      const sshPortRaw = sshPortIdx >= 0 ? row[sshPortIdx]?.trim() ?? '' : '';
-      const sshPort = sshPortRaw ? Number(sshPortRaw) : 22;
+      const sshPortRaw = cell(sshPortIdx);
+      const sshPort = sshPortRaw ? Number(sshPortRaw) : DEFAULT_SSH_PORT;
       if ((sshPortRaw && !/^\d+$/.test(sshPortRaw)) || !Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) {
         fail(`Invalid SSH port: ${sshPortRaw}`);
         continue;
       }
+      const setPort = sshPortRaw !== '';
 
       let vlanId: string | null = null;
-      if (vlanIdx >= 0 && row[vlanIdx]?.trim()) {
-        const vlanValue = row[vlanIdx].trim();
+      const vlanValue = cell(vlanIdx);
+      if (vlanValue) {
         vlanId = vlanMap.get(vlanValue.toLowerCase()) || vlanTagMap.get(vlanValue) || null;
         if (!vlanId) {
           fail(`VLAN not found: ${vlanValue}`);
           continue;
         }
       }
+      const setVlan = vlanId !== null;
 
       const tagIds: string[] = [];
       const missingTags: string[] = [];
-      if (tagIdx >= 0 && row[tagIdx]?.trim()) {
+      const tagsValue = cell(tagIdx);
+      if (tagsValue) {
         // Tags may be separated by ';' or '|' (or ',' inside a quoted field)
-        const tagValues = row[tagIdx].split(/[,;|]/).map(t => t.trim()).filter(Boolean);
+        const tagValues = tagsValue.split(/[,;|]/).map(t => t.trim()).filter(Boolean);
         for (const tagValue of tagValues) {
           const tagId = tagMap.get(tagValue.toLowerCase());
           if (tagId) tagIds.push(tagId);
           else missingTags.push(tagValue);
         }
       }
+      const setTags = tagsValue !== '';
 
-      const firewallBackend = backendIdx >= 0 ? (row[backendIdx]?.trim().toLowerCase() || 'auto') : 'auto';
+      const backendRaw = cell(backendIdx).toLowerCase();
+      const firewallBackend = backendRaw || 'auto';
       if (!['nftables', 'iptables', 'firewalld', 'ufw', 'auto'].includes(firewallBackend)) {
         fail(`Invalid firewall backend: ${firewallBackend}`);
         continue;
       }
+      const setBackend = backendRaw !== '';
 
-      const enabledRaw = enabledIdx >= 0 ? row[enabledIdx]?.trim().toLowerCase() ?? '' : '';
+      const enabledRaw = cell(enabledIdx).toLowerCase();
+      if (enabledRaw && !['true', '1', 'yes', 'false', '0', 'no'].includes(enabledRaw)) {
+        fail(`Invalid enabled value: ${enabledRaw} (use true or false)`);
+        continue;
+      }
       const enabled = !(enabledRaw === 'false' || enabledRaw === '0' || enabledRaw === 'no');
+      const setEnabled = enabledRaw !== '';
 
       // ---- Write the row inside a savepoint so one bad row can't poison the transaction ----
       await client.query('SAVEPOINT import_row');
       try {
-        // The SSH target (management IP / SSH port) is admin-only (see createSshTargetForbidden). A missing
-        // column keeps the existing value of an existing host; for an operator a present column must match it.
-        if (!adminImport && (ipIdx >= 0 || sshPortIdx >= 0)) {
+        const existingRes = await client.query(
+          `SELECT id, hostname, vlan_id FROM hosts WHERE lower(hostname) = lower($1) FOR UPDATE`,
+          [hostname]
+        );
+        const existingHost = existingRes.rows.find((h: any) => h.hostname === hostname) ?? null;
+        if (!existingHost && existingRes.rows[0]) {
+          await client.query('RELEASE SAVEPOINT import_row');
+          fail(`A host named "${existingRes.rows[0].hostname}" already exists (hostnames are compared ignoring case)`);
+          continue;
+        }
+        // The SSH target (management IP / SSH port) is admin-only (see createSshTargetForbidden). For an operator
+        // a value given for it must match the existing host's.
+        if (!adminImport && (setIp || setPort)) {
           const cur = await client.query(
             `SELECT (mgmt_ip IS NOT DISTINCT FROM $2::inet) AS same_ip, ssh_port FROM hosts WHERE hostname = $1 FOR UPDATE`,
             [hostname, mgmtIp]
           );
           const existing = cur.rows[0];
-          const ipChanged = ipIdx >= 0 && (existing ? !existing.same_ip : mgmtIp !== null);
-          const portChanged = sshPortIdx >= 0 && sshPort !== Number(existing?.ssh_port ?? DEFAULT_SSH_PORT);
+          const ipChanged = setIp && (existing ? !existing.same_ip : true);
+          const portChanged = setPort && sshPort !== Number(existing?.ssh_port ?? DEFAULT_SSH_PORT);
           if (ipChanged || portChanged) {
             await client.query('RELEASE SAVEPOINT import_row');
             fail(SSH_TARGET_FORBIDDEN.message);
+            continue;
+          }
+        }
+        // Tags / VLANs that select an SSH credential: an operator may not add or remove them.
+        if (!adminImport && (setTags || setVlan)) {
+          let touchesScope = false;
+          if (setVlan && String(existingHost?.vlan_id ?? '') !== vlanId) {
+            touchesScope = scopedVlans.has(String(vlanId)) || (existingHost?.vlan_id ? scopedVlans.has(String(existingHost.vlan_id)) : false);
+          }
+          if (setTags) {
+            const curTags = existingHost
+              ? (await client.query(`SELECT tag_id::text AS tag_id, source FROM host_tags WHERE host_id = $1`, [existingHost.id])).rows
+              : [];
+            const added = tagIds.filter((t) => !curTags.some((c: any) => c.tag_id === t));
+            const removed = curTags.filter((c: any) => c.source !== 'rule' && !tagIds.includes(c.tag_id)).map((c: any) => c.tag_id);
+            if ([...added, ...removed].some((t) => scopedTags.has(t))) touchesScope = true;
+          }
+          if (touchesScope) {
+            await client.query('RELEASE SAVEPOINT import_row');
+            fail(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN.message);
             continue;
           }
         }
@@ -814,18 +1115,18 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
            ON CONFLICT (hostname) DO UPDATE SET
              mgmt_ip = CASE WHEN $7::boolean THEN EXCLUDED.mgmt_ip ELSE hosts.mgmt_ip END,
              ssh_port = CASE WHEN $8::boolean THEN EXCLUDED.ssh_port ELSE hosts.ssh_port END,
-             firewall_backend = EXCLUDED.firewall_backend,
-             vlan_id = EXCLUDED.vlan_id,
-             enabled = EXCLUDED.enabled,
+             firewall_backend = CASE WHEN $9::boolean THEN EXCLUDED.firewall_backend ELSE hosts.firewall_backend END,
+             vlan_id = CASE WHEN $10::boolean THEN EXCLUDED.vlan_id ELSE hosts.vlan_id END,
+             enabled = CASE WHEN $11::boolean THEN EXCLUDED.enabled ELSE hosts.enabled END,
              updated_at = now()
            RETURNING id`,
-          [hostname, mgmtIp, sshPort, firewallBackend, vlanId, enabled, ipIdx >= 0, sshPortIdx >= 0]
+          [hostname, mgmtIp, sshPort, firewallBackend, vlanId, enabled, setIp, setPort, setBackend, setVlan, setEnabled]
         );
 
         const hostId = hostRes.rows[0].id;
 
         // Replace MANUAL tags only; rule-assigned tags stay managed by tag rules.
-        if (tagIdx >= 0) {
+        if (setTags) {
           await client.query(
             `DELETE FROM host_tags WHERE host_id = $1 AND source <> 'rule' AND NOT (tag_id = ANY($2::uuid[]))`,
             [hostId, tagIds]
@@ -839,7 +1140,7 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
         }
 
         await client.query('RELEASE SAVEPOINT import_row');
-        if (tagIdx >= 0) importedTagIds.push(...tagIds);
+        if (setTags) importedTagIds.push(...tagIds);
         results.push({
           row: rowNumber,
           hostname,
@@ -853,38 +1154,31 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
       }
     }
 
-    await client.query('COMMIT');
-    triggerTemplateAutoApply(importedTagIds);
-
-    const imported = results.filter(r => r.success).length;
-    const failed = results.filter(r => !r.success).length;
-
-    await pool.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, uuid_generate_v4(), $4)`,
-      [req.auth!.username, 'HOST_BULK_IMPORT', 'host', JSON.stringify({ imported, failed })]
-    );
-
-    if (imported > 0) {
-      void import('../../services/tag-rule-engine.js')
-        .then(({ evaluateAllRules }) => evaluateAllRules())
-        .catch((e) => {
-          // eslint-disable-next-line no-console
-          console.error('[Hosts] Tag rule evaluation after import failed:', e);
-        });
-    }
-
-    res.json({
+    imported = results.filter(r => r.success).length;
+    failed = results.filter(r => !r.success).length;
+    await auditHost(client, req, 'HOST_BULK_IMPORT', null, {
       imported,
       failed,
-      results
+      hostnames: results.filter((r) => r.success).map((r) => r.hostname).slice(0, 500),
+      ...(ignoredColumns.length ? { ignoredColumns } : {})
     });
+    await client.query('COMMIT');
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();
   }
+
+  triggerTemplateAutoApply(importedTagIds, req.auth?.userId ?? null);
+  if (imported > 0) reevaluateAllTags('import');
+
+  res.json({
+    imported,
+    failed,
+    results,
+    ...(ignoredColumns.length ? { ignoredColumns } : {})
+  });
 });
 
 hostsRouter.post('/bulk/set-enabled', requireRole('operator', 'admin'), async (req, res) => {
@@ -892,19 +1186,17 @@ hostsRouter.post('/bulk/set-enabled', requireRole('operator', 'admin'), async (r
     enabled: z.boolean()
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
-  
-  const { rowCount } = await pool.query(
-    `UPDATE hosts SET enabled = $1, updated_at = now() WHERE id = ANY($2::uuid[])`,
+
+  const { rows } = await pool.query(
+    `UPDATE hosts SET enabled = $1, updated_at = now() WHERE id = ANY($2::uuid[]) RETURNING id`,
     [parsed.data.enabled, parsed.data.hostIds]
   );
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, uuid_generate_v4(), $4)`,
-    [req.auth!.username, 'HOST_BULK_SET_ENABLED', 'host', JSON.stringify({ count: rowCount, enabled: parsed.data.enabled })]
-  );
+  await auditHost(pool, req, 'HOST_BULK_SET_ENABLED', null, { count: rows.length, enabled: parsed.data.enabled, hostIds: rows.map((r: any) => r.id) });
+  // Disabled hosts are skipped by full tag-rule runs: re-evaluate so their rule tags do not go stale for 5 minutes.
+  if (rows.length) reevaluateAllTags('enable/disable');
 
-  res.json({ ok: true, updated: rowCount });
+  res.json({ ok: true, updated: rows.length });
 });
 
 
@@ -955,6 +1247,7 @@ hostsRouter.post('/:id/firewall/remove-backend-rules', requireRole('operator', '
     res.json({ ok: true, removedBackend: backend, persistence: r.persistence ?? null, message: `Segmentra's ${backend} rules were removed from ${host.hostname}` });
   } catch (e: any) {
     const msg = e?.message ?? String(e);
+    if (e instanceof SecretDecryptError) return res.status(500).json({ error: e.code, message: e.message });
     if (msg === 'missing_ssh_credential') return res.status(400).json({ error: 'missing_ssh_credential', message: 'SSH credentials are required. Configure them in Admin → SSH Credentials.' });
     res.status(500).json({ error: 'remove_failed', message: msg });
   } finally {

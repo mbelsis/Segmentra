@@ -234,7 +234,7 @@ On Docker Desktop your computer cannot reach container addresses directly. So ea
 | `test-b` | `127.0.0.1`, port 22202 |
 | `test-c` | `127.0.0.1`, port 22203 |
 
-The collector is published too, on `127.0.0.1:15514`, so the API can reach it. Nothing is published beyond `127.0.0.1`, and everything else stays inside the lab network. The script chooses the mode itself: if a container publishes the API's port, it is a Docker install.
+The collector is published too, on `127.0.0.1:15514`, so the API can reach it. The API refuses a loopback SIEM destination unless `SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true`; the development start scripts (`start.sh`, `run.sh`, `start.bat`, `run.ps1`) set it, so start the API with it when you start it another way. Nothing is published beyond `127.0.0.1`, and everything else stays inside the lab network. The script chooses the mode itself: if a container publishes the API's port, it is a Docker install.
 
 #### How the firewall sees the traffic
 
@@ -311,7 +311,7 @@ python3 scripts/demo-lab.py siem --by-action
 **What it receives: the Audit Log.** Every entry, such as a policy approved, a deployment started or a user changed, goes out as one RFC 5424 message:
 
 ```
-<110>1 2026-11-03T06:29:45.123Z segmentra segmentra-audit - - [audit@segmentra action="HOST_CREATE" actor="admin" entityType="host" entityId="242d2bb0-..."] HOST_CREATE by admin on host:242d2bb0-...
+<110>1 2026-11-03T06:29:45.123Z segmentra segmentra-audit - - [audit@segmentra action="HOST_CREATE" actor="admin" entityType="host" entityId="242d2bb0-..." eventId="9f1c..." sourceIp="127.0.0.1"] HOST_CREATE by admin on host:242d2bb0-...
 ```
 
 **What it does not receive: firewall logs.** The accepted and denied lines in Peek at Logs stay on each host. Segmentra has no firewall log forwarding yet.
@@ -321,6 +321,7 @@ Good to know:
 - **Your other integrations are unaffected.** Every enabled SIEM integration gets every message, so a real SIEM you have configured keeps working. The sample one just receives the same entries.
 - **It also receives the recent past.** When a SIEM is first enabled, Audit Log entries from the last 60 minutes that were never forwarded are sent too, so the first count can be higher than what the lab itself did.
 - **UDP cannot confirm delivery.** That is how UDP works, and why the lab tests both. In **Integrations**, the **Test** button sends a test message and says so for UDP.
+- **A message can arrive twice.** Delivery is at least once: after an API crash between sending and recording, the entry is sent again with the same `eventId`, and the timestamp is the time of the Audit Log entry.
 - **If the collector is down,** events are kept and sent again within about a minute of it returning, as long as they are less than 60 minutes old and no other SIEM accepted them. Try it with `docker stop test-syslog`, then `docker start test-syslog`.
 
 ### Things to try
@@ -748,7 +749,7 @@ This describes the base lab. The [IoT](#what-it-adds-and-leaves-behind), [Swarm]
 | Running policy tests | Stopped |
 | Hosts | Disabled, because they have deployment history |
 | Policy set | Archived, because approved versions cannot be deleted |
-| User `demo-lab-approver` | Stays, switched off. Deleting a user erases the record of what they approved |
+| User `demo-lab-approver` | Stays, switched off. A user with history (here: approvals and audit entries) cannot be deleted, only deactivated |
 | SIEM integrations | Deleted |
 | Tag `demo-lab` | Stays while the hosts use it |
 | Deployments and audit log | Stay |

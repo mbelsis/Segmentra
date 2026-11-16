@@ -17,9 +17,18 @@
 # is equivalent to root on the Docker host. If you only use the SSH executor
 # (Admin > Settings > executor = ssh), remove the docker.sock mount and the group_add entry.
 
+# Container logs: Docker's json-file driver with rotation (otherwise the files grow without limit).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   segmentra-db:
-    image: postgres:16
+    # Explicit minor version (stays on PostgreSQL 16); bump it deliberately.
+    image: postgres:16.16
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${DB_USER:-segmentra}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-${DB_PASSWORD:-segmentra}}
@@ -41,6 +50,7 @@ services:
       context: ./infra/ansible-runner
     # Must match ANSIBLE_RUNNER_CONTAINER (API default: segmentra-ansible-runner).
     container_name: segmentra-ansible-runner
+    logging: *default-logging
     volumes:
       - segmentra_bundles:/bundles
       - segmentra_ansible_ssh:/runner/ssh
@@ -50,9 +60,20 @@ services:
     build:
       context: .
       dockerfile: ./infra/app/Dockerfile
+    # The API's SIGTERM handler waits for in-flight deployment hosts (SEGMENTRA_SHUTDOWN_GRACE_MS, default 5 s), records
+    # unfinished ones, removes decrypted secrets and drains the SIEM forwarder: Docker's default 10 s is too tight.
+    stop_grace_period: 20s
     environment:
       NODE_ENV: production
-      DATABASE_URL: ${DATABASE_URL:-postgres://${DB_USER:-segmentra}:${POSTGRES_PASSWORD:-${DB_PASSWORD:-segmentra}}@segmentra-db:5432/${DB_NAME:-segmentra}}
+      # Set DATABASE_URL to use another database. Otherwise the entrypoint builds it from the
+      # SEGMENTRA_DB_* values below and URL-encodes them, so a password containing @ : / # %
+      # works (compose cannot encode it itself).
+      DATABASE_URL: ${DATABASE_URL:-}
+      SEGMENTRA_DB_HOST: segmentra-db
+      SEGMENTRA_DB_PORT: "5432"
+      SEGMENTRA_DB_USER: ${DB_USER:-segmentra}
+      SEGMENTRA_DB_PASSWORD: ${POSTGRES_PASSWORD:-${DB_PASSWORD:-segmentra}}
+      SEGMENTRA_DB_NAME: ${DB_NAME:-segmentra}
       JWT_SECRET: ${JWT_SECRET:-}
       SEGMENTRA_KEK_B64: ${SEGMENTRA_KEK_B64:-}
       SEGMENTRA_ADMIN_PASSWORD: ${SEGMENTRA_ADMIN_PASSWORD:-}
@@ -85,6 +106,15 @@ services:
       - segmentra_ssh_known_hosts:/home/node/.ssh
       # Root-equivalent access to the Docker host -- required only by the Ansible executor.
       - /var/run/docker.sock:/var/run/docker.sock
+    # /api/health answers 200 only when the API can reach PostgreSQL (503 otherwise).
+    # The image has no curl; Node's fetch does the request. start_period covers migrations.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    logging: *default-logging
     restart: unless-stopped
 
   segmentra-web:
@@ -98,6 +128,14 @@ services:
       - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-80}:80"
     depends_on:
       - segmentra-app
+    # Static files only (the index page), so a broken API does not mark nginx unhealthy.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
     restart: unless-stopped
 
 volumes:

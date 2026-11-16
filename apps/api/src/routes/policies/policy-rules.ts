@@ -4,7 +4,9 @@ import { z } from 'zod';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
-import { EDITABLE_VERSION_STATUSES, recordPolicyVersionEditor } from '../../lib/policy-editors.js';
+import { RULE_ORDER_SQL, lockEditableVersion, recordPolicyVersionEditor } from '../../lib/policy-editors.js';
+import { ruleReferenceExists } from '../../lib/rule-references.js';
+import { auditRequest } from '../../services/audit.js';
 import { destinationEntityExists } from '../../services/forward-rules.js';
 import {
   destinationTypeSchema,
@@ -12,6 +14,7 @@ import {
   interfaceNamesSchema,
   interfaceRolesSchema,
   interfaceScopeTypeSchema,
+  orderIndexSchema,
   portsSchema,
   protocolSchema,
   ruleCommentSchema,
@@ -25,14 +28,14 @@ policyRulesRouter.use(requireAuth);
 // GET endpoints are read-only and accessible to viewers
 policyRulesRouter.get('/policy-versions/:versionId/rules', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT * FROM policy_rules WHERE policy_version_id=$1 ORDER BY order_index ASC`,
+    `SELECT * FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
     [req.params.versionId]
   );
   res.json({ rules: rows });
 });
 
 const ruleSchema = z.object({
-  orderIndex: z.number().int().min(0),
+  orderIndex: orderIndexSchema,
   direction: directionSchema.default('IN'),
   action: z.enum(['ALLOW', 'DENY']),
   protocol: protocolSchema,
@@ -53,7 +56,7 @@ const ruleSchema = z.object({
 
 // Partial schema for PUT: no defaults, so omitted fields are really omitted (kept as-is).
 const ruleUpdateSchema = z.object({
-  orderIndex: z.number().int().min(0),
+  orderIndex: orderIndexSchema,
   direction: directionSchema,
   action: z.enum(['ALLOW', 'DENY']),
   protocol: protocolSchema,
@@ -89,18 +92,28 @@ const UPDATE_COLUMNS: Record<string, { column: string; nullable: boolean }> = {
   interfaceScopeNames: { column: 'interface_scope_names', nullable: true }
 };
 
-/**
- * Lock the version row (FOR UPDATE) and verify it is editable, inside the caller's transaction.
- * This closes the race between "is it DRAFT?" and the write (e.g. a concurrent submit/approve).
- */
-async function lockEditableVersion(client: PoolClient, versionId: string): Promise<{ ok: true } | { ok: false; status: number; body: any }> {
-  const v = await client.query(`SELECT status FROM policy_versions WHERE id=$1 FOR UPDATE`, [versionId]);
-  if (!v.rows[0]) return { ok: false, status: 404, body: { error: 'version_not_found' } };
-  if (!EDITABLE_VERSION_STATUSES.includes(v.rows[0].status)) {
-    return { ok: false, status: 400, body: { error: 'version_not_editable', message: 'Only DRAFT or REJECTED versions can be edited' } };
-  }
-  return { ok: true };
+/** Rule columns in API (camelCase) form, for audit old/new values. */
+function ruleSnapshot(r: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, { column }] of Object.entries(UPDATE_COLUMNS)) out[k] = r?.[column] ?? null;
+  return out;
 }
+
+const duplicateOrderBody = (orderIndex: unknown) => ({
+  error: 'duplicate_order_index',
+  message: `Another rule of this version already has order index ${orderIndex}. Every rule needs its own order index (the order decides which rule matches first).`
+});
+
+/** 409 when another rule of the version already uses orderIndex (checked under the version lock). */
+async function assertOrderIndexFree(client: PoolClient, versionId: string, orderIndex: number, exceptRuleId: string | null) {
+  const { rows } = await client.query(
+    `SELECT 1 FROM policy_rules WHERE policy_version_id = $1 AND order_index = $2 AND ($3::uuid IS NULL OR id <> $3::uuid) LIMIT 1`,
+    [versionId, orderIndex, exceptRuleId]
+  );
+  if (rows[0]) throw new HttpError(409, duplicateOrderBody(orderIndex));
+}
+
+const isOrderConstraintViolation = (e: any) => e?.code === '23505' && e?.constraint === 'uq_policy_rules_version_order';
 
 async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
@@ -137,6 +150,9 @@ policyRulesRouter.post('/policy-versions/:versionId/rules', requireRole('operato
     destinationType: b.destinationType ?? null,
     destinationValue: b.destinationValue ?? null
   });
+  if (!problems.length && !(await ruleReferenceExists(b.sourceType, b.sourceValue))) {
+    problems.push(`Source ${b.sourceType} ${b.sourceValue} does not exist`);
+  }
   if (!problems.length && b.direction === 'FORWARD' && !(await destinationEntityExists(b.destinationType!, b.destinationValue!))) {
     problems.push(`Destination ${b.destinationType} ${b.destinationValue} does not exist`);
   }
@@ -148,6 +164,7 @@ policyRulesRouter.post('/policy-versions/:versionId/rules', requireRole('operato
     const rule = await withTransaction(async (client) => {
       const lock = await lockEditableVersion(client, versionId);
       if (!lock.ok) throw new HttpError(lock.status, lock.body);
+      await assertOrderIndexFree(client, versionId, b.orderIndex, null);
 
       const { rows } = await client.query(
         `INSERT INTO policy_rules
@@ -176,16 +193,16 @@ policyRulesRouter.post('/policy-versions/:versionId/rules', requireRole('operato
         ]
       );
       await recordPolicyVersionEditor(client, versionId, req.auth!.userId);
-      await client.query(
-        `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [req.auth!.userId, 'POLICY_RULE_CREATE', 'policy_rule', rows[0].id, JSON.stringify({ versionId, direction: b.direction, action: b.action, protocol: b.protocol, ports: b.ports || null, sourceType: b.sourceType, destinationType: isForward ? b.destinationType : undefined })]
-      );
+      await auditRequest(req, {
+        action: 'POLICY_RULE_CREATE', entityType: 'policy_rule', entityId: rows[0].id,
+        metadata: { versionId, ...ruleSnapshot(rows[0]) }
+      }, client);
       return rows[0];
     });
     res.status(201).json({ rule });
   } catch (e) {
     if (e instanceof HttpError) return res.status(e.status).json(e.body);
+    if (isOrderConstraintViolation(e)) return res.status(409).json(duplicateOrderBody(b.orderIndex));
     throw e;
   }
 });
@@ -206,15 +223,20 @@ policyRulesRouter.put('/policy-rules/:ruleId', requireRole('operator', 'admin'),
   const ruleId = req.params.ruleId;
   try {
     const rule = await withTransaction(async (client) => {
-      const existing = await client.query(`SELECT * FROM policy_rules WHERE id=$1`, [ruleId]);
+      const existing = await client.query(`SELECT policy_version_id FROM policy_rules WHERE id=$1`, [ruleId]);
       if (!existing.rows[0]) throw new HttpError(404, { error: 'rule_not_found' });
       const versionId = existing.rows[0].policy_version_id;
 
       const lock = await lockEditableVersion(client, versionId);
       if (!lock.ok) throw new HttpError(lock.status, lock.body);
 
+      // Re-read the rule under the version lock: a concurrent update of the same rule committed in between must be
+      // the base of this validation, otherwise two partial updates can combine into a rule neither request validated.
+      const fresh = await client.query(`SELECT * FROM policy_rules WHERE id=$1 AND policy_version_id=$2 FOR UPDATE`, [ruleId, versionId]);
+      if (!fresh.rows[0]) throw new HttpError(404, { error: 'rule_not_found' });
+
       // Validate the effective rule after the update
-      const cur = existing.rows[0];
+      const cur = fresh.rows[0];
       const effective = {
         protocol: (presentKeys.includes('protocol') ? b.protocol : cur.protocol) as string,
         ports: (presentKeys.includes('ports') ? b.ports : cur.ports) as string | null,
@@ -233,9 +255,19 @@ policyRulesRouter.put('/policy-rules/:ruleId', requireRole('operator', 'admin'),
       ) {
         problems.push(`Destination ${effective.destinationType} ${effective.destinationValue} does not exist`);
       }
+      if (
+        !problems.length &&
+        (presentKeys.includes('sourceType') || presentKeys.includes('sourceValue')) &&
+        !(await ruleReferenceExists(effective.sourceType, effective.sourceValue, client))
+      ) {
+        problems.push(`Source ${effective.sourceType} ${effective.sourceValue} does not exist`);
+      }
       if (problems.length) throw new HttpError(400, { error: 'invalid_rule', message: problems.join('; '), details: problems });
 
       if (presentKeys.length === 0) return cur;
+      if (presentKeys.includes('orderIndex') && Number(b.orderIndex) !== Number(cur.order_index)) {
+        await assertOrderIndexFree(client, versionId, Number(b.orderIndex), ruleId);
+      }
 
       const sets: string[] = [];
       const params: unknown[] = [ruleId];
@@ -252,16 +284,23 @@ policyRulesRouter.put('/policy-rules/:ruleId', requireRole('operator', 'admin'),
       if (!rows[0]) throw new HttpError(404, { error: 'not_found' });
 
       await recordPolicyVersionEditor(client, versionId, req.auth!.userId);
-      await client.query(
-        `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [req.auth!.userId, 'POLICY_RULE_UPDATE', 'policy_rule', ruleId, JSON.stringify({ ruleId, versionId, fields: presentKeys })]
-      );
+      const before = ruleSnapshot(cur);
+      const after = ruleSnapshot(rows[0]);
+      const changed = Object.keys(after).filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+      await auditRequest(req, {
+        action: 'POLICY_RULE_UPDATE', entityType: 'policy_rule', entityId: ruleId,
+        metadata: {
+          ruleId, versionId, fields: presentKeys,
+          old: Object.fromEntries(changed.map((k) => [k, before[k]])),
+          new: Object.fromEntries(changed.map((k) => [k, after[k]]))
+        }
+      }, client);
       return rows[0];
     });
     res.json({ rule });
   } catch (e) {
     if (e instanceof HttpError) return res.status(e.status).json(e.body);
+    if (isOrderConstraintViolation(e)) return res.status(409).json(duplicateOrderBody(b.orderIndex));
     throw e;
   }
 });
@@ -277,15 +316,14 @@ policyRulesRouter.delete('/policy-rules/:ruleId', requireRole('operator', 'admin
       const lock = await lockEditableVersion(client, versionId);
       if (!lock.ok) throw new HttpError(lock.status, lock.body);
 
-      const { rowCount } = await client.query(`DELETE FROM policy_rules WHERE id=$1`, [ruleId]);
-      if (!rowCount) throw new HttpError(404, { error: 'not_found' });
+      const { rows: deleted } = await client.query(`DELETE FROM policy_rules WHERE id=$1 AND policy_version_id=$2 RETURNING *`, [ruleId, versionId]);
+      if (!deleted[0]) throw new HttpError(404, { error: 'not_found' });
 
       await recordPolicyVersionEditor(client, versionId, req.auth!.userId);
-      await client.query(
-        `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [req.auth!.userId, 'POLICY_RULE_DELETE', 'policy_rule', ruleId, JSON.stringify({ ruleId, versionId })]
-      );
+      await auditRequest(req, {
+        action: 'POLICY_RULE_DELETE', entityType: 'policy_rule', entityId: ruleId,
+        metadata: { ruleId, versionId, old: ruleSnapshot(deleted[0]) }
+      }, client);
     });
     res.json({ ok: true });
   } catch (e) {

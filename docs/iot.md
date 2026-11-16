@@ -17,8 +17,8 @@ Segmentra enforces these policies **upstream**, on a Linux **gateway** that rout
 | Concept | What it is in Segmentra |
 |---|---|
 | **Gateway host** | A normal Linux host in **Inventory**, tagged with the system tag `iot-gateway`. It has IP forwarding enabled and routes between IT and OT networks (usually 2+ interfaces). Policies reach it through the normal SSH/Ansible deployment pipeline. |
-| **IoT asset** | A device registered on the **OT/IoT → Assets** page: name, type, IP address, MAC, vendor/model, VLAN/zone, criticality. Assets are not deployment targets; nothing is installed on them. |
-| **Assignment** | Each asset can be assigned to one or more gateways (OT/IoT page, asset detail panel or create form). This is stored in `iot_asset_gateways`. |
+| **IoT asset** | A device registered on the **OT/IoT → Assets** page: name, type, IP address (a single address or CIDR, never a `/0`), MAC, vendor/model, VLAN/zone, criticality. Assets are not deployment targets; nothing is installed on them. |
+| **Assignment** | Each asset can be assigned to one or more gateways (OT/IoT page, asset detail panel or create form). A gateway must be an existing, enabled host (`400 invalid_gateway` otherwise). This is stored in `iot_asset_gateways`; assignments and removals are audited (`IOT_GATEWAY_ASSIGN`, `IOT_GATEWAY_REMOVE`). |
 | **Protected device** | An asset that is **assigned to a gateway, enabled, and has an IP address**. Forwarded traffic to a protected device is denied by the gateway unless a FORWARD rule allows it. |
 | **Zones = VLANs** | OT zones (for example Purdue levels) are modelled as **VLANs** in Inventory. Assets can be placed in a VLAN, and a VLAN can be a rule source or destination. |
 | **FORWARD rule** | A policy rule with direction **FORWARD (through gateway)**. Unlike IN/OUT rules, it has a **source** *and* a **destination**. |
@@ -273,7 +273,7 @@ Reports include IoT coverage: "IoT assets protected" and "cleartext services all
 - `POST /api/iot-assets/bulk-import`
 - `POST /api/iot-assets/:id/gateways` with `{ "gatewayIds": [] }`: assign gateways
 - `DELETE /api/iot-assets/:id/gateways/:hostId`: unassign
-- `POST /api/iot-assets/:id/tags`, `GET /api/iot-assets/:id/flows`, `POST /api/iot-assets/:id/baseline`
+- `POST /api/iot-assets/:id/tags`, `DELETE /api/iot-assets/:id/tags/:tagId` (audited as `IOT_ASSET_TAG_ADD` / `IOT_ASSET_TAG_REMOVE`), `GET /api/iot-assets/:id/flows`, `POST /api/iot-assets/:id/baseline`
 
 ### Catalog, coverage and discovery
 

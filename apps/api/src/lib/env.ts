@@ -33,9 +33,16 @@ const envSchema = z.object({
       }
     }
   }),
-  // Express 'trust proxy' setting. Set when running behind a reverse proxy so req.ip
-  // reflects the client address (e.g. "1", "loopback", "10.0.0.0/8", "true").
-  TRUST_PROXY: z.string().optional().default('')
+  // Express 'trust proxy' setting. Set when running behind a reverse proxy so req.ip reflects the client
+  // address: the number of proxy hops in front of the API ("1" for the bundled nginx; add one per extra
+  // load balancer) or the proxies' addresses ("loopback", "10.0.0.0/8"). Do not use "true": it trusts any
+  // X-Forwarded-For value, so every client can choose its own address and bypass the login and bootstrap
+  // rate limits (a warning is logged at startup).
+  TRUST_PROXY: z.string().optional().default(''),
+  // Lifetime of sessions of directory (LDAP) users in minutes. Directory group membership and account state
+  // are only checked at login, so this bounds how long a user removed in the directory keeps access.
+  // Local users keep 12 hours.
+  SEGMENTRA_LDAP_TOKEN_TTL_MINUTES: z.coerce.number().int().min(5).max(720).default(60)
 });
 
 export const env = envSchema.parse(process.env);
@@ -48,6 +55,15 @@ export function parseTrustProxy(raw: string): boolean | number | string | undefi
   if (value === 'false') return false;
   if (/^\d+$/.test(value)) return Number(value);
   return value;
+}
+
+if (env.TRUST_PROXY.trim().toLowerCase() === 'true') {
+  // eslint-disable-next-line no-console
+  console.warn(
+    '[SECURITY WARNING] TRUST_PROXY=true trusts every X-Forwarded-For header: any client can choose its own ' +
+      'address and bypass the login and bootstrap rate limits. Set the number of proxy hops instead ' +
+      '(TRUST_PROXY=1 behind the bundled nginx, one more per additional load balancer).'
+  );
 }
 
 // Refuse (production) or warn loudly (dev) when running with a known default JWT secret

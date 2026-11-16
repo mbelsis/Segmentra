@@ -93,12 +93,17 @@ export function ApprovalsPage() {
     setError('');
     setSuccess('');
     try {
-      await api.approve(v.id);
+      // Bound to the submission shown here: if the version was resubmitted since, the API refuses (409 version_changed).
+      await api.approve(v.id, v.submitted_at ?? null);
       setSuccess(`Policy version ${label(v)} approved successfully`);
       setRulesFor(null);
       loadPending();
     } catch (e: any) {
-      if (isApiError(e) && (e.code === 'cannot_approve_own_changes' || e.code === 'approver_must_differ')) {
+      if (isApiError(e) && e.code === 'version_changed') {
+        setError(`${label(v)} was resubmitted after this page loaded, so it was NOT approved. The list has been reloaded: open the rules again and review the current submission before approving.`);
+        setRulesFor(null);
+        loadPending();
+      } else if (isApiError(e) && (e.code === 'cannot_approve_own_changes' || e.code === 'approver_must_differ')) {
         setError('You cannot approve a policy version that you created, edited or submitted. A different user with approver/admin role must review it.');
       } else {
         setError(e.message || String(e));

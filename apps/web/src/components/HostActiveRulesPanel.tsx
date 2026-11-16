@@ -108,6 +108,8 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [host, setHost] = useState<{ id: string; hostname: string; mgmtIp: string | null } | null>(null);
+  // Set while a learning / policy-test session runs on the host (its rules are log-only until it ends).
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [policies, setPolicies] = useState<HostPolicy[]>([]);
   const [maps, setMaps] = useState<NameMaps>({ tags: new Map(), vlans: new Map(), hosts: new Map(), assets: new Map() });
   const [showHistory, setShowHistory] = useState(false);
@@ -141,6 +143,7 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
         ]);
         if (cancelled) return;
         setHost(res.host);
+        setSessionNotice(res.notice ?? null);
         setPolicies((res.policies || []) as HostPolicy[]);
         setMaps({
           tags: new Map((tagsRes.tags || []).map((t: any) => [t.id, t.name])),
@@ -285,6 +288,11 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
             <>
               <section className="active-rules-section">
                 <h3>Active policy</h3>
+                {sessionNotice && (
+                  <div role="note" style={{ marginBottom: 8, padding: 8, background: '#fff8e6', border: '1px solid #f0d58c', color: '#6b5310', borderRadius: 4 }}>
+                    {sessionNotice}
+                  </div>
+                )}
                 {current ? (
                   <>
                     <div className="active-rules-summary">
@@ -321,6 +329,20 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
                     {compliance && (
                       <div className="active-rules-summary">
                         <div><span className="active-rules-label">Status</span><strong style={{ color: statusColor(compliance.status) }}>{String(compliance.status).toUpperCase()}</strong></div>
+                        {compliance.reason && (
+                          <div>
+                            <span className="active-rules-label">Reason</span>
+                            {compliance.reason === 'bypass_possible'
+                              ? 'Rules ahead of the Segmentra jump can accept traffic before Segmentra sees it (bypass possible)'
+                              : String(compliance.reason).replace(/_/g, ' ')}
+                          </div>
+                        )}
+                        {Array.isArray(compliance.bypassRules) && compliance.bypassRules.length > 0 && (
+                          <div>
+                            <span className="active-rules-label">Rules ahead</span>
+                            <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: '12px' }}>{compliance.bypassRules.join('\n')}</pre>
+                          </div>
+                        )}
                         {compliance.message && <div><span className="active-rules-label">Detail</span>{compliance.message}</div>}
                         {compliance.error && <div><span className="active-rules-label">Error</span>{compliance.error}</div>}
                         {compliance.backend && <div><span className="active-rules-label">Backend</span><code>{compliance.backend}</code></div>}

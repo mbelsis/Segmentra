@@ -245,8 +245,9 @@ def ensure_credential(api, name, tag_id, private_key):
     body = {"name": name, "username": "segmentra", "scopeType": "TAG", "scopeId": tag_id, "priority": 0, "sudoMode": "NOPASSWD"}
     existing = find_credential(api, name)
     if existing:
-        # A stored key cannot be replaced through an update.
-        api.request("DELETE", f"/ssh-credentials/{existing['id']}")
+        # A stored key cannot be replaced through an update. The lab's hosts use this credential, so the delete needs
+        # force=true (it is the lab's own credential, scoped to the lab's tag; the new one replaces it right away).
+        api.request("DELETE", f"/ssh-credentials/{existing['id']}?force=true")
     api.post("/ssh-credentials", {**body, "authMethod": "KEY", "privateKeyPem": private_key})
 
 

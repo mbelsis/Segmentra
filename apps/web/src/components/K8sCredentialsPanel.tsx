@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
-import { K8S_AUTH_TYPES, K8sCredentialFields } from './K8sCredentialFields';
+import { K8sCredentialFields } from './K8sCredentialFields';
+import { K8S_AUTH_TYPES } from '../lib/k8s-auth-types';
 
 type Form = { authType: string; apiServerUrl: string; credentials: string; caCert: string; tlsSkipVerify: boolean };
 
@@ -123,7 +124,8 @@ export function K8sCredentialsPanel() {
                 <td style={{ fontSize: '12.5px' }}>{c.auth_type}</td>
                 <td style={{ fontSize: '12px' }}><code>{c.api_server_url}</code></td>
                 <td>{c.has_credentials ? <span style={{ color: '#3f5a26' }}>Stored (encrypted){c.has_ca_cert ? ' + CA' : ''}</span> : <span style={{ color: '#97846c' }}>None</span>}</td>
-                <td style={{ fontSize: '12px' }}>{c.tls_skip_verify ? <span style={{ color: '#a63d2f' }}>Not verified</span> : 'Verified'}</td>
+                {/* effective_tls_skip_verify also covers insecure-skip-tls-verify inside the stored kubeconfig */}
+                <td style={{ fontSize: '12px' }}>{(c.effective_tls_skip_verify ?? c.tls_skip_verify) ? <span style={{ color: '#a63d2f' }} title={!c.tls_skip_verify ? 'The stored kubeconfig sets insecure-skip-tls-verify' : undefined}>Not verified</span> : 'Verified'}</td>
                 <td style={{ fontSize: '11.5px', color: '#97846c' }}>{c.last_sync_status ? `${c.last_sync_status}${c.last_sync_at ? ` (${new Date(c.last_sync_at).toLocaleString()})` : ''}` : '-'}</td>
                 <td>
                   <div style={{ display: 'flex', gap: 4 }}>

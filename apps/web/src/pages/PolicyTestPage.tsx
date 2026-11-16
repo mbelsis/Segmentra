@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
-import { api, errorMessage } from '../lib/api';
+import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
+import { Pagination } from '../components/Pagination';
 
 const STATUS_COLORS: Record<string, string> = {
   PENDING: '#999', DEPLOYING: '#2196F3', RUNNING: '#FF9800', COLLECTING: '#9C27B0',
@@ -32,16 +33,23 @@ export function PolicyTestPage() {
   const [statusMessage, setStatusMessage] = useState('');
   const [showStart, setShowStart] = useState(false);
   const [startForm, setStartForm] = useState({ policyVersionId: '', hostId: '', durationMinutes: 30 });
+  // The session list is paged by the API (it never contains the collected logs).
+  const [sessionPage, setSessionPage] = useState(1);
+  const [sessionPageSize, setSessionPageSize] = useState(25);
+  const [sessionTotal, setSessionTotal] = useState(0);
 
-  const load = async (opts: { background?: boolean } = {}) => {
+  const load = async (opts: { background?: boolean; page?: number; pageSize?: number } = {}) => {
     if (opts.background) setRefreshing(true);
     else setLoading(true);
+    const page = opts.page ?? sessionPage;
+    const pageSize = opts.pageSize ?? sessionPageSize;
     try {
       const [sessRes, hostRes] = await Promise.all([
-        api.policyTest.listSessions(),
+        api.policyTest.listSessions({ limit: pageSize, offset: (page - 1) * pageSize }),
         api.allHosts(),
       ]);
       setSessions(sessRes.sessions);
+      setSessionTotal(sessRes.total ?? sessRes.sessions.length);
       setHosts(hostRes.hosts);
     } catch (e: any) { setError(errorMessage(e)); }
     if (opts.background) setRefreshing(false);
@@ -49,6 +57,11 @@ export function PolicyTestPage() {
   };
 
   const refresh = () => load({ background: true });
+  const changeSessionPage = (page: number, pageSize = sessionPageSize) => {
+    setSessionPage(page);
+    setSessionPageSize(pageSize);
+    load({ background: true, page, pageSize });
+  };
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { load(); }, []);
@@ -144,7 +157,12 @@ export function PolicyTestPage() {
       const res = await api.policyTest.getSession(id);
       setSelectedSession(res.session);
       refresh();
-    } catch (e: any) { setError(errorMessage(e)); setStatusMessage(''); }
+    } catch (e: any) {
+      // not_analyzable: the test is still running/starting or failed; only stopped tests with collected logs can be analyzed.
+      setError(isApiError(e) && e.code === 'not_analyzable' ? `${e.message} Stop the test first (its logs are collected when the rules are restored).` : errorMessage(e));
+      setStatusMessage('');
+      refresh();
+    }
     setActionLoading(false);
   };
 
@@ -336,6 +354,10 @@ export function PolicyTestPage() {
                 {sessions.length === 0 && <tr><td colSpan={6} className="empty-state">No test sessions. Click "+ Start Policy Test" to begin.</td></tr>}
               </tbody>
             </table>
+            {sessionTotal > sessionPageSize && (
+              <Pagination page={sessionPage} pageSize={sessionPageSize} total={sessionTotal} noun="sessions"
+                onPage={(p) => changeSessionPage(p)} onPageSize={(n) => changeSessionPage(1, n)} />
+            )}
           </div>
         </div>
 
@@ -350,6 +372,26 @@ export function PolicyTestPage() {
               {timeRemaining !== null && <span style={{ marginLeft: 8 }}>({timeRemaining} min remaining)</span>}
               <div style={{ fontSize: '0.85em', marginTop: 4 }}>{STATUS_DESCRIPTIONS[selectedSession.status] || ''}</div>
             </div>
+
+            {/* Problems and notes recorded with the session (restore failures, log collection problems, truncation) */}
+            {(() => {
+              const notes: Array<{ text: string; bad?: boolean }> = [];
+              const restoreError = selectedSession.restore_error || rawLogData?.restore_error;
+              if (rawLogData?.start_error) notes.push({ text: `Start failed: ${rawLogData.start_error}`, bad: true });
+              if (restoreError) notes.push({ text: `Restoring the original rules failed (retried automatically): ${restoreError}`, bad: true });
+              if (rawLogData?.error && rawLogData.error !== restoreError) notes.push({ text: String(rawLogData.error), bad: true });
+              if (rawLogData?.logWarning) notes.push({ text: `Log collection: ${rawLogData.logWarning}` });
+              if (rawLogData?.restoreSkipped) notes.push({ text: typeof rawLogData.restoreSkipped === 'string' ? rawLogData.restoreSkipped : 'Restore skipped: a deployment succeeded on the host after the test started, so its rules were kept.' });
+              if (rawLogData?.truncated) notes.push({ text: 'The collected log was larger than the download limit: only its first part was analyzed.' });
+              if (rawLogData?.flowsTruncated) notes.push({ text: 'Too many distinct flows: only the busiest ones were kept.' });
+              if (rawLogData?.rulesChangedSinceTest) notes.push({ text: "The version's rules changed after this test started: the analysis compares the traffic with the current rules." });
+              if (notes.length === 0) return null;
+              return (
+                <ul style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: '0.85em' }}>
+                  {notes.map((n, i) => <li key={i} style={{ color: n.bad ? '#a63d2f' : '#6b5310' }}>{n.text}</li>)}
+                </ul>
+              );
+            })()}
 
             {/* Action buttons */}
             <div style={{ marginBottom: 12 }}>
@@ -376,7 +418,7 @@ export function PolicyTestPage() {
               <div style={{ marginBottom: 12 }}>
                 <h4>Collected Traffic</h4>
                 <p style={{ fontSize: '0.9em', color: '#666' }}>
-                  {rawLogData.entries?.length || 0} log entries parsed into {rawLogData.flows?.length || 0} unique flows.
+                  {rawLogData.entryCount ?? rawLogData.entries?.length ?? 0} log entries parsed into {rawLogData.flowCount ?? rawLogData.flows?.length ?? 0} unique flows.
                   Click <strong>Analyze</strong> to compare these flows against your policy rules.
                 </p>
                 {rawLogData.flows?.length > 0 && (
@@ -389,7 +431,7 @@ export function PolicyTestPage() {
                           <td>{f.protocol}</td><td>{f.destinationPort || '*'}</td><td>{f.count}</td>
                         </tr>
                       ))}
-                      {rawLogData.flows.length > 10 && <tr><td colSpan={6} style={{ color: '#666' }}>... and {rawLogData.flows.length - 10} more flows</td></tr>}
+                      {(rawLogData.flowCount ?? rawLogData.flows.length) > 10 && <tr><td colSpan={6} style={{ color: '#666' }}>... and {(rawLogData.flowCount ?? rawLogData.flows.length) - 10} more flows</td></tr>}
                     </tbody>
                   </table>
                 )}
@@ -425,7 +467,7 @@ export function PolicyTestPage() {
                   </div>
                 ) : (
                   <div style={{ marginBottom: 12, padding: 8, background: '#f5f5f5', borderRadius: 4 }}>
-                    <strong>Coverage:</strong> {analysis.summary.coveragePercent}% of observed traffic is covered by ALLOW rules |
+                    <strong>Coverage:</strong> {analysis.summary.coveragePercent == null ? 'n/a (no flows)' : `${analysis.summary.coveragePercent}% of observed traffic is covered by ALLOW rules`} |
                     <strong> Total Flows:</strong> {analysis.summary.totalFlows}
                   </div>
                 )}

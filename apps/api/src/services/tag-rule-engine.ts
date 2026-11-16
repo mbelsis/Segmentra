@@ -684,6 +684,9 @@ type ReconcileResult = {
 
 export type EvalRule = { id: string; tag_id: string; criteria: TagRuleCriteria; enabled: boolean };
 
+/** Max (host, tag) changes listed per HOST_TAGS_RULE_SYNC audit event (the counts are always complete). */
+const AUDIT_CHANGE_LIMIT = 500;
+
 /** Max rounds of the per-host fixed-point evaluation (rule chains longer than this are cut off). */
 const MAX_RULE_ROUNDS = 10;
 
@@ -786,7 +789,19 @@ function evaluateState(state: EvaluationState) {
  * The CPU work (criteria / regex evaluation) runs BEFORE the transaction and the advisory lock; under
  * the lock the inputs are re-read and only re-evaluated if they changed in the meantime.
  */
-async function reconcileRuleTags(opts: { hostId?: string } = {}): Promise<ReconcileResult> {
+/**
+ * In-process serialisation of reconciliations. They also serialise across processes on an advisory lock, but waiting
+ * for that lock holds a pooled connection: dozens of fire-and-forget re-evaluations (one per host write) would then
+ * occupy the whole pool and stall every request. With this queue a process uses at most one connection for it.
+ */
+let reconcileQueue: Promise<unknown> = Promise.resolve();
+function reconcileRuleTags(opts: { hostId?: string } = {}): Promise<ReconcileResult> {
+  const run = reconcileQueue.then(() => reconcileRuleTagsNow(opts));
+  reconcileQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function reconcileRuleTagsNow(opts: { hostId?: string } = {}): Promise<ReconcileResult> {
   const pre = await loadEvaluationState(pool, opts.hostId);
   const preResult = evaluateState(pre);
 
@@ -847,11 +862,13 @@ async function reconcileRuleTags(opts: { hostId?: string } = {}): Promise<Reconc
       : { rows: [] as any[] };
 
     const existingKeys = new Set<string>();
+    const removed: Array<{ hostId: string; tagId: string; ruleId: string | null }> = [];
     for (const row of existing) {
       const key = `${row.host_id}|${row.tag_id}`;
       existingKeys.add(key);
       const owner = desired.get(key);
       if (!owner) {
+        removed.push({ hostId: String(row.host_id), tagId: String(row.tag_id), ruleId: row.source_rule_id ? String(row.source_rule_id) : null });
         await client.query(
           `DELETE FROM host_tags WHERE host_id = $1 AND tag_id = $2 AND source = 'rule'`,
           [row.host_id, row.tag_id]
@@ -875,6 +892,31 @@ async function reconcileRuleTags(opts: { hostId?: string } = {}): Promise<Reconc
         [hostId, tagId, ruleId]
       );
       if (rowCount) assigned.push({ hostId, tagId, ruleId });
+    }
+
+    // One audit event per evaluation that changed something: rule-driven tags feed TAG sources/destinations of
+    // approved policies and TAG-scoped SSH credentials, so every change must be traceable (system actor).
+    if (assigned.length > 0 || removed.length > 0) {
+      const hostnameById = new Map(hosts.map((h) => [String(h.id), h.hostname]));
+      const describe = (c: { hostId: string; tagId: string; ruleId: string | null }) => ({
+        hostId: c.hostId,
+        hostname: hostnameById.get(c.hostId) ?? null,
+        tagId: c.tagId,
+        tag: state.tagNameById.get(c.tagId) ?? null,
+        ruleId: c.ruleId
+      });
+      await client.query(
+        `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+         VALUES (NULL, 'HOST_TAGS_RULE_SYNC', 'host', COALESCE($1::uuid, uuid_generate_v4()), $2)`,
+        [opts.hostId ?? null, JSON.stringify({
+          added: assigned.slice(0, AUDIT_CHANGE_LIMIT).map(describe),
+          removed: removed.slice(0, AUDIT_CHANGE_LIMIT).map(describe),
+          addedCount: assigned.length,
+          removedCount: removed.length,
+          truncated: assigned.length > AUDIT_CHANGE_LIMIT || removed.length > AUDIT_CHANGE_LIMIT,
+          ...(opts.hostId ? { scope: 'host' } : { scope: 'all' })
+        })]
+      );
     }
 
     await client.query('COMMIT');

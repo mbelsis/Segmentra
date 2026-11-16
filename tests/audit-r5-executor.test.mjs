@@ -105,7 +105,8 @@ test('apply-manager: prepare split out, apply part runs in the serial play and r
 });
 
 test('apply-firewall.yml: unattended revert records its exit code; status reports failed', () => {
-  assert.match(pb, /echo "\$rc" > \{\{ \(seg_revert_marker ~ '\.rc'\) \| quote \}\}; exit \$rc/);
+  // audit-r6 D-10: the unattended revert also removes its own script file (as revertFiringScript does).
+  assert.match(pb, /echo "\$rc" > \{\{ \(seg_revert_marker ~ '\.rc'\) \| quote \}\}; rm -f \{\{ \(seg_revert_marker ~ '\.sh'\) \| quote \}\}; exit \$rc/);
   assert.match(pb, /systemctl show -p Result \{\{ svc \}\}/);
   assert.match(pb, /if \[ "\$\{seg_rrc:-0\}" = 0 \] && \[ "\$\(systemctl is-active \{\{ svc \}\} 2>\/dev\/null\)" != failed \]/);
   assert.match(pb, /then echo done; else echo failed; fi/);
@@ -233,7 +234,8 @@ test('failed is a settled revert state with an explicit message', async () => {
   assert.equal(calls, 1);
   const src = read('packages/executor/src/run-ssh.ts');
   assert.match(src, /const firingScript = revertFiringScript\(marker, restoreScript\);/);
-  assert.match(src, /rolledBack: state !== 'failed'/);
+  // audit-r6 D-01: rolledBack only when the revert is known to have restored the previous state.
+  assert.match(src, /rolledBack: state === 'done'/);
 });
 
 // --- 4. RHEL stock /etc/sysconfig/iptables ---

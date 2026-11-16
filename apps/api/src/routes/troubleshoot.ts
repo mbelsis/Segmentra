@@ -5,8 +5,10 @@ import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { compileHostPolicy } from '@segmentra/compiler';
 import { startAuditSession, deployLogOnlyPolicy } from '@segmentra/executor';
-import { buildAuditHost, restoreAuditSessionById } from '../services/audit-scheduler.js';
-import { cidrContains, isValidCidr, isValidIp, portSpecIncludes } from '../services/ip-utils.js';
+import { buildAuditHost, notifySessionStarted, resolveSessionBackend, restoreAuditSessionById } from '../services/audit-scheduler.js';
+import { cidrContains, isValidIp, portSpecIncludes } from '../services/ip-utils.js';
+import { pagedSessionLog, sessionLogPage, sessionLogPageSql, sessionLogSummarySql } from '../services/log-parser.js';
+import { getManagementVlanCidrs, isManagementVlanError } from '../services/management-vlan.js';
 import { createSourceResolver } from '../services/source-resolver.js';
 import { createDestinationResolver, gatewaysProtecting, getProtectedDestinations } from '../services/forward-rules.js';
 import { getDockerCompileInput } from '../services/swarm.js';
@@ -161,6 +163,8 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
     return res.status(404).json({ error: 'host_not_found' });
   }
   const host = hostRes.rows[0];
+  // A learning / policy-test session replaces the deployed rules with log-only ones while it runs (G-15).
+  const activeSession = await activeFirewallSession(hostId);
 
   // Find all deployments that include this host
   const deploymentsRes = await pool.query(
@@ -187,7 +191,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
   // Get rules for each policy version
   const results = await Promise.all(deploymentsRes.rows.map(async (dep: any) => {
     const rulesRes = await pool.query(
-      `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC`,
+      `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
       [dep.policy_version_id]
     );
 
@@ -209,6 +213,8 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
       hostDeploymentStatus: dep.host_deployment_status,
       hostDeploymentMessage: dep.message,
       current: dep.id === currentDeploymentId,
+      // The current deployment's rules are not enforced while a log-only session runs on the host.
+      enforced: dep.id === currentDeploymentId && !activeSession,
       rules: rulesRes.rows.map((r: any) => ({
         id: r.id,
         orderIndex: r.order_index,
@@ -225,7 +231,12 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
     };
   }));
 
-  res.json({ host: { id: host.id, hostname: host.hostname, mgmtIp: host.mgmt_ip }, policies: results });
+  res.json({
+    host: { id: host.id, hostname: host.hostname, mgmtIp: host.mgmt_ip },
+    activeSession: activeSession ? { kind: activeSession.kind, id: activeSession.id, status: activeSession.status } : null,
+    ...(activeSession ? { notice: `A ${activeSession.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${activeSession.status}) runs on this host: it enforces nothing (log-only rules accept all traffic) until the session ends and the original rules are restored.` } : {}),
+    policies: results
+  });
 });
 
 // Get hosts that have a specific policy version deployed
@@ -332,14 +343,8 @@ async function effectivePolicyForHost(hostId: string) {
   return { policy: rows[0], rules: rulesRes.rows as SimRule[] };
 }
 
-async function managementCidrs(): Promise<string[]> {
-  const mgmtVlanRes = await pool.query(`SELECT value FROM system_settings WHERE key='management_vlan_id'`);
-  const mgmtVlanId = mgmtVlanRes.rows[0]?.value || null;
-  if (!mgmtVlanId) return [];
-  const vlanRes = await pool.query(`SELECT subnet FROM vlans WHERE id=$1`, [mgmtVlanId]);
-  const subnet = vlanRes.rows[0]?.subnet ? String(vlanRes.rows[0].subnet) : null;
-  return subnet && isValidCidr(subnet) ? [subnet] : [];
-}
+/** Management SSH sources of the baseline (services/management-vlan.ts; throws when the setting is dangling). */
+const managementCidrs = () => getManagementVlanCidrs();
 
 // Simulate communication between two IPs.
 // Mirrors the compiled firewall: rules are evaluated in order_index order and the FIRST match
@@ -373,6 +378,9 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
     )).rows[0] ?? null;
   const sourceHost = await findHost(sourceIp);
   const destHost = await findHost(destIp);
+  // A host with an active learning / policy-test session runs log-only rules that accept everything (G-15).
+  const sourceSession = sourceHost ? await activeFirewallSession(sourceHost.id) : null;
+  const destSession = destHost ? await activeFirewallSession(destHost.id) : null;
 
   const resolve = createSourceResolver();
   const notes: string[] = [];
@@ -431,7 +439,9 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
 
   // Outbound on the source host (default ACCEPT).
   let sourceSide: SideResult = { managed: false, decision: 'ALLOW', decidedBy: 'no_policy', defaultAction: null, matchedRule: null, policyVersion: null };
-  if (sourceHost) {
+  if (sourceHost && sourceSession) {
+    notes.push(`${sourceHost.hostname} is in a log-only ${sourceSession.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${sourceSession.status}): it accepts all traffic until the session ends; its deployed policy is not evaluated`);
+  } else if (sourceHost) {
     const eff = await effectivePolicyForHost(sourceHost.id);
     if (eff) {
       sourceSide = { managed: true, decision: 'ALLOW', decidedBy: 'default_policy', defaultAction: 'ACCEPT', matchedRule: null, policyVersion: eff.policy };
@@ -450,12 +460,20 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
 
   // Inbound on the destination host (baseline first, default DROP).
   let destSide: SideResult = { managed: false, decision: 'ALLOW', decidedBy: 'no_policy', defaultAction: null, matchedRule: null, policyVersion: null };
-  if (destHost) {
+  if (destHost && destSession) {
+    notes.push(`${destHost.hostname} is in a log-only ${destSession.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${destSession.status}): it accepts all traffic until the session ends; its deployed policy is not evaluated`);
+  } else if (destHost) {
     const eff = await effectivePolicyForHost(destHost.id);
     if (eff) {
       destSide = { managed: true, decision: 'DENY', decidedBy: 'default_policy', defaultAction: 'DROP', matchedRule: null, policyVersion: eff.policy };
       const sshPort = Number(destHost.ssh_port) || 22;
-      const mgmt = await managementCidrs();
+      let mgmt: string[];
+      try {
+        mgmt = await managementCidrs();
+      } catch (e) {
+        if (!isManagementVlanError(e)) throw e;
+        return res.status(409).json({ error: 'management_vlan_invalid', message: (e as Error).message });
+      }
       const baselineSsh =
         protocol === 'tcp' && destPort === sshPort && (mgmt.length === 0 || mgmt.some((c) => cidrContains(c, sourceIp)));
       if (baselineSsh) {
@@ -483,7 +501,9 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   type GatewayResult = SideResult & { gateway: { id: string; hostname: string; mgmtIp: string | null }; protectedAsset: { id: string; name: string } };
   const gatewayResults: GatewayResult[] = [];
   for (const gw of await gatewaysProtecting(destIp)) {
-    const eff = await effectivePolicyForHost(gw.id);
+    const gwSession = await activeFirewallSession(gw.id);
+    if (gwSession) notes.push(`Gateway ${gw.hostname} is in a log-only ${gwSession.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${gwSession.status}): it forwards all traffic until the session ends`);
+    const eff = gwSession ? null : await effectivePolicyForHost(gw.id);
     const gwHost = { id: gw.id, hostname: gw.hostname, mgmt_ip: gw.mgmt_ip };
     let r: GatewayResult = {
       managed: !!eff,
@@ -546,8 +566,8 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
     destIp,
     destPort,
     protocol,
-    sourceHost: sourceHost ? { id: sourceHost.id, hostname: sourceHost.hostname, mgmtIp: sourceHost.mgmt_ip } : null,
-    destHost: destHost ? { id: destHost.id, hostname: destHost.hostname, mgmtIp: destHost.mgmt_ip } : null,
+    sourceHost: sourceHost ? { id: sourceHost.id, hostname: sourceHost.hostname, mgmtIp: sourceHost.mgmt_ip, activeSession: sourceSession } : null,
+    destHost: destHost ? { id: destHost.id, hostname: destHost.hostname, mgmtIp: destHost.mgmt_ip, activeSession: destSession } : null,
     wouldBlock,
     verdict: wouldBlock ? 'blocked' : 'allowed',
     reason,
@@ -564,8 +584,14 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
 
 // Firewall Audit Endpoints
 
+/** Hosts one learning start may switch to log-only mode (env SEGMENTRA_LEARNING_MAX_HOSTS, default 50): G-04. */
+export const LEARNING_MAX_HOSTS = (() => {
+  const n = Number(process.env.SEGMENTRA_LEARNING_MAX_HOSTS);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 50;
+})();
+
 const startAuditSchema = z.object({
-  hosts: z.array(z.string().uuid()).min(1),
+  hosts: z.array(z.string().uuid()).min(1).max(LEARNING_MAX_HOSTS, `at most ${LEARNING_MAX_HOSTS} hosts per learning start (SEGMENTRA_LEARNING_MAX_HOSTS)`),
   durationMinutes: z.number().int().min(1).max(1440) // Max 24 hours
 });
 
@@ -604,7 +630,13 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
 
   const sessions: any[] = [];
   const scheduledRestoreAt = new Date(Date.now() + durationMinutes * 60 * 1000);
-  const mgmtSshCidrs = await managementCidrs();
+  let mgmtSshCidrs: string[];
+  try {
+    mgmtSshCidrs = await managementCidrs();
+  } catch (e) {
+    if (!isManagementVlanError(e)) throw e;
+    return res.status(409).json({ error: 'management_vlan_invalid', message: `${(e as Error).message} No host was changed.` });
+  }
 
   for (const host of hostRes.rows) {
     if (!host.mgmt_ip) {
@@ -652,6 +684,8 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
 
     try {
       cred = await getSshCredentialForHost(host.id);
+      // A host set to `auto` gets its backend detected (and stored) first; a session must not guess it (G-14).
+      await resolveSessionBackend(host, cred);
       const auditHost = buildAuditHost(host, cred);
 
       // Start audit session (backup rules, configure logging)
@@ -685,7 +719,8 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
       });
 
       policyFilePath = path.join(os.tmpdir(), `audit_policy_${host.id}_${Date.now()}.${compiled.backend === 'nftables' ? 'nft' : 'iptables'}`);
-      const deployResult = await deployLogOnlyPolicy(auditHost, compiled.text, policyFilePath);
+      // iptables: the ip6tables fragment is deployed too, so IPv6 is captured (D-11)
+      const deployResult = await deployLogOnlyPolicy(auditHost, compiled.text, policyFilePath, { ip6PolicyText: compiled.ip6tablesRules });
       if (!deployResult.success) {
         throw new Error(`Failed to deploy log-only policy: ${(deployResult.stderr || '').trim()}`);
       }
@@ -749,6 +784,15 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
     });
   }
 
+  const started = results.filter((r) => r.status === 'RUNNING');
+  notifySessionStarted({
+    kind: 'learning',
+    hosts: started.map((r) => r.hostname ?? r.hostId),
+    durationMinutes,
+    startedBy: req.auth!.username ?? null,
+    sessionIds: started.map((r) => r.sessionId!).filter(Boolean)
+  });
+
   const failed = results.filter((r) => r.status !== 'RUNNING').length;
   res.status(failed === 0 ? 201 : 207).json({
     sessions,
@@ -757,31 +801,56 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
   });
 });
 
-// List all audit sessions
+const SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// List audit sessions. Paginated (?limit= default 50, max 200, &offset=; optional ?hostId=); log_data holds only a summary here (counts,
+// errors, warnings): never the collected entries/flows (G-01). Logs: GET /audit/sessions/:id(/logs), paged.
 troubleshootRouter.get('/audit/sessions', async (req, res) => {
-  const { rows } = await pool.query(
-    `SELECT fas.*, h.hostname, h.mgmt_ip
-     FROM firewall_audit_sessions fas
-     JOIN hosts h ON h.id = fas.host_id
-     ORDER BY fas.created_at DESC
-     LIMIT 100`
-  );
-  res.json({ sessions: rows });
+  const limit = z.coerce.number().int().min(1).max(200).catch(50).parse(req.query.limit ?? 50);
+  const offset = z.coerce.number().int().min(0).max(1_000_000).catch(0).parse(req.query.offset ?? 0);
+  const hostId = req.query.hostId ? String(req.query.hostId) : null;
+  if (hostId && !SESSION_UUID.test(hostId)) return res.status(400).json({ error: 'invalid_host_id' });
+  const where = hostId ? 'WHERE fas.host_id = $3' : '';
+  const [{ rows }, countRes] = await Promise.all([
+    pool.query(
+      `SELECT fas.id, fas.host_id, fas.status, fas.duration_minutes, fas.started_at, fas.scheduled_restore_at,
+              fas.restored_at, fas.backup_path, fas.log_file_path, fas.created_by, fas.created_at,
+              ${sessionLogSummarySql('fas.log_data')} AS log_data,
+              fas.log_data->'restore'->>'lastError' AS restore_error,
+              h.hostname, h.mgmt_ip
+         FROM firewall_audit_sessions fas
+         JOIN hosts h ON h.id = fas.host_id
+        ${where}
+        ORDER BY fas.created_at DESC, fas.id
+        LIMIT $1 OFFSET $2`,
+      hostId ? [limit + 1, offset, hostId] : [limit + 1, offset]
+    ),
+    pool.query(`SELECT count(*)::int AS n FROM firewall_audit_sessions fas ${hostId ? 'WHERE fas.host_id = $1' : ''}`, hostId ? [hostId] : []),
+  ]);
+  res.json({ sessions: rows.slice(0, limit), total: countRes.rows[0]?.n ?? 0, limit, offset, hasMore: rows.length > limit });
 });
 
-// Get audit session details
+// Get audit session details. log_data is paged: ?entryOffset=&entryLimit= (default 100, max 1000) and
+// ?flowOffset=&flowLimit= (default 1000, max 5000); entryCount / flowCount give the totals.
 troubleshootRouter.get('/audit/sessions/:id', async (req, res) => {
+  if (!SESSION_UUID.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
+  const page = sessionLogPage(req.query as Record<string, unknown>);
   const { rows } = await pool.query(
-    `SELECT fas.*, h.hostname, h.mgmt_ip, h.firewall_backend
-     FROM firewall_audit_sessions fas
-     JOIN hosts h ON h.id = fas.host_id
-     WHERE fas.id = $1`,
-    [req.params.id]
+    `SELECT fas.id, fas.host_id, fas.status, fas.duration_minutes, fas.started_at, fas.scheduled_restore_at,
+            fas.restored_at, fas.backup_path, fas.log_file_path, fas.created_by, fas.created_at,
+            fas.log_data->'restore'->>'lastError' AS restore_error,
+            ${sessionLogPageSql('fas.log_data', 'log', 2)},
+            h.hostname, h.mgmt_ip, h.firewall_backend
+       FROM firewall_audit_sessions fas
+       JOIN hosts h ON h.id = fas.host_id
+      WHERE fas.id = $1`,
+    [req.params.id, page.entryOffset, page.entryLimit, page.flowOffset, page.flowLimit]
   );
   if (!rows[0]) {
     return res.status(404).json({ error: 'not_found' });
   }
-  res.json({ session: rows[0] });
+  const { log_meta: _m, log_entries: _e, log_flows: _f, ...session } = rows[0];
+  res.json({ session: { ...session, log_data: pagedSessionLog(rows[0], 'log', page) } });
 });
 
 // Manually trigger restore
@@ -796,7 +865,9 @@ troubleshootRouter.post('/audit/sessions/:id/restore', requireRole('operator', '
     entityType: 'firewall_audit_session',
     entityId: req.params.id,
     ipAddress: req.ip,
-    metadata: outcome.success ? { entryCount: outcome.entryCount } : { error: outcome.error }
+    metadata: outcome.success
+      ? { entryCount: outcome.entryCount, restoreSkipped: !!outcome.restoreSkipped, ...(outcome.logWarning ? { logWarning: outcome.logWarning } : {}) }
+      : { error: outcome.error, attempts: outcome.attempts }
   });
   if (!outcome.success) {
     return res.status(502).json({
@@ -806,19 +877,32 @@ troubleshootRouter.post('/audit/sessions/:id/restore', requireRole('operator', '
       nextAttemptAt: outcome.nextAttemptAt
     });
   }
-  res.json({ success: true, flows: outcome.flows, entryCount: outcome.entryCount });
+  res.json({
+    success: true,
+    // The 200 busiest flows; all of them: GET /audit/sessions/:id/logs
+    flows: outcome.flows.slice(0, 200),
+    flowCount: outcome.flows.length,
+    entryCount: outcome.entryCount,
+    restoreSkipped: !!outcome.restoreSkipped,
+    logWarning: outcome.logWarning ?? null,
+    message: outcome.restoreSkipped
+      ? 'Restore skipped: a deployment succeeded on this host after the session started and replaced the learning rules; the original rules were not put back over it.'
+      : 'Original rules restored.'
+  });
 });
 
-// Get parsed log data
+// Get parsed log data (paged like the detail endpoint).
 troubleshootRouter.get('/audit/sessions/:id/logs', async (req, res) => {
+  if (!SESSION_UUID.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
+  const page = sessionLogPage(req.query as Record<string, unknown>);
   const { rows } = await pool.query(
-    `SELECT log_data FROM firewall_audit_sessions WHERE id = $1`,
-    [req.params.id]
+    `SELECT ${sessionLogPageSql('fas.log_data', 'log', 2)} FROM firewall_audit_sessions fas WHERE fas.id = $1`,
+    [req.params.id, page.entryOffset, page.entryLimit, page.flowOffset, page.flowLimit]
   );
   if (!rows[0]) {
     return res.status(404).json({ error: 'not_found' });
   }
-  res.json({ logData: rows[0].log_data });
+  res.json({ logData: pagedSessionLog(rows[0], 'log', page) });
 });
 
 // Cancel running session
@@ -833,7 +917,7 @@ troubleshootRouter.post('/audit/sessions/:id/cancel', requireRole('operator', 'a
     entityType: 'firewall_audit_session',
     entityId: req.params.id,
     ipAddress: req.ip,
-    metadata: outcome.success ? {} : { error: outcome.error }
+    metadata: outcome.success ? { restoreSkipped: !!outcome.restoreSkipped } : { error: outcome.error, attempts: outcome.attempts }
   });
   if (!outcome.success) {
     return res.status(502).json({
@@ -843,5 +927,5 @@ troubleshootRouter.post('/audit/sessions/:id/cancel', requireRole('operator', 'a
       nextAttemptAt: outcome.nextAttemptAt
     });
   }
-  res.json({ success: true });
+  res.json({ success: true, restoreSkipped: !!outcome.restoreSkipped });
 });

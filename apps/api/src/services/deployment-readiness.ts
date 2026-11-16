@@ -63,7 +63,8 @@ async function checkOne(host: HostRow): Promise<{ blocked?: string[]; notes?: st
 
 /**
  * The readiness check is compulsory before a host's first policy: it runs for this deployment's hosts that are about
- * to be deployed and have never had a successful deployment. Hosts already managed by Segmentra are not checked again.
+ * to be deployed (enabled, PENDING) and have never had a successful deployment. Hosts already managed by Segmentra are
+ * not checked again.
  */
 export async function checkFirstDeploymentReadiness(deploymentId: string): Promise<DeploymentReadiness> {
   const { rows } = await pool.query<HostRow>(
@@ -71,6 +72,7 @@ export async function checkFirstDeploymentReadiness(deploymentId: string): Promi
      FROM deployment_hosts dh
      JOIN hosts h ON h.id = dh.host_id
      WHERE dh.deployment_id = $1 AND dh.status = 'PENDING'
+       AND h.enabled = true -- disabled hosts are SKIPPED at run time, so they must not block the start
        AND NOT EXISTS (SELECT 1 FROM deployment_hosts done WHERE done.host_id = h.id AND done.status = 'SUCCEEDED')
      ORDER BY h.hostname`,
     [deploymentId]

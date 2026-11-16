@@ -122,6 +122,7 @@ Options for `install.sh` and `install.ps1`:
 
 - `--yes` (`-y`) accepts every offer. Without it, and without a terminal to ask on, the installer declines and stops if something required is still missing.
 - `--check` only prints the report and changes nothing. It exits with 0 if everything required is in place and 1 otherwise.
+- Without `--production`, an install is a **development** install (default `admin` / `admin123`, no `.env` secrets); the installer says so when it starts.
 
 If Node.js comes from a version manager such as `nvm`, an install can't replace the version your shell uses. The installer then stops and asks you to switch to Node.js 20 or newer yourself.
 
@@ -172,7 +173,7 @@ Be aware that the database then keeps its development password, the `admin` user
 - **Development:** `admin` / `admin123` (created by the seed when `SEGMENTRA_ADMIN_PASSWORD` is not set; change it after first login)
 - **Production:** `admin` / the `SEGMENTRA_ADMIN_PASSWORD` value (min. 12 characters). `./install.sh --production` generates one into `.env` and prints it. With `NODE_ENV=production` the seed never creates the `admin123` default; use `SEGMENTRA_BOOTSTRAP_TOKEN` instead if you only use LDAP.
 
-The seed runs on every API container start, but it creates `admin` only on a **fresh database** (the `users` table is empty). Once any user exists it logs `Initial admin bootstrap skipped` and ignores `SEGMENTRA_ADMIN_PASSWORD`, so deleting or renaming `admin` (a common hardening step, after creating your own admin account) is permanent and a restart never brings it back with the password kept in `.env`. You can remove `SEGMENTRA_ADMIN_PASSWORD` from `.env` after the first start. To recover from losing every admin account, use `SEGMENTRA_BOOTSTRAP_TOKEN` with `POST /api/admin/bootstrap`.
+The seed runs on every API container start, but it creates `admin` only on a **fresh database** (the `users` table is empty). Once any user exists it logs `Initial admin bootstrap skipped` and ignores `SEGMENTRA_ADMIN_PASSWORD`, so deleting or renaming `admin` (a common hardening step, after creating your own admin account) is permanent and a restart never brings it back with the password kept in `.env`. You can remove `SEGMENTRA_ADMIN_PASSWORD` from `.env` after the first start. To recover when no **active local** admin is left (for example the only local admin's password is lost, or every local admin was deactivated), set `SEGMENTRA_BOOTSTRAP_TOKEN`, restart, and call `POST /api/admin/bootstrap` with a username that does not exist yet (an existing name, including the lost `admin`, gives `409 username_taken`). While an active local admin exists the endpoint answers `409`. Remove the token afterwards.
 
 The dev scripts (`start.sh`, `run.sh`, `run.ps1`, `start.bat`) generate a random JWT secret once into the untracked file `.dev-jwt-secret` when `JWT_SECRET` is not set. They also install/refresh dependencies when `package-lock.json` or a `package.json` changed, then migrate, seed and build before starting.
 
@@ -222,6 +223,8 @@ $env:DATABASE_URL = "postgres://segmentra:segmentra@127.0.0.1:15432/segmentra"
 npm run db:migrate
 ```
 
+Some migrations only create a unique index when the existing data has no duplicates (for example case-insensitive user, host, tag, credential and policy set names). Otherwise they print a `WARNING` listing the duplicates and continue; `npm run db:migrate` also prints a banner when the indexes of migration 042 are missing. Rename the duplicates and run the migrations again to create the indexes. See [upgrade notes](upgrade-notes.md).
+
 ### Step 5: Seed Default Data
 
 ```bash
@@ -231,7 +234,7 @@ npm run db:seed
 This creates:
 - The four RBAC roles (viewer, operator, approver, admin)
 - The protected system tags (`iot-gateway`, `bastion`)
-- An `admin` user (if missing) with the password from `SEGMENTRA_ADMIN_PASSWORD`, or **admin / admin123** in development when it is unset (a warning is printed). With `NODE_ENV=production` and no `SEGMENTRA_ADMIN_PASSWORD`, no admin user is created.
+- An `admin` user, only on a fresh database (the `users` table is empty), with the password from `SEGMENTRA_ADMIN_PASSWORD`, or **admin / admin123** in development when it is unset (a warning is printed). With `NODE_ENV=production` and no `SEGMENTRA_ADMIN_PASSWORD`, no admin user is created.
 
 Migrations are plain `.sql` files in `packages/db/migrations`; `npm run db:migrate` runs `packages/db/scripts/migrate.js`, which also cleans up duplicate `pgmigrations` rows left by older releases (that shipped a `.js` wrapper next to every `.sql` file).
 
@@ -357,7 +360,7 @@ DOCKER_GID=
 > **Security notes**
 > - PostgreSQL and the API are published on `127.0.0.1` only. Browsers reach the API through the nginx container (`/api/` proxy). If you set `API_BIND=0.0.0.0`, review `TRUST_PROXY` (compose sets `1`, which trusts one proxy hop).
 > - **Docker socket:** `segmentra-app` mounts `/var/run/docker.sock` because the Ansible executor runs `docker exec segmentra-ansible-runner ansible-playbook ...`. Access to the Docker socket is **equivalent to root on the Docker host**. The SSH Direct executor does not need it — if you only use SSH Direct, remove the socket mount and the `group_add` entry from `docker-compose.yml`.
-> - JWT tokens are valid for 12 hours. Role changes take effect on the next request (roles are re-read from the database). Deactivating a user blocks their tokens only while the account stays deactivated: reactivating it within 12 hours makes unexpired tokens valid again. Changing or resetting a password does not end sessions that are already open.
+> - JWT tokens of local users are valid for 12 hours, those of LDAP users for `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` (default 60). Role changes take effect on the next request (roles are re-read from the database). Deactivating a user, changing or resetting a password and logging out end **all** sessions of that user (reactivating the account does not make old tokens valid again).
 
 ### Step 2: Build and Start
 
@@ -365,7 +368,9 @@ DOCKER_GID=
 docker compose up -d --build
 ```
 
-This builds the images and starts the services. The API waits for the database healthcheck, and its entrypoint validates `JWT_SECRET` / `SEGMENTRA_KEK_B64`, runs the database migrations and the seed (roles, system tags, initial admin) on **every start**, then launches the API. Set `SEGMENTRA_SKIP_MIGRATIONS=1` on `segmentra-app` to skip this.
+This builds the images and starts the services. The API waits for the database healthcheck, and its entrypoint builds a URL-encoded `DATABASE_URL` from `SEGMENTRA_DB_HOST`/`PORT`/`USER`/`PASSWORD`/`NAME` (set by `docker-compose.yml` from `POSTGRES_PASSWORD`, `DB_USER`, `DB_NAME`; an explicit `DATABASE_URL` wins), validates `JWT_SECRET` / `SEGMENTRA_KEK_B64`, runs the database migrations and the seed (roles, system tags, initial admin) on **every start**, then launches the API. Set `SEGMENTRA_SKIP_MIGRATIONS=1` on `segmentra-app` to skip this. In production, when no user exists after the seed (no `SEGMENTRA_ADMIN_PASSWORD`) and `SEGMENTRA_BOOTSTRAP_TOKEN` is not set, the entrypoint stops with a `FATAL` message instead of starting an API nobody can log in to.
+
+`segmentra-app` has a healthcheck on `/api/health` (which also checks the database; `503` when it is unreachable) and `segmentra-web` one on `/`. All services log through Docker's `json-file` driver with rotation (10 MB × 5 files). `segmentra-app` gets `stop_grace_period: 20s` so a running deployment can record its hosts on `docker compose stop`.
 
 Check progress with:
 
@@ -406,9 +411,9 @@ The dataset includes demo users with a well-known password, so only load it into
 
 | Image (compose service) | Dockerfile | Build context | What it contains |
 |---|---|---|---|
-| `segmentra-app` | `infra/app/Dockerfile` | repository root | Multi-stage: builds the TypeScript workspaces (shared, compiler, executor, api), then a slim non-root runtime (`node` user) with production dependencies, the DB migrations and seed, `ssh`/`scp`/`sshpass` for the SSH executor and the Docker CLI for the Ansible executor. The entrypoint checks secrets, runs migrations and the seed, then starts the API. Build arg `NODE_IMAGE` (default `node:20-bookworm-slim`). |
+| `segmentra-app` | `infra/app/Dockerfile` | repository root | Multi-stage: builds the TypeScript workspaces (shared, compiler, executor, api), then a slim non-root runtime (`node` user) with production dependencies, the DB migrations and seed, `ssh`/`scp`/`sshpass` for the SSH executor and the Docker CLI for the Ansible executor. The entrypoint checks secrets, runs migrations and the seed, then starts the API. Build arg `NODE_IMAGE` (default `node:22.23.5-trixie-slim`); the Docker CLI comes from `docker:28.5.2-cli`. The web image builds on the same Node image and serves with `nginx:1.30.6-alpine`; the database is `postgres:16.16`. |
 | `segmentra-web` | `infra/web/Dockerfile` | repository root | Builds the React UI with Vite (API base URL `/api`) and serves it with nginx, which also proxies `/api/` to `segmentra-app`. |
-| `segmentra-ansible-runner` | `infra/ansible-runner/Dockerfile` | `infra/ansible-runner` | Python + Ansible, `openssh-client` and `sshpass`, the `apply-firewall.yml` playbook and its helper scripts. Host keys are trusted on first use and kept on a volume. |
+| `segmentra-ansible-runner` | `infra/ansible-runner/Dockerfile` | `infra/ansible-runner` | `python:3.12.16-slim-trixie` + `ansible-core` 2.21.6 (managed hosts need Python 3.9 or later for this executor; use SSH Direct for older hosts such as RHEL/CentOS 8 platform-python 3.6 or Ubuntu 20.04), `openssh-client` and `sshpass`, the `apply-firewall.yml` playbook and its helper scripts. Host keys are trusted on first use and kept on a volume. |
 
 `.dockerignore` keeps `node_modules`, build output, `.env`, keys and local data out of the build context, so secrets are never baked into an image.
 
@@ -443,7 +448,9 @@ docker compose logs -f segmentra-app
 
 - **Database migrations run automatically** when `segmentra-app` starts. New tables and columns are created; existing data is kept. Back up the database first (see [Database Backup](#database-backup)).
 - Volumes (database, deployment bundles, SSH known_hosts) and `.env` are kept across rebuilds. **Don't regenerate `.env`**: a new `SEGMENTRA_KEK_B64` would make stored SSH and LDAP secrets unreadable.
-- Managed hosts are not changed by an upgrade. New firewall behaviour (for example chain-based iptables rules) applies to a host the next time a policy is deployed to it.
+- Managed hosts are not changed by an upgrade. New firewall behaviour (for example chain-based iptables rules) applies to a host the next time a policy is deployed to it; until then the drift check and the rendered rules can differ from what the host runs.
+- `docker compose up -d --build` recreates `segmentra-app`, which interrupts deployments and sessions in progress: hosts still running are recorded as "outcome unknown" and can be retried. Upgrade when nothing is deploying.
+- Read the [upgrade notes](upgrade-notes.md) for the release you install: they list migration warnings, compiled-rule changes and new defaults.
 
 ---
 
@@ -510,14 +517,36 @@ docker compose up -d        # production: the API re-runs migrations + seed on s
 | `BUNDLES_DIR` | No | `./data/bundles` | Directory for deployment bundles (`/bundles` in Docker, shared with the Ansible runner) |
 | `ANSIBLE_RUNNER_CONTAINER` | No | `segmentra-ansible-runner` | Container used with `docker exec` by the Ansible executor |
 | `CORS_ORIGIN` | No | Same-origin only in production; allow all in development | Comma-separated HTTP(S) browser origins without paths or wildcards; set for cross-origin UI access |
-| `TRUST_PROXY` | No | — | Express `trust proxy` setting (`1`, `loopback`, CIDR, `true`) when behind a reverse proxy, so client IPs are correct for login rate limiting and audit. docker-compose sets `1` (nginx) |
+| `TRUST_PROXY` | No | — | Express `trust proxy` setting when behind a reverse proxy, so client IPs are correct for login rate limiting and audit: the number of proxy hops (`1` for the bundled nginx, one more per extra proxy) or the proxies' addresses (`loopback`, a CIDR). Do not use `true`: it trusts any `X-Forwarded-For` value, so clients can choose their address and bypass the rate limits (a warning is logged at startup). docker-compose sets `1` (nginx) |
 | `SEGMENTRA_KNOWN_HOSTS` | No | `~/.ssh/known_hosts` | known_hosts file for SSH connections (SSH executor, readiness checks, firewall learning). New hosts are trusted on first use (`StrictHostKeyChecking=accept-new`); a changed host key is rejected |
-| `SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS` | No | `false` | `true` allows notification webhooks to loopback, link-local and cloud-metadata addresses (blocked by default; RFC1918 ranges are always allowed) |
-| `SEGMENTRA_BOOTSTRAP_TOKEN` | No | — | Enables one-time `POST /api/admin/bootstrap` while no users exist; requires `token`, optional `username`, and `password` (12+ characters, at most 72 UTF-8 bytes) |
+| `SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS` | No | `false` | `true` allows notification webhooks to loopback, link-local and cloud-metadata addresses (blocked by default; RFC1918 ranges are always allowed). The same check applies to SIEM destinations. The development start scripts (`start.sh dev`, `run.sh`, `start.bat dev`, `run.ps1`) set it to `true` when it is unset and `NODE_ENV` is not `production`, so the demo lab's local syslog collector works; production installs never set it |
+| `SEGMENTRA_BOOTSTRAP_TOKEN` | No | — | Enables `POST /api/admin/bootstrap` while no active local admin exists; requires `token`, optional `username` (not already taken), and `password` (password policy below) |
 | `SEGMENTRA_ADMIN_PASSWORD` | Prod: yes | `admin123` (dev only) | Password for the initial `admin` user created by the seed (min. 12 chars in production) |
 | `SEGMENTRA_SSH_COMMAND_TIMEOUT_MS` | No | `300000` | Per-command SSH timeout |
 | `SEGMENTRA_ASKPASS_DIR` | No | OS temp dir | Directory for the short-lived `SSH_ASKPASS` helper used with passphrase-protected keys (the helper never contains a secret) |
 | `SEGMENTRA_SKIP_MIGRATIONS` | No | `0` | Docker only: `1` skips migrations + seed in the API entrypoint |
+| `SEGMENTRA_DB_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_NAME` | No | — | Docker only: the entrypoint builds a URL-encoded `DATABASE_URL` from them when `DATABASE_URL` is unset (set by `docker-compose.yml`) |
+| `HOST` | No | loopback outside production | Listen address of the API. Default: `127.0.0.1` and `::1` outside production; all interfaces with `NODE_ENV=production` or inside a container |
+| `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` | No | `60` | Session lifetime of LDAP users (5–720); local users keep 12 hours |
+| `SEGMENTRA_DB_POOL_MAX` | No | `20` | Maximum connections of the API's query pool |
+| `SEGMENTRA_DB_CONNECTION_TIMEOUT_MS` | No | `30000` | How long a request waits for a pool connection |
+| `SEGMENTRA_HOST_LOCK_TIMEOUT_MS` | No | `1800000` | How long an operation waits for a host that another deployment or session holds |
+| `SEGMENTRA_HOST_LOCK_POOL_MAX` | No | `20` | Connections reserved for host locks |
+| `SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS` | No | at least 60 min | When a host that reports nothing is marked timed out (default derived from the SSH and Ansible timeouts) |
+| `SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES` | No | `60` | A scheduled deployment that would start later than this after its time fails with an audit event and a notification (`0` = no limit) |
+| `SEGMENTRA_SHUTDOWN_GRACE_MS` | No | `5000` | On SIGTERM/SIGINT, how long running deployment hosts may finish before they are recorded as interrupted |
+| `SEGMENTRA_INSTANCE_LOCK_RETRY_MS` | No | `30000` | How often a second API process retries to become the primary instance |
+| `SEGMENTRA_INSTANCE_LOCK_RECONNECT_MS` | No | `5000` | How soon the primary reconnects its lock connection after losing it |
+| `SEGMENTRA_SSH_MAX_OUTPUT_BYTES` | No | 32 MiB | Per-stream cap on the output of one SSH command; a live ruleset larger than this cannot be hashed |
+| `SEGMENTRA_SESSION_LOG_MAX_BYTES` | No | 50 MB | Bytes of a learning / policy-test log that are downloaded and parsed (the rest is marked truncated) |
+| `SEGMENTRA_SESSION_MAX_FLOWS` | No | `20000` | Distinct flows kept per session |
+| `SEGMENTRA_SESSION_MAX_ENTRIES` | No | `500` | Parsed log entries kept per session as a sample |
+| `SEGMENTRA_LEARNING_MAX_HOSTS` | No | `50` | Hosts one Firewall Learning start may put into log-only mode |
+| `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` | No | `180` | Daily deletion of older `notification_log`, `integration_events` and `security_audit_results` rows (the newest scan is kept) |
+
+**Password policy** (admin create and reset, change-password, bootstrap, and the seed's `SEGMENTRA_ADMIN_PASSWORD`): at least 12 characters with `NODE_ENV=production`, 8 otherwise, at most 72 bytes; a new password must differ from the current one. Every user can change their own password in the UI (sidebar → *Change password*); 5 wrong current passwords within 15 minutes are answered with `429`. New local usernames may contain ASCII letters, digits and `. _ @ -`.
+
+**Single API instance.** Run one `segmentra-app` per database. A second API process does not break the first: it serves requests, logs a warning and runs no background jobs, recovery or SIEM forwarding until the first one stops (it takes over within `SEGMENTRA_INSTANCE_LOCK_RETRY_MS`).
 
 docker-compose also reads `POSTGRES_PASSWORD` (or legacy `DB_PASSWORD`), `DB_USER`, `DB_NAME`, `DB_PORT`, `API_PORT`, `API_BIND`, `WEB_PORT`, `WEB_BIND`, `COMPOSE_FILE` (hardened mode) and `DOCKER_GID` (group owning `/var/run/docker.sock`).
 
@@ -529,7 +558,7 @@ Segmentra supports two executors for deploying firewall rules to hosts:
 
 | Executor | Setup | Best For |
 |----------|-------|----------|
-| **Ansible** (default) | Requires `segmentra-ansible-runner` container | Production — parallel execution, better rollback |
+| **Ansible** (default) | Requires `segmentra-ansible-runner` container; managed hosts need Python 3.9+ | Production — parallel execution; rollback on failure and lockout auto-revert |
 | **SSH Direct** | No extra dependencies | Hardened installs (no Docker socket); lockout auto-revert and canary/progressive rollouts |
 
 Switch in: **Admin → Deployment Executor**. With the hardened override (`docker-compose.hardened.yml`) the Ansible runner is not started, so select **SSH Direct** before the first deployment. See the [executor comparison in the user guide](guide.md#quick-reference-deployment-executor-comparison).
@@ -545,7 +574,7 @@ Configure in: **Admin → SSH Credentials**
 - Use a **sudo-capable account** (not root). Nothing is installed on the hosts (agentless).
 - Authentication: a private key (optionally passphrase-protected; the passphrase is checked when you save) or a password
 - **Privilege escalation:** *sudo without password*, *sudo with the login password* (password credentials) or *sudo with a separate password*. The account needs **full sudo rights** (e.g. `segmentra ALL=(ALL) ALL`, or `NOPASSWD: ALL` for passwordless): Segmentra runs its scripts as `sudo sh -c '…'`, so a sudoers entry limited to `nft`/`iptables` makes deployments fail. `Defaults requiretty` must not apply to the account.
-- The SSH client in the API image must be OpenSSH 8.4 or newer for passphrase-protected keys (the bundled Debian bookworm image has 9.2)
+- The SSH client in the API image must be OpenSSH 8.4 or newer for passphrase-protected keys (the bundled Debian trixie image ships a newer one)
 - **Applies to:** all hosts (global), hosts with a tag, hosts in a VLAN, one host, or *not assigned* (only used by discovery or when assigned to a host explicitly). Each host uses its explicitly assigned credential, else a host-, tag-, VLAN- and finally the global credential (highest priority, then newest, within a level); **Inventory → Hosts** shows which one each host uses. See the [user guide](guide.md#step-4-add-ssh-credentials)
 - Keys, passphrases and passwords are encrypted at rest with AES-256-GCM (see [security.md](security.md))
 
@@ -580,7 +609,7 @@ The full guide, including what is already hardened and the remaining gaps, is in
 - **PostgreSQL port** — published on `127.0.0.1:15432` only; remove the `ports` mapping entirely if you never need host access
 - **Docker socket mount** — `/var/run/docker.sock` is root-equivalent and only required for the Ansible executor; if using SSH Direct only, remove the mount and `group_add`. Treat the API container as high-trust when the socket is mounted.
 - **SSH host key verification** — trust-on-first-use (`StrictHostKeyChecking=accept-new`) for both the SSH executor (known_hosts at `SEGMENTRA_KNOWN_HOSTS`, persisted in the `segmentra_ssh_known_hosts` volume) and the Ansible runner (`segmentra_ansible_ssh` volume). A host whose key changes is rejected; remove its old entry from known_hosts after a legitimate re-key.
-- **JWT token lifetime** — tokens are valid for 12 hours. Role changes take effect on the next request. Deactivating a user blocks their tokens only while the account stays deactivated (reactivating it within 12 hours makes unexpired tokens valid again). Changing or resetting a password does not end existing sessions, so keep a compromised account deactivated for at least 12 hours. The expiry is set in `apps/api/src/services/jwt.ts`.
+- **JWT token lifetime** — tokens of local users are valid for 12 hours, those of LDAP users for `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` (default 60). Role changes take effect on the next request. Deactivating a user, changing or resetting a password and logging out end all sessions of that user; reactivating the account does not make old tokens valid again. The lifetimes are set in `apps/api/src/services/jwt.ts`.
 - **TLS** — `segmentra-web` serves plain HTTP on port 80 of all interfaces (`0.0.0.0`). Over plain HTTP the login password and every API request's JWT (`Authorization: Bearer ...`) cross the network unencrypted, so in production terminate TLS in front of it, see [TLS / reverse proxy](#tls--reverse-proxy) below
 - **Back up** the PostgreSQL volume (`segmentra_pgdata`) regularly
 
@@ -614,7 +643,7 @@ Segmentra does not terminate TLS itself. Put a reverse proxy (nginx, Caddy, HAPr
    ```
 3. Set `CORS_ORIGIN=https://segmentra.example.com`. With two proxies in front of the API (yours + the bundled nginx) set `TRUST_PROXY=2` so login rate limiting and the audit log see the real client IP.
 
-Send HSTS from the TLS proxy only (the bundled nginx speaks HTTP and does not send it). The bundled nginx already sends a Content-Security-Policy (scripts only from the UI's origin, no framing), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on every response, including errors (`infra/web/security-headers.conf`). It resolves `segmentra-app` through Docker's DNS at request time, so recreating the API container does not require restarting `segmentra-web`.
+Send HSTS from the TLS proxy only (the bundled nginx speaks HTTP and does not send it). The bundled nginx already sends a Content-Security-Policy (scripts only from the UI's origin, no framing), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on the UI's responses, including errors (`infra/web/security-headers.conf`); `/api/` responses carry no SPA CSP (HTML reports served by the API set their own). It resolves `segmentra-app` through Docker's DNS at request time, so recreating the API container does not require restarting `segmentra-web`.
 
 ---
 

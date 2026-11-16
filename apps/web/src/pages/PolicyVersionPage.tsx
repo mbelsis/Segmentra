@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 
-import { api, errorMessage } from '../lib/api';
+import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
 import { servicesForRule, type CatalogProtocol } from '../lib/iot-services';
 
@@ -92,7 +92,8 @@ export function PolicyVersionPage() {
   }
 
   function resetForm() {
-    setFormOrderIndex(rules.length);
+    // Every rule of a version needs its own order index (the API refuses duplicates): default to after the last rule.
+    setFormOrderIndex(rules.length ? Math.max(...rules.map((r: any) => Number(r.order_index) || 0)) + 1 : 0);
     setFormDirection('IN');
     setFormAction('ALLOW');
     setFormProtocol('tcp');
@@ -162,6 +163,13 @@ export function PolicyVersionPage() {
       resetForm();
       loadData();
     } catch (e: any) {
+      if (isApiError(e) && e.code === 'duplicate_order_index') {
+        const used = new Set(rules.filter((r: any) => r.id !== editingRule).map((r: any) => Number(r.order_index)));
+        let free = formOrderIndex + 1;
+        while (used.has(free)) free++;
+        setError(`Order index ${formOrderIndex} is already used by another rule of this version. Each rule needs its own order index (it decides which rule matches first); for example ${free} is free.`);
+        return;
+      }
       setError(errorMessage(e));
     }
   }

@@ -21,7 +21,8 @@ export interface ParsedLogEntry {
   loopback?: boolean;
   inInterface?: string;
   outInterface?: string;
-  rawLine: string;
+  /** Which log prefix the line carried: FW-AUDIT = log-only session, SEGMENTRA = enforced rule with logging on. */
+  logPrefix: 'FW-AUDIT' | 'SEGMENTRA';
 }
 
 export interface CommunicationFlow {
@@ -91,7 +92,8 @@ export function parseLogTimestamp(ts: string, now: Date = new Date()): number | 
 }
 
 /**
- * Parse firewall log file and extract communication flows
+ * Parse firewall log text into entries. For small inputs only (a few hundred lines read from a host); session logs go
+ * through aggregateFirewallLogFile, which never holds the whole file or every entry in memory.
  */
 export function parseFirewallLogs(logContent: string): ParsedLogEntry[] {
   const lines = logContent.split('\n').filter(line => line.trim().length > 0);
@@ -127,27 +129,43 @@ function lastMatch(text: string, re: RegExp): RegExpExecArray | null {
 }
 
 /**
- * Parse a single log line.
+ * Parse a single log line. Only kernel netfilter lines are accepted (G-06): anything a local user or a service can
+ * write to syslog with the marker text must not become a flow (and from there a recommendation).
  *
  * Kernel netfilter log lines (both nftables `log prefix` and iptables `-j LOG`) look like:
- *   ... FW-AUDIT: ALLOW <comment>: IN=eth0 OUT= MAC=... SRC=1.2.3.4 DST=5.6.7.8 ... PROTO=TCP SPT=5555 DPT=22 ...
+ *   ... kernel: [123.4] FW-AUDIT: ALLOW <comment>: IN=eth0 OUT= MAC=... SRC=1.2.3.4 DST=5.6.7.8 ... PROTO=TCP SPT=5555 DPT=22 ...
  * The compiler's prefixes are "FW-AUDIT: <ALLOW|DENY> <comment>: " for policy rules and
  * "FW-AUDIT: ALLOW: <loopback|established|mgmt_ssh|catch-all>: " for baseline/catch-all rules.
- * Direction comes from the kernel IN=/OUT= fields (never from the free-text comment):
+ * Required: the text before the prefix is a timestamp, optionally followed by "<host> kernel:" (rsyslog, kern.log,
+ * journalctl -k) and a "[uptime]" stamp (dmesg output converted by the executor has only the timestamp); the kernel's
+ * own IN= OUT= and SRC= DST= fields follow the prefix. Direction comes from IN=/OUT= (never from the comment):
  * IN set + OUT empty → inbound, IN empty + OUT set → outbound, both set → forwarded.
  */
+const TIMESTAMP_RE = /^(\w+\s+\d+\s+\d+:\d+:\d+)|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/;
+
+/** True when the text in front of the log prefix is what the kernel log sources put there (see parseLogLine). */
+export function isKernelLogPreamble(pre: string): boolean {
+  let rest = pre.replace(TIMESTAMP_RE, '').replace(/\[\s*\d+(?:\.\d+)?\]/g, ' ').trim();
+  if (rest === '') return true;
+  // "<hostname> kernel:" (rsyslog / kern.log / journalctl short-iso) or a bare "kernel:".
+  rest = rest.replace(/\s+/g, ' ');
+  return /^(?:\S+ )?kernel:$/.test(rest);
+}
+
 function parseLogLine(line: string): ParsedLogEntry | null {
   // FW-AUDIT: log-only sessions. SEGMENTRA: enforced rules with logging on.
   const prefixIdx = line.search(/FW-AUDIT|SEGMENTRA:/);
   if (prefixIdx < 0) return null;
+  if (!isKernelLogPreamble(line.slice(0, prefixIdx))) return null;
 
   // Extract timestamp (format varies by system). Keep the zone offset of RFC 3339 stamps
   // (rsyslog high-precision, journalctl short-iso) so the UI shows the correct local time.
-  const timestampMatch = line.match(/^(\w+\s+\d+\s+\d+:\d+:\d+)|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/);
+  const timestampMatch = line.match(TIMESTAMP_RE);
   const timestamp = timestampMatch ? timestampMatch[0] : new Date().toISOString();
 
   // Prefix: "FW-AUDIT: ALLOW: established: " or "FW-AUDIT: DENY my comment: "
   const afterPrefix = line.slice(prefixIdx);
+  const logPrefix: ParsedLogEntry['logPrefix'] = afterPrefix.startsWith('FW-AUDIT') ? 'FW-AUDIT' : 'SEGMENTRA';
   let action = 'ALLOW';
   let ruleLabel: string | undefined;
   const prefixMatch = afterPrefix.match(/^(?:FW-AUDIT|SEGMENTRA):\s*(ALLOW|ACCEPT|DENY|DROP)\b:?\s*(.*?):\s*(?=IN=|$)/);
@@ -160,61 +178,40 @@ function parseLogLine(line: string): ParsedLogEntry | null {
 
   // Kernel fields follow the prefix; take the LAST IN=/OUT= pair so a rule comment can't spoof it.
   const ifaceMatch = lastMatch(afterPrefix, /\bIN=(\S*)\s+OUT=(\S*)/);
-  const inIf = ifaceMatch ? ifaceMatch[1] : undefined;
-  const outIf = ifaceMatch ? ifaceMatch[2] : undefined;
+  if (!ifaceMatch) return null; // not the kernel's field layout
+  const inIf = ifaceMatch[1];
+  const outIf = ifaceMatch[2];
   // ICMP error messages quote the offending packet's header in brackets
   // ("... PROTO=ICMP TYPE=3 CODE=3 [SRC=... PROTO=UDP SPT=53 DPT=40000 ...]"): those fields describe the
   // inner packet, not this one, so they are removed before any field is extracted.
-  const kernel = (ifaceMatch ? afterPrefix.slice(ifaceMatch.index) : afterPrefix).replace(/\[[^\]]*\]/g, ' ');
+  const kernel = afterPrefix.slice(ifaceMatch.index).replace(/\[[^\]]*\]/g, ' ');
 
   let direction: FlowDirection;
-  if (ifaceMatch) {
-    if (inIf && !outIf) direction = 'IN';
-    else if (!inIf && outIf) direction = 'OUT';
-    else if (inIf && outIf) direction = 'FORWARD';
-    else return null;
-  } else {
-    // Non-kernel formats (e.g. nft monitor trace): fall back to chain hints.
-    direction = /\b(chain\s+output|OUTPUT)\b/i.test(afterPrefix) ? 'OUT' : 'IN';
-  }
+  if (inIf && !outIf) direction = 'IN';
+  else if (!inIf && outIf) direction = 'OUT';
+  else if (inIf && outIf) direction = 'FORWARD';
+  else return null;
 
-  // Extract IP addresses (kernel SRC=/DST= first; IPv4 and IPv6)
-  let sourceIp = '';
-  let destinationIp = '';
+  // Kernel SRC=/DST= fields (IPv4 and IPv6); both are always present in a netfilter log line.
   const srcMatch = kernel.match(new RegExp(String.raw`\bSRC=(${IPV4}|${IPV6})`));
   const dstMatch = kernel.match(new RegExp(String.raw`\bDST=(${IPV4}|${IPV6})`));
-  if (srcMatch) sourceIp = srcMatch[1];
-  if (dstMatch) destinationIp = dstMatch[1];
-  if (!sourceIp) {
-    const m = kernel.match(new RegExp(String.raw`(?:ip6?\s+saddr|\bsrc[=:\s]+)\s*(${IPV4}|${IPV6})`, 'i'));
-    if (m) sourceIp = m[1];
-  }
-  if (!destinationIp) {
-    const m = kernel.match(new RegExp(String.raw`(?:ip6?\s+daddr|\bdst[=:\s]+)\s*(${IPV4}|${IPV6})`, 'i'));
-    if (m) destinationIp = m[1];
-  }
+  if (!srcMatch || !dstMatch) return null;
+  const sourceIp = srcMatch[1];
+  const destinationIp = dstMatch[1];
 
-  // Extract protocol (kernel PROTO= field first; numeric values such as PROTO=2 are mapped to names)
+  // Kernel PROTO= field; numeric values such as PROTO=2 are mapped to names.
   let protocol = 'unknown';
   const protoMatch = kernel.match(/\bPROTO=(\w+)/);
   if (protoMatch) protocol = normalizeProtocol(protoMatch[1]);
-  else if (/\b(meta l4proto|ip protocol)\s+tcp\b/i.test(kernel)) protocol = 'tcp';
-  else if (/\b(meta l4proto|ip protocol)\s+udp\b/i.test(kernel)) protocol = 'udp';
-  else if (/\b(meta l4proto|ip protocol)\s+(icmp|ipv6-icmp|icmpv6)\b/i.test(kernel)) protocol = 'icmp';
 
-  // Extract ports (SPT=12345 DPT=80 or sport 12345 dport 80) — only tcp/udp have ports a rule can match.
+  // Ports (SPT=12345 DPT=80): only tcp/udp have ports a rule can match.
   let sourcePort: number | undefined;
   let destinationPort: number | undefined;
   if (protocol === 'tcp' || protocol === 'udp') {
-    const sptMatch = kernel.match(/\b(?:SPT=|sport[=\s]+)(\d+)/i);
+    const sptMatch = kernel.match(/\bSPT=(\d+)/);
     if (sptMatch) sourcePort = parseInt(sptMatch[1], 10);
-    const dptMatch = kernel.match(/\b(?:DPT=|dport[=\s]+)(\d+)/i);
+    const dptMatch = kernel.match(/\bDPT=(\d+)/);
     if (dptMatch) destinationPort = parseInt(dptMatch[1], 10);
-  }
-
-  // If we couldn't extract IPs, skip this entry
-  if (!sourceIp && !destinationIp) {
-    return null;
   }
 
   const label = (ruleLabel ?? '').toLowerCase();
@@ -225,8 +222,8 @@ function parseLogLine(line: string): ParsedLogEntry | null {
   return {
     timestamp,
     direction,
-    sourceIp: sourceIp || 'unknown',
-    destinationIp: destinationIp || 'unknown',
+    sourceIp,
+    destinationIp,
     protocol,
     sourcePort,
     destinationPort,
@@ -236,30 +233,40 @@ function parseLogLine(line: string): ParsedLogEntry | null {
     loopback,
     inInterface: inIf || undefined,
     outInterface: outIf || undefined,
-    rawLine: line
+    logPrefix
   };
 }
 
-/**
- * Group parsed log entries into communication flows
- */
-export function groupCommunicationFlows(entries: ParsedLogEntry[], now: Date = new Date()): CommunicationFlow[] {
-  const flowMap = new Map<string, CommunicationFlow & { firstMs: number | null; lastMs: number | null }>();
+type FlowAcc = CommunicationFlow & { firstMs: number | null; lastMs: number | null };
 
-  for (const entry of entries) {
+/**
+ * Incremental flow grouping: entries are added one at a time, so a log never has to be held in memory as a whole.
+ * At most `maxFlows` distinct flows are kept; entries of further flows are only counted (`droppedEntries`).
+ */
+export class FlowAccumulator {
+  private readonly flowMap = new Map<string, FlowAcc>();
+  droppedEntries = 0;
+
+  constructor(private readonly now: Date = new Date(), private readonly maxFlows = Number.POSITIVE_INFINITY) {}
+
+  add(entry: ParsedLogEntry): void {
     // Loopback packets are never filtered by Segmentra. Forwarded packets are kept (direction FORWARD):
     // gateways filter them with FORWARD rules, and consumers that only handle IN/OUT skip them.
-    if (entry.loopback) continue;
+    if (entry.loopback) return;
 
     // Create a key for this flow (the interfaces are part of it: interface-scoped rules depend on them)
     const key = [
       entry.direction, entry.sourceIp, entry.destinationIp, entry.protocol,
       entry.sourcePort || '*', entry.destinationPort || '*', entry.inInterface ?? '', entry.outInterface ?? '',
     ].join('|');
-    const ms = parseLogTimestamp(entry.timestamp, now);
+    const ms = parseLogTimestamp(entry.timestamp, this.now);
 
-    let flow = flowMap.get(key);
+    let flow = this.flowMap.get(key);
     if (!flow) {
+      if (this.flowMap.size >= this.maxFlows) {
+        this.droppedEntries++;
+        return;
+      }
       flow = {
         direction: entry.direction,
         sourceIp: entry.sourceIp,
@@ -276,7 +283,7 @@ export function groupCommunicationFlows(entries: ParsedLogEntry[], now: Date = n
         firstMs: ms,
         lastMs: ms,
       };
-      flowMap.set(key, flow);
+      this.flowMap.set(key, flow);
     }
 
     flow.count++;
@@ -295,9 +302,250 @@ export function groupCommunicationFlows(entries: ParsedLogEntry[], now: Date = n
     }
   }
 
-  return Array.from(flowMap.values())
-    .map(({ firstMs: _f, lastMs: _l, ...flow }) => flow)
-    .sort((a, b) => b.count - a.count);
+  get size(): number {
+    return this.flowMap.size;
+  }
+
+  flows(): CommunicationFlow[] {
+    return Array.from(this.flowMap.values())
+      .map(({ firstMs: _f, lastMs: _l, ...flow }) => flow)
+      .sort((a, b) => b.count - a.count);
+  }
+}
+
+/**
+ * Group parsed log entries into communication flows
+ */
+export function groupCommunicationFlows(entries: ParsedLogEntry[], now: Date = new Date()): CommunicationFlow[] {
+  const acc = new FlowAccumulator(now);
+  for (const entry of entries) acc.add(entry);
+  return acc.flows();
+}
+
+// ---- Session logs: streaming aggregation with bounded memory and bounded stored size (G-01) ------------------------
+
+const envInt = (name: string, def: number, min: number, max: number) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= min ? Math.min(Math.floor(n), max) : def;
+};
+
+/** Limits for collected session logs. Env: SEGMENTRA_SESSION_LOG_MAX_BYTES, SEGMENTRA_SESSION_MAX_FLOWS, SEGMENTRA_SESSION_MAX_ENTRIES. */
+export const SESSION_LOG_LIMITS = {
+  /** Bytes of a collected log that are read (the rest is ignored and the result is marked truncated). Default 50 MB. */
+  maxBytes: envInt('SEGMENTRA_SESSION_LOG_MAX_BYTES', 50 * 1024 * 1024, 1024, 2 * 1024 * 1024 * 1024),
+  /** Distinct flows kept (sorted by packet count when stored). Default 20000. */
+  maxFlows: envInt('SEGMENTRA_SESSION_MAX_FLOWS', 20_000, 10, 1_000_000),
+  /** Parsed entries kept as a sample (the first ones of the log; no raw line per entry). Default 500. */
+  maxSampleEntries: envInt('SEGMENTRA_SESSION_MAX_ENTRIES', 500, 0, 100_000),
+  /** Raw lines kept as a sample, each cut to maxLineLength. */
+  maxSampleLines: 50,
+  /** Longer lines are cut (a kernel netfilter line is far shorter). */
+  maxLineLength: 4096,
+};
+
+export type SessionLogLimits = typeof SESSION_LOG_LIMITS;
+
+export type SampleLogEntry = ParsedLogEntry;
+
+/** What a session stores as its log (log_data / raw_log_data): flows plus bounded samples and counters. */
+export interface AggregatedSessionLog {
+  /** First parsed entries (sample, at most maxSampleEntries). entryCount is the real number. */
+  entries: SampleLogEntry[];
+  entryCount: number;
+  flows: CommunicationFlow[];
+  flowCount: number;
+  /** More distinct flows than maxFlows: their entries are counted in droppedFlowEntries only. */
+  flowsTruncated: boolean;
+  droppedFlowEntries: number;
+  /** Non-empty lines read and how many of them were firewall lines that parsed. */
+  lineCount: number;
+  bytesRead: number;
+  /** First raw firewall lines (sample, each cut to maxLineLength). */
+  sampleLines: string[];
+  /** The log was larger than maxBytes (or the download was capped): only its beginning was read. */
+  truncated: boolean;
+}
+
+/** Collects lines one by one. */
+export class SessionLogAggregator {
+  private readonly acc: FlowAccumulator;
+  private readonly sample: SampleLogEntry[] = [];
+  private readonly sampleLines: string[] = [];
+  entryCount = 0;
+  lineCount = 0;
+  bytesRead = 0;
+  truncated = false;
+
+  constructor(private readonly limits: SessionLogLimits = SESSION_LOG_LIMITS, now: Date = new Date()) {
+    this.acc = new FlowAccumulator(now, limits.maxFlows);
+  }
+
+  addLine(raw: string): void {
+    const line = raw.length > this.limits.maxLineLength ? raw.slice(0, this.limits.maxLineLength) : raw;
+    if (!line.trim()) return;
+    this.lineCount++;
+    let entry: ParsedLogEntry | null = null;
+    try {
+      entry = parseLogLine(line);
+    } catch {
+      entry = null;
+    }
+    if (!entry) return;
+    this.entryCount++;
+    if (this.sample.length < this.limits.maxSampleEntries) this.sample.push(entry);
+    if (this.sampleLines.length < this.limits.maxSampleLines) this.sampleLines.push(line.slice(0, 1000));
+    this.acc.add(entry);
+  }
+
+  result(): AggregatedSessionLog {
+    const flows = this.acc.flows();
+    return {
+      entries: this.sample,
+      entryCount: this.entryCount,
+      flows,
+      flowCount: flows.length,
+      flowsTruncated: this.acc.droppedEntries > 0,
+      droppedFlowEntries: this.acc.droppedEntries,
+      lineCount: this.lineCount,
+      bytesRead: this.bytesRead,
+      sampleLines: this.sampleLines,
+      truncated: this.truncated,
+    };
+  }
+}
+
+/** Aggregate log text held in memory (small inputs, tests). */
+export function aggregateFirewallLogText(text: string, limits: SessionLogLimits = SESSION_LOG_LIMITS, now: Date = new Date()): AggregatedSessionLog {
+  const agg = new SessionLogAggregator(limits, now);
+  const slice = Buffer.byteLength(text) > limits.maxBytes ? Buffer.from(text).subarray(0, limits.maxBytes).toString('utf8') : text;
+  agg.truncated = slice.length !== text.length;
+  agg.bytesRead = Buffer.byteLength(slice);
+  for (const line of slice.split('\n')) agg.addLine(line);
+  return agg.result();
+}
+
+/**
+ * Stream a collected session log file into flows without reading it into memory: chunks are split into lines as they
+ * arrive (an over-long line is cut, never buffered whole), at most `limits.maxBytes` are read, and only the bounded
+ * result is returned. Awaiting each chunk keeps the event loop responsive while a large file is parsed.
+ */
+export async function aggregateFirewallLogFile(
+  filePath: string,
+  limits: SessionLogLimits = SESSION_LOG_LIMITS,
+  now: Date = new Date()
+): Promise<AggregatedSessionLog> {
+  const { createReadStream, statSync } = await import('node:fs');
+  const agg = new SessionLogAggregator(limits, now);
+  let size = 0;
+  try {
+    size = statSync(filePath).size;
+  } catch {
+    return agg.result();
+  }
+  const end = Math.min(size, limits.maxBytes);
+  agg.truncated = size > limits.maxBytes;
+  if (end === 0) return agg.result();
+  const stream = createReadStream(filePath, { start: 0, end: end - 1, highWaterMark: 256 * 1024 });
+  let carry = '';
+  let skippingLongLine = false;
+  const decoder = new (await import('node:string_decoder')).StringDecoder('utf8');
+  for await (const chunk of stream as AsyncIterable<Buffer>) {
+    agg.bytesRead += chunk.length;
+    let text = carry + decoder.write(chunk);
+    carry = '';
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', start);
+      if (nl < 0) break;
+      if (skippingLongLine) skippingLongLine = false; // the rest of an over-long line ends here; it was already cut
+      else agg.addLine(text.slice(start, nl));
+      start = nl + 1;
+    }
+    const rest = text.slice(start);
+    text = '';
+    if (skippingLongLine) continue;
+    if (rest.length > limits.maxLineLength) {
+      agg.addLine(rest.slice(0, limits.maxLineLength));
+      skippingLongLine = true;
+    } else {
+      carry = rest;
+    }
+  }
+  carry += decoder.end();
+  if (carry && !skippingLongLine) agg.addLine(carry);
+  return agg.result();
+}
+
+/** Only the stored summary fields of a session log (no entries/flows/samples): for list endpoints. */
+export const SESSION_LOG_SUMMARY_KEYS = [
+  'entryCount', 'flowCount', 'flowsTruncated', 'droppedFlowEntries', 'truncated', 'bytesRead', 'log_source', 'logWarning',
+  'error', 'start_error', 'start_failed', 'interrupted', 'restore', 'restore_error', 'restore_failed_at', 'restoreSkipped',
+  'restored_at', 'rulesChangedSinceTest',
+] as const;
+
+/**
+ * SQL expression for the summary of a stored session log column: the summary keys, plus entryCount / flowCount for
+ * logs stored by older versions (which have only the arrays). Never the arrays themselves.
+ */
+export function sessionLogSummarySql(col: string): string {
+  const keys = SESSION_LOG_SUMMARY_KEYS.map((k) => `'${k}'`).join(', ');
+  return `(CASE WHEN ${col} IS NULL OR jsonb_typeof(${col}) <> 'object' THEN NULL ELSE
+     (SELECT COALESCE(jsonb_object_agg(k, v), '{}'::jsonb) FROM jsonb_each(${col}) AS e(k, v) WHERE k IN (${keys}))
+     || jsonb_build_object(
+          'entryCount', COALESCE(${col}->'entryCount', CASE WHEN jsonb_typeof(${col}->'entries') = 'array' THEN to_jsonb(jsonb_array_length(${col}->'entries')) ELSE '0'::jsonb END),
+          'flowCount', COALESCE(${col}->'flowCount', CASE WHEN jsonb_typeof(${col}->'flows') = 'array' THEN to_jsonb(jsonb_array_length(${col}->'flows')) ELSE '0'::jsonb END))
+   END)`;
+}
+
+/** Page parameters for session log arrays (?entryOffset=&entryLimit=&flowOffset=&flowLimit=). */
+export function sessionLogPage(q: Record<string, unknown>): { entryOffset: number; entryLimit: number; flowOffset: number; flowLimit: number } {
+  const int = (v: unknown, def: number, min: number, max: number) => {
+    const n = Number(v);
+    return v !== undefined && v !== '' && Number.isFinite(n) ? Math.min(Math.max(Math.floor(n), min), max) : def;
+  };
+  return {
+    entryOffset: int(q.entryOffset, 0, 0, 10_000_000),
+    entryLimit: int(q.entryLimit, 100, 0, 1000),
+    flowOffset: int(q.flowOffset, 0, 0, 10_000_000),
+    flowLimit: int(q.flowLimit, 1000, 0, 5000),
+  };
+}
+
+/**
+ * SQL selecting one page of a stored session log column: `<alias>_meta` (everything but the arrays and samples, plus
+ * entryCount/flowCount), `<alias>_entries` and `<alias>_flows` (the requested slices). Parameters $p..$p+3 are
+ * entryOffset, entryLimit, flowOffset, flowLimit. Only the slices reach the API process, however large the column is.
+ */
+export function sessionLogPageSql(col: string, alias: string, p: number): string {
+  const slice = (key: string, off: number, lim: number) =>
+    `(SELECT COALESCE(jsonb_agg(x.e ORDER BY x.i), '[]'::jsonb)
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(${col}->'${key}') = 'array' THEN ${col}->'${key}' ELSE '[]'::jsonb END) WITH ORDINALITY AS x(e, i)
+       WHERE x.i > $${off}::bigint AND x.i <= $${off}::bigint + $${lim}::bigint)`;
+  return `CASE WHEN ${col} IS NULL OR jsonb_typeof(${col}) <> 'object' THEN ${col} ELSE (${col} - 'entries' - 'flows' - 'sampleLines')
+            || jsonb_build_object(
+                 'entryCount', COALESCE(${col}->'entryCount', CASE WHEN jsonb_typeof(${col}->'entries') = 'array' THEN to_jsonb(jsonb_array_length(${col}->'entries')) ELSE '0'::jsonb END),
+                 'flowCount', COALESCE(${col}->'flowCount', CASE WHEN jsonb_typeof(${col}->'flows') = 'array' THEN to_jsonb(jsonb_array_length(${col}->'flows')) ELSE '0'::jsonb END),
+                 'storedEntries', CASE WHEN jsonb_typeof(${col}->'entries') = 'array' THEN jsonb_array_length(${col}->'entries') ELSE 0 END,
+                 'sampleLines', COALESCE(${col}->'sampleLines', '[]'::jsonb)) END AS ${alias}_meta,
+          ${slice('entries', p, p + 1)} AS ${alias}_entries,
+          ${slice('flows', p + 2, p + 3)} AS ${alias}_flows`;
+}
+
+/** Assemble the paged log object from a row selected with sessionLogPageSql. */
+export function pagedSessionLog(row: any, alias: string, page: ReturnType<typeof sessionLogPage>): Record<string, unknown> | null {
+  const meta = row[`${alias}_meta`];
+  if (!meta || typeof meta !== 'object') return meta ?? null;
+  // Old rows kept the raw line per entry: never send it.
+  const entries = (row[`${alias}_entries`] ?? []).map((e: any) => {
+    if (e && typeof e === 'object' && 'rawLine' in e) { const { rawLine: _r, ...rest } = e; return rest; }
+    return e;
+  });
+  return {
+    ...meta,
+    entries,
+    flows: row[`${alias}_flows`] ?? [],
+    page: { ...page },
+  };
 }
 
 /**

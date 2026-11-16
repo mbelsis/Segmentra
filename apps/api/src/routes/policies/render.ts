@@ -6,11 +6,13 @@ import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { addDestinationSets, compilerDestination, getProtectedDestinations } from '../../services/forward-rules.js';
 import { getDockerCompileInput } from '../../services/swarm.js';
+import { getManagementVlanCidrs, isManagementVlanError } from '../../services/management-vlan.js';
+import { RULE_ORDER_SQL } from '../../lib/policy-editors.js';
 
 export const policyRenderRouter = Router();
 policyRenderRouter.use(requireAuth);
 
-policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requireRole('operator', 'admin'), async (req, res) => {
+policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requireRole('operator', 'approver', 'admin'), async (req, res) => {
   const { versionId, hostId } = req.params;
 
   const [hostRes, ifRes, vRes, rRes] = await Promise.all([
@@ -22,12 +24,12 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
       [versionId]
     ),
     pool.query(
-      `SELECT order_index, action, protocol, ports, source_type, source_value, log_mode, comment,
+      `SELECT id, order_index, action, protocol, ports, source_type, source_value, log_mode, comment,
               use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names, direction,
               destination_type, destination_value
        FROM policy_rules
        WHERE policy_version_id=$1
-       ORDER BY order_index ASC`,
+       ORDER BY ${RULE_ORDER_SQL}`,
       [versionId]
     )
   ]);
@@ -93,6 +95,7 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
 
     const remote = await resolveRemote(r);
     return {
+      id: r.id, // compiler tie-break key (same order as ORDER BY order_index, id)
       orderIndex: Number(r.order_index),
       direction: (r.direction ?? 'IN') as RuleDirection,
       action: r.action,
@@ -112,18 +115,14 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
   await addDestinationSets(rRes.rows, sets);
   const protectedDestinations = await getProtectedDestinations(hostId);
 
-  // Get management VLAN setting
-  const mgmtVlanRes = await pool.query(
-    `SELECT value FROM system_settings WHERE key='management_vlan_id'`
-  );
-  const mgmtVlanId = mgmtVlanRes.rows[0]?.value || null;
-  
-  let mgmtSshCidrs: string[] = [];
-  if (mgmtVlanId) {
-    const vlanRes = await pool.query(`SELECT subnet FROM vlans WHERE id=$1`, [mgmtVlanId]);
-    if (vlanRes.rows[0]?.subnet) {
-      mgmtSshCidrs = [vlanRes.rows[0].subnet];
-    }
+  // Management VLAN (SSH baseline): same helper as the deployment bundle, so a dangling setting fails the preview
+  // the way it fails a deployment instead of silently showing SSH open to any source.
+  let mgmtSshCidrs: string[];
+  try {
+    mgmtSshCidrs = await getManagementVlanCidrs();
+  } catch (e) {
+    if (!isManagementVlanError(e)) throw e;
+    return res.status(422).json({ error: 'management_vlan_invalid', message: (e as Error).message });
   }
 
   let compiled: ReturnType<typeof compileHostPolicy>;

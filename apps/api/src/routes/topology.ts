@@ -5,9 +5,13 @@ import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { generatePoliciesFromTopology, autoDiscoverTopology, TopologyValidationError } from '../services/topology-to-policy.js';
 import { isValidCidr, isValidPortSpec } from '../services/ip-utils.js';
+import { auditRequest } from '../services/audit.js';
+import { rejectNulBodies } from '../lib/policy-editors.js';
+import { normalizePorts } from '../lib/rule-validation.js';
 
 export const topologyRouter = Router();
 topologyRouter.use(requireAuth);
+topologyRouter.use(rejectNulBodies);
 
 // List topology views
 topologyRouter.get('/views', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
@@ -156,14 +160,30 @@ topologyRouter.post('/views/:id/flows', requireRole('operator', 'admin'), async 
       (topology_view_id, source_type, source_value, target_type, target_value, direction, action, protocol, ports, comment)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
     [req.params.id, b.sourceType, b.sourceValue, b.targetType, b.targetValue,
-     b.direction, b.action, b.protocol, b.ports ?? null, b.comment ?? null]
+     b.direction, b.action, b.protocol, b.ports ? normalizePorts(b.ports) : null, b.comment ?? null]
   );
+  await auditRequest(req, {
+    action: 'TOPOLOGY_FLOW_CREATE', entityType: 'topology_view', entityId: req.params.id,
+    metadata: {
+      viewId: req.params.id, flowId: rows[0].id, sourceType: rows[0].source_type, sourceValue: rows[0].source_value,
+      targetType: rows[0].target_type, targetValue: rows[0].target_value, direction: rows[0].direction,
+      action: rows[0].action, protocol: rows[0].protocol, ports: rows[0].ports
+    }
+  });
   res.status(201).json({ flow: rows[0] });
 });
 
 topologyRouter.delete('/flows/:flowId', requireRole('operator', 'admin'), async (req, res) => {
-  const { rowCount } = await pool.query(`DELETE FROM topology_flows WHERE id = $1`, [req.params.flowId]);
-  if (!rowCount) return res.status(404).json({ error: 'not_found' });
+  const { rows } = await pool.query(`DELETE FROM topology_flows WHERE id = $1 RETURNING *`, [req.params.flowId]);
+  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  await auditRequest(req, {
+    action: 'TOPOLOGY_FLOW_DELETE', entityType: 'topology_view', entityId: rows[0].topology_view_id,
+    metadata: {
+      viewId: rows[0].topology_view_id, flowId: rows[0].id, sourceType: rows[0].source_type, sourceValue: rows[0].source_value,
+      targetType: rows[0].target_type, targetValue: rows[0].target_value, direction: rows[0].direction,
+      action: rows[0].action, protocol: rows[0].protocol, ports: rows[0].ports
+    }
+  });
   res.json({ ok: true });
 });
 

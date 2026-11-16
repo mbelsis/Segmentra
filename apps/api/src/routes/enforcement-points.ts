@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { isUsableHostAddress } from '../services/ip-utils.js';
 
 export const enforcementPointsRouter = Router();
 enforcementPointsRouter.use(requireAuth);
@@ -40,7 +41,7 @@ const enforcementPointSchema = z.object({
   type: z.enum(['switch_acl', 'gateway_firewall']).default('gateway_firewall'),
   vendor: z.string().optional(),
   model: z.string().optional(),
-  mgmtIp: z.string().min(1),
+  mgmtIp: z.string().trim().refine((v) => isUsableHostAddress(v), { message: 'mgmtIp must be a valid IPv4 or IPv6 host address' }),
   sshCredentialId: z.string().uuid().optional().nullable(),
   enabled: z.boolean().default(true),
 });
@@ -73,7 +74,7 @@ enforcementPointsRouter.post('/', requireRole('admin'), async (req, res) => {
 // Update enforcement point
 enforcementPointsRouter.put('/:id', requireRole('admin'), async (req, res) => {
   const parsed = enforcementPointSchema.partial().safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
   const { rows } = await pool.query(
@@ -84,12 +85,14 @@ enforcementPointsRouter.put('/:id', requireRole('admin'), async (req, res) => {
          vendor = COALESCE($5, vendor),
          model = COALESCE($6, model),
          mgmt_ip = COALESCE($7, mgmt_ip),
-         ssh_credential_id = COALESCE($8, ssh_credential_id),
+         ssh_credential_id = CASE WHEN $10::boolean THEN $8::uuid ELSE ssh_credential_id END,
          enabled = COALESCE($9, enabled)
      WHERE id = $1 RETURNING *`,
     [req.params.id, b.name ?? null, b.description ?? null, b.type ?? null,
      b.vendor ?? null, b.model ?? null, b.mgmtIp ?? null,
-     b.sshCredentialId ?? null, b.enabled ?? null]
+     b.sshCredentialId ?? null, b.enabled ?? null,
+     // present (uuid or null) = set / clear the credential; omitted = keep
+     Object.prototype.hasOwnProperty.call(req.body ?? {}, 'sshCredentialId')]
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
 

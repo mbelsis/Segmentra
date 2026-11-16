@@ -1,6 +1,10 @@
 import { useState, useEffect } from 'react';
-import { api } from '../lib/api';
+import { api, errorMessage } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
+import { Pagination } from '../components/Pagination';
+
+// Flows of one learning session shown per page (the API pages the stored log).
+const FLOW_PAGE_SIZE = 200;
 
 export function TroubleshootPage() {
   const { roles } = useAuth();
@@ -128,6 +132,15 @@ export function TroubleshootPage() {
   const [auditError, setAuditError] = useState<string | null>(null);
   const [auditStartFailures, setAuditStartFailures] = useState<Array<{ hostId: string; hostname: string | null; status: string; error?: string }>>([]);
   const [allHosts, setAllHosts] = useState<any[]>([]);
+  // The session list is paged by the API and holds only a log summary; the flows of the selected session are
+  // fetched page by page from GET /troubleshoot/audit/sessions/:id/logs.
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditPageSize, setAuditPageSize] = useState(50);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [sessionLog, setSessionLog] = useState<any>(null);
+  const [sessionLogPage, setSessionLogPage] = useState(1);
+  const [sessionLogLoading, setSessionLogLoading] = useState(false);
+  const [sessionLogError, setSessionLogError] = useState<string | null>(null);
 
   // Load all hosts for selection (only enabled hosts)
   useEffect(() => {
@@ -141,16 +154,31 @@ export function TroubleshootPage() {
     loadAuditSessions();
     const interval = setInterval(loadAuditSessions, 30000); // Refresh every 30 seconds
     return () => clearInterval(interval);
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auditPage, auditPageSize]);
 
   async function loadAuditSessions() {
     try {
-      const res = await api.troubleshoot.audit.listSessions();
+      const res = await api.troubleshoot.audit.listSessions({ limit: auditPageSize, offset: (auditPage - 1) * auditPageSize });
       setAuditSessions(res.sessions);
+      setAuditTotal(res.total ?? res.sessions.length);
     } catch {
       // Ignore errors
     }
   }
+
+  // Flows of the selected completed session, one page at a time.
+  useEffect(() => {
+    if (!selectedSessionHost) { setSessionLog(null); setSessionLogError(null); return; }
+    let cancelled = false;
+    setSessionLogLoading(true);
+    setSessionLogError(null);
+    api.troubleshoot.audit.getSessionLogs(selectedSessionHost, { flowOffset: (sessionLogPage - 1) * FLOW_PAGE_SIZE, flowLimit: FLOW_PAGE_SIZE, entryLimit: 0 })
+      .then((res) => { if (!cancelled) setSessionLog(res.logData ?? null); })
+      .catch((e) => { if (!cancelled) { setSessionLog(null); setSessionLogError(errorMessage(e)); } })
+      .finally(() => { if (!cancelled) setSessionLogLoading(false); });
+    return () => { cancelled = true; };
+  }, [selectedSessionHost, sessionLogPage]);
 
   async function handleStartAudit() {
     if (auditHosts.length === 0) {
@@ -227,8 +255,11 @@ export function TroubleshootPage() {
   }
 
   const activeSessions = auditSessions.filter((s) => s.status === 'RUNNING' || s.status === 'PENDING');
-  const completedSessions = auditSessions.filter((s) => s.status === 'COMPLETED');
-  const failedSessions = auditSessions.filter((s) => s.status === 'FAILED');
+  const completedSessions = auditSessions.filter((s) => s.status === 'COMPLETED' || s.status === 'CANCELLED');
+  // Anything else that is not running (FAILED, RESTORE_PENDING, statuses added later) is listed with its reason.
+  const failedSessions = auditSessions.filter((s) => !['RUNNING', 'PENDING', 'COMPLETED', 'CANCELLED'].includes(s.status));
+  const sessionFailureReason = (session: any): string =>
+    session.restore_error || session.log_data?.error || session.log_data?.start_error || session.log_data?.restore_error || 'Unknown error';
 
   return (
     <div style={{ padding: 24 }}>
@@ -399,6 +430,13 @@ export function TroubleshootPage() {
         )}
       </div>
 
+      {auditTotal > auditPageSize && (
+        <div className="card" style={{ marginBottom: 24 }}>
+          <Pagination page={auditPage} pageSize={auditPageSize} total={auditTotal} noun="learning sessions" sizes={[25, 50, 100, 200]}
+            onPage={(p) => setAuditPage(p)} onPageSize={(n) => { setAuditPageSize(n); setAuditPage(1); }} />
+        </div>
+      )}
+
       {/* Active Sessions */}
       {activeSessions.length > 0 && (
         <div className="card" style={{ marginBottom: 24 }}>
@@ -452,6 +490,7 @@ export function TroubleshootPage() {
             <thead>
               <tr>
                 <th>Hostname</th>
+                <th>Status</th>
                 <th>Started</th>
                 <th>Reason</th>
               </tr>
@@ -460,8 +499,9 @@ export function TroubleshootPage() {
               {failedSessions.map((session) => (
                 <tr key={session.id}>
                   <td><strong>{session.hostname}</strong></td>
+                  <td><code>{session.status}</code></td>
                   <td>{session.started_at ? new Date(session.started_at).toLocaleString() : '-'}</td>
-                  <td style={{ color: '#a63d2f', whiteSpace: 'pre-wrap' }}>{session.log_data?.error || 'Unknown error'}</td>
+                  <td style={{ color: '#a63d2f', whiteSpace: 'pre-wrap' }}>{sessionFailureReason(session)}</td>
                 </tr>
               ))}
             </tbody>
@@ -478,33 +518,45 @@ export function TroubleshootPage() {
             <label style={{ display: 'block', marginBottom: 8, fontWeight: 500 }}>Select Server:</label>
             <select
               value={selectedSessionHost || ''}
-              onChange={(e) => setSelectedSessionHost(e.target.value || null)}
+              onChange={(e) => { setSelectedSessionHost(e.target.value || null); setSessionLogPage(1); }}
               style={{ width: '100%', maxWidth: 400, padding: '8px', border: '1px solid #ddd', borderRadius: 4 }}
             >
               <option value="">-- Select a server --</option>
               {completedSessions.map((session) => (
                 <option key={session.id} value={session.id}>
-                  {session.hostname} - {new Date(session.started_at).toLocaleString()}
+                  {session.hostname} - {new Date(session.started_at).toLocaleString()}{session.status === 'CANCELLED' ? ' (cancelled)' : ''}
                 </option>
               ))}
             </select>
           </div>
 
           {selectedSessionHost && (() => {
-            const session = completedSessions.find((s) => s.id === selectedSessionHost);
-            if (!session || !session.log_data) {
+            if (sessionLogLoading && !sessionLog) return <p style={{ color: '#666' }}>Loading the collected log...</p>;
+            if (sessionLogError) return <div className="error-banner">{sessionLogError}</div>;
+            if (!sessionLog) {
               return <p style={{ color: '#666' }}>No log data available for this session.</p>;
             }
 
-            const logData = session.log_data;
-            const flows = logData.flows || [];
+            const logData = sessionLog;
+            const flows: any[] = logData.flows || [];
+            const flowCount: number = logData.flowCount ?? flows.length;
+            const entryCount: number = logData.entryCount ?? logData.entries?.length ?? 0;
 
             return (
               <div>
-                <h3>Communication Flows ({flows.length} unique flows)</h3>
+                <h3>Communication Flows ({flowCount} unique flows)</h3>
                 <p style={{ color: '#666', marginBottom: 16 }}>
-                  Total log entries: {logData.entries?.length || 0}
+                  Total log entries: {entryCount}
+                  {logData.log_source ? <> · log source: <code>{logData.log_source}</code></> : null}
                 </p>
+                {(logData.logWarning || logData.truncated || logData.flowsTruncated || logData.restoreSkipped) && (
+                  <ul style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: '0.88em', color: '#6b5310' }}>
+                    {logData.logWarning && <li>Log collection: {String(logData.logWarning)}</li>}
+                    {logData.truncated && <li>The collected log was larger than the download limit: only its first part was parsed.</li>}
+                    {logData.flowsTruncated && <li>Too many distinct flows: only the busiest ones were kept.</li>}
+                    {logData.restoreSkipped && <li>{typeof logData.restoreSkipped === 'string' ? logData.restoreSkipped : 'Restore skipped: a deployment succeeded on the host after the session started.'}</li>}
+                  </ul>
+                )}
                 <table className="data-table">
                   <thead>
                     <tr>
@@ -535,6 +587,10 @@ export function TroubleshootPage() {
                     ))}
                   </tbody>
                 </table>
+                {flowCount > FLOW_PAGE_SIZE && (
+                  <Pagination page={sessionLogPage} pageSize={FLOW_PAGE_SIZE} total={flowCount} noun="flows" sizes={[FLOW_PAGE_SIZE]}
+                    onPage={(p) => setSessionLogPage(p)} onPageSize={() => setSessionLogPage(1)} />
+                )}
               </div>
             );
           })()}
@@ -680,7 +736,14 @@ export function TroubleshootPage() {
               <div style={{ padding: 12, background: '#f5f5f5', borderRadius: 4 }}>
                 <strong>Source Host:</strong>{' '}
                 {simResults.sourceHost ? (
-                  <span>{simResults.sourceHost.hostname} ({simResults.sourceHost.mgmtIp})</span>
+                  <span>
+                    {simResults.sourceHost.hostname} ({simResults.sourceHost.mgmtIp})
+                    {simResults.sourceHost.activeSession && (
+                      <span style={{ marginLeft: 8, fontSize: '0.8em', padding: '1px 6px', borderRadius: 4, background: '#fff3cd', color: '#6b5310' }} title="Log-only session: the host accepts all traffic until the session ends">
+                        {simResults.sourceHost.activeSession.kind === 'learning' ? 'learning session' : 'policy test'} ({simResults.sourceHost.activeSession.status})
+                      </span>
+                    )}
+                  </span>
                 ) : (
                   <span style={{ color: '#666' }}>Not found in inventory</span>
                 )}
@@ -688,7 +751,14 @@ export function TroubleshootPage() {
               <div style={{ padding: 12, background: '#f5f5f5', borderRadius: 4 }}>
                 <strong>Destination Host:</strong>{' '}
                 {simResults.destHost ? (
-                  <span>{simResults.destHost.hostname} ({simResults.destHost.mgmtIp})</span>
+                  <span>
+                    {simResults.destHost.hostname} ({simResults.destHost.mgmtIp})
+                    {simResults.destHost.activeSession && (
+                      <span style={{ marginLeft: 8, fontSize: '0.8em', padding: '1px 6px', borderRadius: 4, background: '#fff3cd', color: '#6b5310' }} title="Log-only session: the host accepts all traffic until the session ends">
+                        {simResults.destHost.activeSession.kind === 'learning' ? 'learning session' : 'policy test'} ({simResults.destHost.activeSession.status})
+                      </span>
+                    )}
+                  </span>
                 ) : (
                   <span style={{ color: '#666' }}>Not found in inventory</span>
                 )}
@@ -867,13 +937,21 @@ export function TroubleshootPage() {
         <div className="card">
           <h2>Policies on Host: {results.host.hostname}</h2>
           <p><strong>Management IP:</strong> {results.host.mgmtIp || 'N/A'}</p>
+          {/* A learning / policy-test session replaces the enforced rules with log-only ones until it ends. */}
+          {results.notice && (
+            <div role="note" style={{ marginBottom: 12, padding: 8, background: '#fff8e6', border: '1px solid #f0d58c', color: '#6b5310', borderRadius: 4 }}>
+              {results.notice}
+            </div>
+          )}
           {results.policies.length === 0 ? (
             <p style={{ color: '#666', fontStyle: 'italic' }}>No policies deployed to this host.</p>
           ) : (
             results.policies.map((policy: any, idx: number) => (
               <div key={idx} style={{ marginBottom: 32, padding: 16, background: '#f9f9f9', borderRadius: 8 }}>
                 <h3 style={{ marginTop: 0 }}>
-                  {policy.policyVersion.policySetName} v{policy.policyVersion.versionNumber}{policy.current && <span className="active-rules-badge" title="The deployment whose rules are currently enforced on this host">ACTIVE NOW</span>}
+                  {policy.policyVersion.policySetName} v{policy.policyVersion.versionNumber}{policy.current && (policy.enforced === false
+                    ? <span className="active-rules-badge" style={{ opacity: 0.6 }} title="Current deployment, but a log-only session runs on the host: its rules are not enforced until the session ends">ACTIVE (suspended by session)</span>
+                    : <span className="active-rules-badge" title="The deployment whose rules are currently enforced on this host">ACTIVE NOW</span>)}
                   <span style={{ marginLeft: 12, fontSize: '0.85em', fontWeight: 'normal', color: '#666' }}>
                     ({policy.policyVersion.status})
                   </span>

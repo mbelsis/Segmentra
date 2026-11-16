@@ -224,7 +224,10 @@ export function k8sRequest(
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           let json: any = null;
-          try { json = text ? JSON.parse(text) : null; } catch { json = { message: text.slice(0, 300) }; }
+          // A body that is not JSON is not a Kubernetes API answer: never echo it (the URL is admin-chosen and the reply
+          // could be anything); only the status code and reason phrase are reported (G-10).
+          try { json = text ? JSON.parse(text) : null; } catch { json = { message: `non-JSON response (HTTP ${res.statusCode ?? 0}${res.statusMessage ? ` ${String(res.statusMessage).slice(0, 60)}` : ''})`, nonJson: true }; }
+          if (json && typeof json === 'object' && typeof json.message === 'string' && json.message.length > 500) json.message = `${json.message.slice(0, 500)}…`;
           resolve({ status: res.statusCode ?? 0, json });
         });
       }
@@ -257,7 +260,9 @@ const npPath = (ns: string, name?: string) =>
 export async function getVersion(conn: K8sConnection): Promise<string> {
   const res = await k8sRequest(conn, 'GET', '/version');
   if (res.status !== 200) throw statusError(res, 'GET /version');
-  return String(res.json?.gitVersion ?? 'unknown');
+  const v = String(res.json?.gitVersion ?? 'unknown');
+  // Shown to every role and stored: only something that looks like a version string.
+  return /^v?\d+\.\d+[\w.+-]{0,40}$/.test(v) ? v : 'unknown';
 }
 
 /** Can the credentials list NetworkPolicies in `namespace`? (read access needed for check/apply) */
@@ -296,13 +301,19 @@ export async function applyNetworkPolicy(conn: K8sConnection, manifest: any, opt
 
 /**
  * Returns false when the policy was already gone. With `uid` the API server deletes only if the live object still
- * has that UID (a delete precondition), so a policy re-created or replaced since it was read is never deleted.
+ * has that UID (a delete precondition), so a policy re-created since it was read is never deleted; with
+ * `resourceVersion` also only if it was not changed since (a server-side apply keeps the UID but bumps the version).
  */
-export async function deleteNetworkPolicy(conn: K8sConnection, ns: string, name: string, opts: { uid?: string } = {}): Promise<boolean> {
-  const res = await k8sRequest(conn, 'DELETE', npPath(ns, name), opts.uid ? { body: { kind: 'DeleteOptions', apiVersion: 'v1', preconditions: { uid: opts.uid } } } : {});
+export async function deleteNetworkPolicy(conn: K8sConnection, ns: string, name: string, opts: { uid?: string; resourceVersion?: string } = {}): Promise<boolean> {
+  const preconditions = {
+    ...(opts.uid ? { uid: opts.uid } : {}),
+    ...(opts.resourceVersion ? { resourceVersion: opts.resourceVersion } : {}),
+  };
+  const hasPre = Object.keys(preconditions).length > 0;
+  const res = await k8sRequest(conn, 'DELETE', npPath(ns, name), hasPre ? { body: { kind: 'DeleteOptions', apiVersion: 'v1', preconditions } } : {});
   if (res.status === 404) return false;
-  if (res.status === 409 && opts.uid) {
-    throw new K8sError(`NetworkPolicy ${ns}/${name} changed while it was being removed (UID precondition failed); nothing was deleted, check it and retry`, 409, 'precondition_failed');
+  if (res.status === 409 && hasPre) {
+    throw new K8sError(`NetworkPolicy ${ns}/${name} changed while it was being removed (UID/resourceVersion precondition failed); nothing was deleted, check it and retry`, 409, 'precondition_failed');
   }
   if (res.status !== 200 && res.status !== 202) throw statusError(res, `delete NetworkPolicy ${ns}/${name}`);
   return true;

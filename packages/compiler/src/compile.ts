@@ -18,6 +18,11 @@ export type RuleDirection = 'IN' | 'OUT' | 'BOTH' | 'FORWARD';
 export type DestinationType = 'CIDR' | 'TAG' | 'VLAN' | 'HOST' | 'IOT_ASSET';
 
 export type PolicyRule = {
+  /**
+   * Stable rule id (database id), optional. Only used to break ties between rules with the same orderIndex,
+   * so the compiled output never depends on the order the rules were passed in (see sortRules).
+   */
+  id?: string | null;
   orderIndex: number;
   /**
    * IN/OUT/BOTH: traffic to/from the host itself (input/output chains).
@@ -308,13 +313,16 @@ export function truncateUtf8(value: string, maxBytes: number): string {
   return out;
 }
 
-/** Strip quotes, backslashes, newlines and control chars; limit to `maxBytes` UTF-8 bytes. */
+/**
+ * Strip quotes, backslashes, `$`, newlines and control chars; limit to `maxBytes` UTF-8 bytes.
+ * `$` starts a variable reference even inside a quoted nft string (`log prefix "a $b"` fails to load).
+ */
 function sanitizeText(value: string | null | undefined, maxBytes: number): string {
   const cleaned = String(value ?? '')
     // Lone surrogates would be encoded as U+FFFD (3 bytes) and are never meaningful text.
     .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f"'`\\]/g, ' ')
+    .replace(/[\u0000-\u001f\u007f"'`\\$]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   return truncateUtf8(cleaned, maxBytes).trim();
@@ -355,11 +363,44 @@ function resolveInterfaceNames(host: Host, scope: InterfaceScope): string[] {
 
 type PreparedSets = Record<string, { v4: string[]; v6: string[] }>;
 
+/** Numeric order of normalized addresses (family, address, prefix length): set contents never depend on input order. */
+function compareAddr(a: Addr, b: Addr): number {
+  if (a.family !== b.family) return a.family - b.family;
+  const [ia, pa] = a.text.split('/');
+  const [ib, pb] = b.text.split('/');
+  const max = a.family === 4 ? 32 : 128;
+  const na = a.family === 4 ? BigInt(ipv4ToInt(ia)) : ipv6ToBigInt(ia);
+  const nb = b.family === 4 ? BigInt(ipv4ToInt(ib)) : ipv6ToBigInt(ib);
+  if (na !== nb) return na < nb ? -1 : 1;
+  return (pa === undefined ? max : Number(pa)) - (pb === undefined ? max : Number(pb));
+}
+
+function sortedAddrs(addrs: Addr[]): Addr[] {
+  return [...addrs].sort(compareAddr);
+}
+
+/**
+ * Rules in evaluation order: orderIndex, then the rule id (when both rules carry one), then input position.
+ * Two rules sharing an orderIndex (ALLOW and DENY on the same traffic) therefore always compile the same way.
+ */
+function sortRules(rules: PolicyRule[]): PolicyRule[] {
+  return rules
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => {
+      if (a.r.orderIndex !== b.r.orderIndex) return a.r.orderIndex - b.r.orderIndex;
+      const ia = a.r.id == null ? null : String(a.r.id);
+      const ib = b.r.id == null ? null : String(b.r.id);
+      if (ia !== null && ib !== null && ia !== ib) return ia < ib ? -1 : 1;
+      return a.i - b.i;
+    })
+    .map((x) => x.r);
+}
+
 function prepareSets(sets: Record<string, string[]>): PreparedSets {
   const out: PreparedSets = {};
   for (const [name, elements] of Object.entries(sets ?? {})) {
     validateSetName(name);
-    const addrs = dedupeAddrs((elements ?? []).map((e) => parseAddr(e, `element of set ${name}`)));
+    const addrs = sortedAddrs(dedupeAddrs((elements ?? []).map((e) => parseAddr(e, `element of set ${name}`))));
     out[name] = {
       v4: addrs.filter((a) => a.family === 4).map((a) => a.text),
       v6: addrs.filter((a) => a.family === 6).map((a) => a.text)
@@ -494,7 +535,7 @@ function prepareProtected(input: CompileInput, sets: PreparedSets): ProtectedDes
   }
   const raw = input.protectedDestinations ?? [];
   if (!Array.isArray(raw)) throw new CompileError('protectedDestinations must be an array of addresses');
-  const addrs = dedupeAddrs(raw.map((a) => parseAddr(a, 'protected destination address')));
+  const addrs = sortedAddrs(dedupeAddrs(raw.map((a) => parseAddr(a, 'protected destination address'))));
   return {
     v4: addrs.filter((a) => a.family === 4).map((a) => a.text),
     v6: addrs.filter((a) => a.family === 6).map((a) => a.text)
@@ -531,7 +572,7 @@ function swarmAllows(sw: SwarmProfile): SwarmAllow[] {
 function swarmPeers(sw: SwarmProfile | null | undefined, fam: Family): string[] {
   if (!sw) return [];
   if (sw.role !== 'manager' && sw.role !== 'worker') throw new CompileError(`Invalid Swarm role "${String(sw.role)}"`);
-  return dedupeAddrs(sw.peerCidrs.map((p) => parseAddr(p, 'Swarm peer address')))
+  return sortedAddrs(dedupeAddrs(sw.peerCidrs.map((p) => parseAddr(p, 'Swarm peer address'))))
     .filter((a) => a.family === fam)
     .map((a) => a.text);
 }
@@ -594,7 +635,7 @@ function nftProtoExpr(r: PolicyRule, ports: Array<[number, number]> | null, fami
  */
 function nftPublishedPortRules(input: CompileInput, sets: PreparedSets): string[] {
   const out: string[] = [];
-  const rulesSorted = [...input.rules].sort((a, b) => a.orderIndex - b.orderIndex);
+  const rulesSorted = sortRules(input.rules);
   for (const r of rulesSorted) {
     if (r.direction !== 'IN' && r.direction !== 'BOTH') continue;
     if (r.protocol === 'icmp') continue;
@@ -605,14 +646,21 @@ function nftPublishedPortRules(input: CompileInput, sets: PreparedSets): string[
     const ifExpr = ifs.length === 0 ? '' : `iifname { ${ifs.map((n) => `"${n}"`).join(', ')} }`;
     for (const t of resolveTargets(r, sets)) {
       const addrExpr = t.nftAddr === null ? '' : `${t.family === 6 ? 'ip6' : 'ip'} saddr ${t.nftAddr}`;
-      let protoExpr = '';
+      // One rule per port / range: nft 1.0.6 (Debian 12) lists an anonymous set on `ct original proto-dst` as
+      // "{ 0x50 [invalid type], ... }", which nft -f cannot load again, so backups, the lockout revert, session
+      // restores and the boot file would all fail. A single element lists as a plain value and reloads.
+      const protoExprs: string[] = [''];
       if (r.protocol === 'tcp' || r.protocol === 'udp') {
-        protoExpr = `meta l4proto ${r.protocol}`;
-        if (ports) protoExpr += ` ct original proto-dst { ${ports.map(([lo, hi]) => (lo === hi ? String(lo) : `${lo}-${hi}`)).join(', ')} }`;
+        protoExprs[0] = `meta l4proto ${r.protocol}`;
+        if (ports) {
+          protoExprs.splice(0, 1, ...ports.map(([lo, hi]) => `meta l4proto ${r.protocol} ct original proto-dst { ${lo === hi ? String(lo) : `${lo}-${hi}`} }`));
+        }
       }
-      const ruleLog = nftRuleLogStmt(r, commentText);
-      if (ruleLog) out.push(['ct status dnat', ifExpr, addrExpr, protoExpr, ruleLog, comment].filter(Boolean).join(' '));
-      out.push(['ct status dnat', ifExpr, addrExpr, protoExpr, r.action === 'ALLOW' ? 'accept' : 'drop', comment].filter(Boolean).join(' '));
+      for (const protoExpr of protoExprs) {
+        const ruleLog = nftRuleLogStmt(r, commentText);
+        if (ruleLog) out.push(['ct status dnat', ifExpr, addrExpr, protoExpr, ruleLog, comment].filter(Boolean).join(' '));
+        out.push(['ct status dnat', ifExpr, addrExpr, protoExpr, r.action === 'ALLOW' ? 'accept' : 'drop', comment].filter(Boolean).join(' '));
+      }
     }
   }
   const external = DOCKER_INTERNAL_IFACES.nft.map((n) => `iifname != "${n}"`).join(' ');
@@ -633,7 +681,7 @@ function nftForwardRules(input: CompileInput, sets: PreparedSets, prot: Protecte
   // Replies of allowed connections (and related ICMP) always pass.
   lines.push('ct state established,related accept');
   if (input.dockerPublishedPorts && !logOnly) lines.push(...nftPublishedDispatch());
-  const rulesSorted = [...input.rules].filter((r) => r.direction === 'FORWARD').sort((a, b) => a.orderIndex - b.orderIndex);
+  const rulesSorted = sortRules(input.rules).filter((r) => r.direction === 'FORWARD');
   for (const r of rulesSorted) {
     const ports = rulePorts(r);
     const commentText = sanitizeText(r.comment, RULE_COMMENT_MAX_BYTES);
@@ -642,23 +690,26 @@ function nftForwardRules(input: CompileInput, sets: PreparedSets, prot: Protecte
       const fam = m.family === 6 ? 'ip6' : 'ip';
       const srcExpr = m.src.nftAddr === null ? '' : `${fam} saddr ${m.src.nftAddr}`;
       const dstExpr = m.dst.nftAddr === null ? '' : `${fam} daddr ${m.dst.nftAddr}`;
-      const tail = logOnly
-        ? [`log prefix "${sanitizeText(`FW-AUDIT: ${r.action} ${commentText || 'forward rule'}`, NFT_LOG_PREFIX_BODY_MAX_BYTES)}: "`, 'accept']
-        : [r.action === 'ALLOW' ? 'accept' : 'drop'];
-      const ruleLog = logOnly ? null : nftRuleLogStmt(r, commentText);
-      if (ruleLog) lines.push([srcExpr, dstExpr, nftProtoExpr(r, ports, m.family), ruleLog, comment].filter(Boolean).join(' '));
-      lines.push([srcExpr, dstExpr, nftProtoExpr(r, ports, m.family), ...tail, comment].filter(Boolean).join(' '));
+      const match = [srcExpr, dstExpr, nftProtoExpr(r, ports, m.family)].filter(Boolean).join(' ');
+      if (logOnly) {
+        lines.push(...nftLogOnlyRules(match, `FW-AUDIT: ${r.action} ${commentText || 'forward rule'}`, comment));
+        continue;
+      }
+      const ruleLog = nftRuleLogStmt(r, commentText);
+      if (ruleLog) lines.push([match, ruleLog, comment].filter(Boolean).join(' '));
+      lines.push([match, r.action === 'ALLOW' ? 'accept' : 'drop', comment].filter(Boolean).join(' '));
     }
   }
   // Default deny for traffic to protected devices; everything else forwarded is untouched.
-  const verdict = logOnly ? 'log prefix "FW-AUDIT: DENY: protected-default: " accept' : 'drop';
-  if (prot.v4.length > 0) {
-    if (!logOnly) lines.push(nftDenyLog('protected', `ip daddr @${NFT_PROTECTED_SET_V4}`));
-    lines.push(`ip daddr @${NFT_PROTECTED_SET_V4} ${verdict} comment "protected_default_deny"`);
-  }
-  if (prot.v6.length > 0) {
-    if (!logOnly) lines.push(nftDenyLog('protected', `ip6 daddr @${NFT_PROTECTED_SET_V6}`));
-    lines.push(`ip6 daddr @${NFT_PROTECTED_SET_V6} ${verdict} comment "protected_default_deny"`);
+  for (const [fam, setName, n] of [['ip', NFT_PROTECTED_SET_V4, prot.v4.length], ['ip6', NFT_PROTECTED_SET_V6, prot.v6.length]] as const) {
+    if (n === 0) continue;
+    const match = `${fam} daddr @${setName}`;
+    if (logOnly) {
+      lines.push(...nftLogOnlyRules(match, 'FW-AUDIT: DENY: protected-default', 'comment "protected_default_deny"'));
+    } else {
+      lines.push(nftDenyLog('protected', match));
+      lines.push(`${match} drop comment "protected_default_deny"`);
+    }
   }
   return lines;
 }
@@ -673,31 +724,37 @@ function compileNft(input: CompileInput, logOnly: boolean): string {
   const T = NFT_TABLE_NAME;
   const inputRules: string[] = [];
   const outputRules: string[] = [];
-  const logStmt = (label: string) => (logOnly ? `log prefix "${sanitizeText(`FW-AUDIT: ${label}`, NFT_LOG_PREFIX_BODY_MAX_BYTES)}: " ` : '');
+  /** Baseline allow: enforced = one accept rule; log-only = log the first packet of new connections, then accept. */
+  const baselineAccept = (match: string, label: string, comment: string) => {
+    if (logOnly) inputRules.push(...nftLogOnlyRules(match, `FW-AUDIT: ALLOW: ${label}`, comment));
+    else inputRules.push(`${match} accept ${comment}`);
+  };
 
   // --- Baseline ---
-  inputRules.push(`iif "lo" ${logStmt('ALLOW: loopback')}accept`);
-  inputRules.push(`ct state established,related ${logStmt('ALLOW: established')}accept`);
+  // Loopback and replies of allowed connections are never logged, also not in log-only mode: they are not new flows,
+  // and logging every packet of an established connection floods the kernel log during a session.
+  inputRules.push('iif "lo" accept');
+  inputRules.push('ct state established,related accept');
   // IPv6 neighbor discovery must never be dropped or IPv6 connectivity breaks.
   inputRules.push(
     `icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert } accept comment "ipv6_nd"`
   );
-  // Log-only: replies to inbound connections (and later packets of outbound ones) are not new
-  // flows; without this they are logged by the output catch-all as outbound traffic to
-  // ephemeral ports and turned into bogus OUT recommendations.
-  if (logOnly) outputRules.push('ct state established,related accept');
-  for (const cidr of mgmt.v4) {
-    inputRules.push(`ip saddr ${cidr} tcp dport ${mgmt.port} ${logStmt('ALLOW: mgmt_ssh')}accept comment "mgmt_ssh"`);
-  }
-  for (const cidr of mgmt.v6) {
-    inputRules.push(`ip6 saddr ${cidr} tcp dport ${mgmt.port} ${logStmt('ALLOW: mgmt_ssh')}accept comment "mgmt_ssh"`);
-  }
+  // DHCPv6 replies (server link-local:547 -> client link-local:546) answer a multicast Solicit, so conntrack sees them
+  // as NEW: without this a host addressed by stateful DHCPv6 loses its IPv6 lease (every distro firewall allows it).
+  inputRules.push(`ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept comment "dhcpv6_client"`);
+  // Output path is stateful (enforced and log-only): loopback and replies of allowed connections pass before any OUT
+  // rule, so an OUT/BOTH DENY never drops the replies of allowed inbound connections, management SSH or 127.0.0.1.
+  // In log-only mode it also keeps replies from being logged as outbound flows to ephemeral ports.
+  outputRules.push('oif "lo" accept');
+  outputRules.push('ct state established,related accept');
+  for (const cidr of mgmt.v4) baselineAccept(`ip saddr ${cidr} tcp dport ${mgmt.port}`, 'mgmt_ssh', 'comment "mgmt_ssh"');
+  for (const cidr of mgmt.v6) baselineAccept(`ip6 saddr ${cidr} tcp dport ${mgmt.port}`, 'mgmt_ssh', 'comment "mgmt_ssh"');
   if (mgmt.fallbackV4 && mgmt.fallbackV6) {
-    inputRules.push(`tcp dport ${mgmt.port} ${logStmt('ALLOW: mgmt_ssh_fallback')}accept comment "mgmt_ssh_fallback"`);
+    baselineAccept(`tcp dport ${mgmt.port}`, 'mgmt_ssh_fallback', 'comment "mgmt_ssh_fallback"');
   } else if (mgmt.fallbackV4) {
-    inputRules.push(`meta nfproto ipv4 tcp dport ${mgmt.port} ${logStmt('ALLOW: mgmt_ssh_fallback')}accept comment "mgmt_ssh_fallback"`);
+    baselineAccept(`meta nfproto ipv4 tcp dport ${mgmt.port}`, 'mgmt_ssh_fallback', 'comment "mgmt_ssh_fallback"');
   } else if (mgmt.fallbackV6) {
-    inputRules.push(`meta nfproto ipv6 tcp dport ${mgmt.port} ${logStmt('ALLOW: mgmt_ssh_fallback')}accept comment "mgmt_ssh_fallback"`);
+    baselineAccept(`meta nfproto ipv6 tcp dport ${mgmt.port}`, 'mgmt_ssh_fallback', 'comment "mgmt_ssh_fallback"');
   }
 
   // --- Docker Swarm cluster ports from the other nodes (always, ahead of policy rules) ---
@@ -708,13 +765,13 @@ function compileNft(input: CompileInput, logOnly: boolean): string {
       const addr = `${fam === 6 ? 'ip6' : 'ip'} saddr ${peers.length === 1 ? peers[0] : `{ ${peers.join(', ')} }`}`;
       for (const a of swarmAllows(input.swarm)) {
         const proto = a.proto === 'esp' ? 'meta l4proto esp' : `${a.proto} dport ${a.port}`;
-        inputRules.push(`${addr} ${proto} ${logStmt(`ALLOW: ${a.label}`)}accept comment "${a.label}"`);
+        baselineAccept(`${addr} ${proto}`, a.label, `comment "${a.label}"`);
       }
     }
   }
 
   // --- Policy rules, in user-defined order_index order (no reordering) ---
-  const rulesSorted = [...input.rules].sort((a, b) => a.orderIndex - b.orderIndex);
+  const rulesSorted = sortRules(input.rules);
   for (const r of rulesSorted) {
     validateRuleEnums(r);
     if (r.direction === 'FORWARD') continue; // forward chain, see nftForwardRules
@@ -738,23 +795,25 @@ function compileNft(input: CompileInput, logOnly: boolean): string {
         const ifExpr = ifs.length === 0 ? '' : `${chain === 'input' ? 'iifname' : 'oifname'} { ${ifs.map((n) => `"${n}"`).join(', ')} }`;
         const dir = chain === 'input' ? 'saddr' : 'daddr';
         const addrExpr = t.nftAddr === null ? '' : `${t.family === 6 ? 'ip6' : 'ip'} ${dir} ${t.nftAddr}`;
-        const tail = logOnly
-          ? [`log prefix "${sanitizeText(`FW-AUDIT: ${r.action} ${commentText || 'rule'}`, NFT_LOG_PREFIX_BODY_MAX_BYTES)}: "`, 'accept']
-          : [action];
-        const ruleLog = logOnly ? null : nftRuleLogStmt(r, commentText);
-        if (ruleLog) (chain === 'input' ? inputRules : outputRules).push([ifExpr, addrExpr, protoExpr, ruleLog, comment].filter(Boolean).join(' '));
-        const line = [ifExpr, addrExpr, protoExpr, ...tail, comment].filter(Boolean).join(' ');
-        (chain === 'input' ? inputRules : outputRules).push(line);
+        const target = chain === 'input' ? inputRules : outputRules;
+        const match = [ifExpr, addrExpr, protoExpr].filter(Boolean).join(' ');
+        if (logOnly) {
+          target.push(...nftLogOnlyRules(match, `FW-AUDIT: ${r.action} ${commentText || 'rule'}`, comment));
+          return;
+        }
+        const ruleLog = nftRuleLogStmt(r, commentText);
+        if (ruleLog) target.push([match, ruleLog, comment].filter(Boolean).join(' '));
+        target.push([match, action, comment].filter(Boolean).join(' '));
       };
       if (r.direction === 'IN' || r.direction === 'BOTH') emit('input');
       if (r.direction === 'OUT' || r.direction === 'BOTH') emit('output');
     }
   }
 
-  // In log-only mode, add catch-all rules to log all remaining traffic
+  // In log-only mode, log the first packet of every remaining new connection (rate limited; the chain policy accepts).
   if (logOnly) {
-    inputRules.push('log prefix "FW-AUDIT: ALLOW: catch-all: " accept');
-    outputRules.push('log prefix "FW-AUDIT: ALLOW: catch-all: " accept');
+    inputRules.push(`ct state new ${LOG_ONLY_RATE_NFT} log prefix "FW-AUDIT: ALLOW: catch-all: " accept`);
+    outputRules.push(`ct state new ${LOG_ONLY_RATE_NFT} log prefix "FW-AUDIT: ALLOW: catch-all: " accept`);
   } else if ((input.defaultInputAction ?? 'DROP') === 'DROP') {
     // Falls through to the chain's drop policy.
     inputRules.push(nftDenyLog('default'));
@@ -810,6 +869,9 @@ function compileNft(input: CompileInput, logOnly: boolean): string {
     for (const r of forwardRules) lines.push(`    ${r}`);
     lines.push('  }');
   }
+  // Marker of a log-only (learning / policy test) table: an empty regular chain, a name no policy text can produce.
+  // The host scripts use it to never persist a log-only table for reboots (see SEGMENTRA_NFT_SH nft_render).
+  if (logOnly) lines.push(`  chain ${NFT_LOG_ONLY_MARKER_CHAIN} {`, '  }');
   lines.push('}');
   return lines.join('\n') + '\n';
 }
@@ -825,6 +887,27 @@ function compileNft(input: CompileInput, logOnly: boolean): string {
  */
 const RULE_LOG_RATE_NFT = 'limit rate 5/second burst 10 packets';
 const RULE_LOG_RATE_IPT = '-m limit --limit 5/sec --limit-burst 10';
+/**
+ * Log-only (Firewall Learning / policy test) rulesets log only the FIRST packet of NEW connections, with a per-rule
+ * rate limit, never loopback or established traffic: one line per connection instead of one per packet, and a flood
+ * of new connections cannot flood the kernel log. Each logging rule is followed by a plain accept of the same match,
+ * so a packet over the limit is still attributed to its rule (it never falls through to a later rule's log).
+ */
+const LOG_ONLY_RATE_NFT = 'limit rate 100/second burst 500 packets';
+const LOG_ONLY_RATE_IPT = '-m limit --limit 100/sec --limit-burst 500';
+/** Empty chain declared only in log-only nft tables (compiler-controlled marker, see compileNft). */
+export const NFT_LOG_ONLY_MARKER_CHAIN = 'log_only_mode';
+/** Comment of the no-op first rule of SEGMENTRA-IN in log-only iptables fragments (compiler-controlled marker). */
+export const IPT_LOG_ONLY_MARKER = 'segmentra:log_only_mode';
+
+/** Log-only rule pair: log new connections (rate limited) and accept, then accept the rest of the same match. */
+function nftLogOnlyRules(match: string, prefixBody: string, comment: string): string[] {
+  const prefix = sanitizeText(prefixBody, NFT_LOG_PREFIX_BODY_MAX_BYTES);
+  return [
+    [match, 'ct state new', LOG_ONLY_RATE_NFT, `log prefix "${prefix}: "`, 'accept', comment].filter(Boolean).join(' '),
+    [match, 'accept', comment].filter(Boolean).join(' ')
+  ];
+}
 /**
  * Default-deny logging on enforced rulesets: always rate limited (a host can receive a lot of unwanted
  * traffic) and in front of the drop, so the limit never changes the verdict. Labels stay short: the
@@ -851,6 +934,11 @@ function iptRuleLogTarget(r: PolicyRule, commentText: string): string | null {
 function iptLogPrefix(label: string): string {
   const body = sanitizeText(`FW-AUDIT: ${label}`, IPT_LOG_PREFIX_BODY_MAX_BYTES);
   return `"${body}: "`;
+}
+
+/** Log-only LOG target: new connections only, rate limited (see LOG_ONLY_RATE_NFT). */
+function iptLogOnlyTail(label: string): string {
+  return `-m conntrack --ctstate NEW ${LOG_ONLY_RATE_IPT} -j LOG --log-prefix ${iptLogPrefix(label)}`;
 }
 
 /** Split port ranges into multiport-compatible chunks (max 15 slots, a range uses 2). */
@@ -937,26 +1025,32 @@ function compileIptablesFamily(input: CompileInput, logOnly: boolean, fam: Famil
   // would leave every Segmentra allow dependent on a second UFW user rule.
   const ALLOW = input.host.firewallBackend === 'ufw' ? 'ACCEPT' : 'RETURN';
 
-  // Baseline traffic is always allowed (also in log-only mode, where it is logged first).
-  const baselineAccept = (match: string, label: string) => {
-    if (logOnly) push(`-A ${IN} ${match} ${iptComment(label)} -j LOG --log-prefix ${iptLogPrefix(`ALLOW: ${label}`)}`);
+  // Baseline traffic is always allowed (in log-only mode the first packet of a new connection is logged first).
+  const baselineAccept = (match: string, label: string, log = true) => {
+    if (logOnly && log) push(`-A ${IN} ${match} ${iptComment(label)} ${iptLogOnlyTail(`ALLOW: ${label}`)}`);
     push(`-A ${IN} ${match} ${iptComment(label)} -j ${ALLOW}`);
   };
 
-  baselineAccept('-i lo', 'loopback');
-  baselineAccept('-m conntrack --ctstate ESTABLISHED,RELATED', 'established');
+  // Compiler-controlled marker of a log-only fragment (no target: counts only). The host scripts never persist it.
+  if (logOnly) push(`-A ${IN} -m comment --comment "${IPT_LOG_ONLY_MARKER}"`);
+  // Loopback and replies of allowed connections are never logged (see compileNft).
+  baselineAccept('-i lo', 'loopback', false);
+  baselineAccept('-m conntrack --ctstate ESTABLISHED,RELATED', 'established', false);
   if (fam === 6 && input.host.firewallBackend === 'ufw') {
     for (const type of [1, 2, 3, 4]) {
       baselineAccept(`-p ipv6-icmp --icmpv6-type ${type}`, 'ipv6-control');
     }
   }
-  // Log-only: don't log reply traffic as new outbound flows (see compileNft).
-  if (logOnly) push(`-A ${OUT} -m conntrack --ctstate ESTABLISHED,RELATED ${iptComment('established')} -j RETURN`);
+  // Stateful output path in enforced and log-only mode (see compileNft): loopback and replies first.
+  push(`-A ${OUT} -o lo ${iptComment('loopback')} -j ${ALLOW}`);
+  push(`-A ${OUT} -m conntrack --ctstate ESTABLISHED,RELATED ${iptComment('established')} -j ${ALLOW}`);
   if (fam === 6) {
     // IPv6 neighbor discovery must never be dropped or IPv6 connectivity breaks.
     for (const t of ['neighbour-solicitation', 'neighbour-advertisement', 'router-solicitation', 'router-advertisement']) {
       push(`-A ${IN} -p ipv6-icmp -m icmp6 --icmpv6-type ${t} ${iptComment('ipv6_nd')} -j ${ALLOW}`);
     }
+    // DHCPv6 replies to the client (see compileNft).
+    push(`-A ${IN} -s fe80::/10 -p udp -m udp --sport 547 --dport 546 ${iptComment('dhcpv6_client')} -j ${ALLOW}`);
   }
   for (const cidr of fam === 4 ? mgmt.v4 : mgmt.v6) {
     baselineAccept(`-p tcp -s ${cidr} --dport ${mgmt.port}`, 'mgmt_ssh');
@@ -974,7 +1068,7 @@ function compileIptablesFamily(input: CompileInput, logOnly: boolean, fam: Famil
     }
   }
 
-  const rulesSorted = [...input.rules].sort((a, b) => a.orderIndex - b.orderIndex);
+  const rulesSorted = sortRules(input.rules);
   for (const r of rulesSorted) {
     validateRuleEnums(r);
     if (r.direction === 'FORWARD') continue; // SEGMENTRA-FWD, emitted below
@@ -1001,9 +1095,9 @@ function compileIptablesFamily(input: CompileInput, logOnly: boolean, fam: Famil
             for (const p of portArgs) {
               const match = `-A ${chainName} ${ifaceFlag} ${proto} ${remote} ${p} ${comment}`;
               if (logOnly) {
-                // Log-only never changes the verdict: log, then hand the packet
-                // back to the rest of the built-in chain.
-                push(`${match} -j LOG --log-prefix ${iptLogPrefix(`${r.action} ${commentText || 'rule'}`)}`);
+                // Log-only never changes the verdict: log (new connections, rate limited), then hand the
+                // packet back to the rest of the built-in chain.
+                push(`${match} ${iptLogOnlyTail(`${r.action} ${commentText || 'rule'}`)}`);
                 push(`${match} -j RETURN`);
               } else {
                 const ruleLog = iptRuleLogTarget(r, commentText);
@@ -1020,9 +1114,9 @@ function compileIptablesFamily(input: CompileInput, logOnly: boolean, fam: Famil
   }
 
   if (logOnly) {
-    push(`-A ${IN} ${iptComment('catch_all')} -j LOG --log-prefix "FW-AUDIT: ALLOW: catch-all: "`);
+    push(`-A ${IN} ${iptComment('catch_all')} ${iptLogOnlyTail('ALLOW: catch-all')}`);
     push(`-A ${IN} ${iptComment('default')} -j RETURN`);
-    push(`-A ${OUT} ${iptComment('catch_all')} -j LOG --log-prefix "FW-AUDIT: ALLOW: catch-all: "`);
+    push(`-A ${OUT} ${iptComment('catch_all')} ${iptLogOnlyTail('ALLOW: catch-all')}`);
   } else {
     if (logDenies && !defaultAccept) push(iptDenyLog('default', `-A ${IN}`));
     push(`-A ${IN} ${iptComment('default')} -j ${defaultAccept ? 'RETURN' : 'DROP'}`);
@@ -1091,7 +1185,7 @@ function compileIptablesFamily(input: CompileInput, logOnly: boolean, fam: Famil
             for (const p of iptPortArgs(ports)) {
               const match = `-A ${FWD} ${proto} ${sa ? `-s ${sa}` : ''} ${da ? `-d ${da}` : ''} ${p} ${comment}`;
               if (logOnly) {
-                push(`${match} -j LOG --log-prefix ${iptLogPrefix(`${r.action} ${commentText || 'fwd rule'}`)}`);
+                push(`${match} ${iptLogOnlyTail(`${r.action} ${commentText || 'fwd rule'}`)}`);
                 push(`${match} -j RETURN`);
               } else {
                 const ruleLog = iptRuleLogTarget(r, commentText);
@@ -1106,7 +1200,7 @@ function compileIptablesFamily(input: CompileInput, logOnly: boolean, fam: Famil
     for (const addr of fam === 4 ? prot.v4 : prot.v6) {
       const match = `-A ${FWD} -d ${addr} ${iptComment('protected_default_deny')}`;
       if (logOnly) {
-        push(`${match} -j LOG --log-prefix "FW-AUDIT: DENY: protected: "`);
+        push(`${match} ${iptLogOnlyTail('DENY: protected')}`);
         push(`${match} -j RETURN`);
       } else {
         if (logDenies) push(iptDenyLog('protected', `-A ${FWD} -d ${addr}`));
@@ -1147,7 +1241,10 @@ function compileFirewalld(input: CompileInput): string {
     for (const address of family === 4 ? mgmt.v4 : mgmt.v6) emit('segmentra-in', family, address, null, 'tcp', [[mgmt.port, mgmt.port]], 'ALLOW');
     if (family === 4 ? mgmt.fallbackV4 : mgmt.fallbackV6) emit('segmentra-in', family, null, null, 'tcp', [[mgmt.port, mgmt.port]], 'ALLOW');
   }
-  for (const r of [...input.rules].sort((a, b) => a.orderIndex - b.orderIndex)) {
+  // DHCPv6 replies from a link-local server (the policy's DROP target is evaluated before the zone's dhcpv6-client
+  // service). A rich rule takes one port element, so the server source port is not matched (as in that service).
+  emit('segmentra-in', 6, 'fe80::/10', null, 'udp', [[546, 546]], 'ALLOW');
+  for (const r of sortRules(input.rules)) {
     validateRuleEnums(r);
     const ports = rulePorts(r);
     if (r.direction !== 'FORWARD' && ruleScope(r, input).type !== 'ALL_INTERFACES') {

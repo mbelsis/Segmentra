@@ -9,7 +9,7 @@ bfile=
 case "$mode" in
   apply|apply-audit) pol=${3:-}; legacy=${4:-} ;;
   remove) pol=; legacy=${3:-} ;;
-  backup|restore) pol=; legacy=; bfile=${3:-}
+  backup|restore) pol=; legacy=; bfile=${3:-}; lenient=${4:-}
     if [ -z "$bfile" ]; then echo "segmentra-iptables: $mode needs a backup file argument" >&2; exit 2; fi ;;
   persist|unpersist|check) pol=; legacy= ;;
   *) echo "segmentra-iptables: invalid mode '$mode'" >&2; exit 2 ;;
@@ -111,6 +111,9 @@ remove_chains() {
 }
 
 legacy_cleanup() {
+  # Only hosts still on the legacy full-table design (no SEGMENTRA-IN jump before this run) can have legacy rules.
+  # On every other host the rules directly in INPUT/OUTPUT belong to the admin or other tools, whatever their comments.
+  [ "$had_jump" = 0 ] || return 0
   use_file=0
   if [ "$had_jump" = 0 ] && [ -n "$legacy" ] && [ -s "$legacy" ] && grep -Eq '^-A (INPUT|OUTPUT) ' "$legacy"; then
     # Load the legacy rules into scratch chains so iptables-save prints them in
@@ -138,7 +141,8 @@ legacy_cleanup() {
       for (i = 1; i <= n; i++) {
         r = rest[i]; c = ch[i]
         if (r == "-j SEGMENTRA-IN" || r == "-j SEGMENTRA-OUT" || r == "-j SEGMENTRA-FWD") continue
-        ours = (r ~ /--comment "?(segmentra|mgmt_ssh)/) || (r ~ /--log-prefix "FW-AUDIT:/)
+        # The legacy design wrote no rule comments; its only marker is the FW-AUDIT LOG prefix of learning rules.
+        ours = (r ~ /-j LOG --log-prefix "FW-AUDIT: (ALLOW|DENY)[ :]/)
         if (!ours && usefile == 1) {
           if (c == "INPUT" && li[r] > 0) { li[r]--; ours = 1 }
           else if (c == "OUTPUT" && lo[r] > 0) { lo[r]--; ours = 1 }
@@ -227,7 +231,7 @@ is_legacy() {
   if save_has_jump "$1" INPUT $IN; then return 1; fi
   if awk '
     substr($0, 1, 1) == "*" { inf = ($0 == "*filter"); next }
-    inf && /^-A (INPUT|OUTPUT) / && (/--comment "?(segmentra|mgmt_ssh)/ || /--log-prefix "FW-AUDIT:/) { f = 1 }
+    inf && /^-A (INPUT|OUTPUT) / && /-j LOG --log-prefix "FW-AUDIT: (ALLOW|DENY)[ :]/ { f = 1 }
     END { exit !f }' "$1"; then return 0; fi
   if awk '
     substr($0, 1, 1) == "*" { inf = ($0 == "*filter"); next }
@@ -258,6 +262,20 @@ backup_state() {
   if save_has_jump "$tmpd/full" FORWARD $FWD; then jf=1; fi
   if save_has_jump "$tmpd/full" $DU $FWD; then jd=1; fi
   if is_legacy "$tmpd/full"; then lg=1; fi
+  # A backup that cannot be restored would make the rollback, the lockout revert and session restores fail AFTER the
+  # firewall was changed: check it now (--test parses and builds the ruleset without committing it).
+  bad=
+  if [ "$lg" = 1 ]; then
+    if ! $restore --test -T filter < "$tmpd/full" > "$tmpd/chkerr" 2>&1; then bad="the complete filter table"; fi
+  elif [ -s "$tmpd/frag" ]; then
+    if ! { echo '*filter'; cat "$tmpd/frag"; echo COMMIT; } | $restore --test --noflush > "$tmpd/chkerr" 2>&1; then bad="chains $IN/$OUT/$FWD"; fi
+  fi
+  if [ -n "$bad" ]; then
+    if [ "$lenient" != keep-unloadable ]; then
+      echo "segmentra-iptables: the backup of $bad cannot be restored ($restore --test: $(tr '\n' ' ' < "$tmpd/chkerr" | cut -c1-400)); no backup written, nothing was changed" >&2; exit 4
+    fi
+    warn "the backup of $bad cannot be restored (kept for reference only)"
+  fi
   {
     echo "$V2HDR"
     echo "# Segmentra's own filter-table state only (chains $IN/$OUT/$FWD + INPUT/OUTPUT/FORWARD jumps)."
@@ -457,7 +475,9 @@ ipt_render() {
   # A DOCKER-USER -> SEGMENTRA-FWD jump needs the chain declared in the saved file: iptables-restore at boot
   # runs before Docker, and Docker adopts the existing chain.
   if save_has_jump "$tmpd/psave" $DU $FWD; then echo ":$DU - [0:0]" >> "$tmpd/pdecl"; fi
-  if grep -q 'FW-AUDIT: ALLOW: catch-all' "$tmpd/pfrag"; then return 2; fi
+  # Log-only fragments start with a compiler-controlled no-op marker rule; the exact catch-all LOG rule identifies
+  # log-only fragments of older versions. Whole-line matches: no rule comment can produce these lines.
+  if grep -Eqx -- '-A SEGMENTRA-IN -m comment --comment "?segmentra:log_only_mode"?|-A SEGMENTRA-IN -m comment --comment "?segmentra:catch_all"? -j LOG --log-prefix "FW-AUDIT: ALLOW: catch-all: "' "$tmpd/pfrag"; then return 2; fi
   {
     if save_has_jump "$tmpd/psave" INPUT $IN; then echo "-A INPUT -j $IN"; fi
     if save_has_jump "$tmpd/psave" OUTPUT $OUT; then echo "-A OUTPUT -j $OUT"; fi
@@ -540,6 +560,11 @@ ipt_persist() {
     elif [ "$rr" = 0 ]; then ipt_merge /dev/null > "$tmpd/pnew"; havenew=1; fi
   fi
   if [ "$pm" != check ] && [ "$blockall" = 0 ] && [ "$havenew" = 1 ] && { [ "$pkg" = 1 ] || [ -f "$IFILE" ]; }; then
+    # Never write a saved rules file the boot service cannot load: it would fail as a whole at boot.
+    if ! $restore --test < "$tmpd/pnew" > "$tmpd/chkerr" 2>&1; then
+      pwarn boot_file_invalid "the merged $IFILE would not load ($restore --test: $(tr '\n' ' ' < "$tmpd/chkerr" | cut -c1-300)); it was not changed"
+      presult not_persisted none error; return 0
+    fi
     if ! replace_file "$IFILE" "$tmpd/pnew" 600; then
       pwarn write_failed "could not write $IFILE"; presult not_persisted none error; exit 4
     fi

@@ -7,7 +7,7 @@ const COLOR: Record<Level, string> = { error: '#a63d2f', warn: '#b26a00', info: 
 const ORDER: Record<Level, number> = { error: 0, warn: 1, info: 2, ok: 3 };
 
 /** Turn the host readiness result (technical messages from the host checks) into short, plain-language findings. */
-export function explainReadiness(result: any): { items: Item[]; raw: string[] } {
+function explainReadiness(result: any): { items: Item[]; raw: string[] } {
   const items: Item[] = [];
   const warnings: string[] = Array.isArray(result.warnings) ? result.warnings : [];
   const errors: string[] = Array.isArray(result.errors) ? result.errors : [];

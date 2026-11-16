@@ -11,6 +11,7 @@ import {
 import { cidrContains } from './ip-utils.js';
 import { COMPILER_PROTOCOLS, type CommunicationFlow } from './log-parser.js';
 import { createDraftVersion, insertRule, loadVersionRules, lockPolicySetAndGetBase } from './policy-version-clone.js';
+import { availablePolicySetName, recordPolicyVersionEditor } from '../lib/policy-editors.js';
 
 // Well-known service ports for confidence scoring
 const KNOWN_SERVICE_PORTS: Record<number, string> = {
@@ -435,7 +436,7 @@ export async function applyRecommendation(
       const { rows: ps } = await client.query(
         `INSERT INTO policy_sets (name, description, scope_type, created_by)
          VALUES ($1, $2, 'HOST_LIST', $3) RETURNING id`,
-        [`Recommended: ${hostname}`, `Auto-generated from audit recommendation`, userId]
+        [await availablePolicySetName(client, `Recommended: ${hostname}`), `Auto-generated from audit recommendation`, userId]
       );
       targetPolicySetId = ps[0].id as string;
       await client.query(
@@ -465,6 +466,7 @@ export async function applyRecommendation(
       changeSummary: `Audit recommendation: ${toAppend.length} rule(s) appended to v${base?.version_number ?? 0} — review rule order before submitting`,
       createdBy: userId,
     });
+    await recordPolicyVersionEditor(client, versionId, userId);
 
     let orderIndex = 0;
     for (const r of existingRules) {

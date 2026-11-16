@@ -3,6 +3,7 @@ import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 
 import { api } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
+import { ChangePasswordDialog } from './ChangePasswordDialog';
 
 const sectionLabel = (text: string) => (
   <div style={{
@@ -31,6 +32,7 @@ export function AppShell() {
   // Counters in the menu: versions waiting for my decision (approvers) and my versions that were rejected (authors).
   const [pendingCount, setPendingCount] = useState(0);
   const [rejectedCount, setRejectedCount] = useState(0);
+  const [showChangePassword, setShowChangePassword] = useState(false);
   useEffect(() => {
     let alive = true;
     const load = () => {
@@ -94,7 +96,12 @@ export function AppShell() {
               </div>
             </div>
           )}
-          <div style={{ marginBottom: 12 }}>
+          <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {username && (
+              <button type="button" className="btn-secondary" onClick={() => setShowChangePassword(true)}>
+                Change password
+              </button>
+            )}
             <button
               onClick={() => {
                 // api.logout clears the token synchronously before the (best effort) API call.
@@ -117,6 +124,7 @@ export function AppShell() {
       <main className="card">
         <Outlet />
       </main>
+      {showChangePassword && <ChangePasswordDialog onClose={() => setShowChangePassword(false)} />}
     </div>
   );
 }

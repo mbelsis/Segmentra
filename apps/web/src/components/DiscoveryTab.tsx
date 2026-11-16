@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 
-import { api, errorMessage } from '../lib/api';
+import { api, errorMessage, isApiError } from '../lib/api';
 
 type TargetForm = {
   key: number;
@@ -377,7 +377,12 @@ export function DiscoveryTab(props: {
       setHistoryProfileId(p.id);
       await Promise.all([loadProfiles(), loadRuns(p.id)]);
     } catch (e) {
-      setError(errorMessage(e));
+      if (isApiError(e) && e.code === 'discovery_targets_changed') {
+        // The message already lists what changed (details); re-saving the profile approves the current networks.
+        setError(`${e.message} ${canManage ? 'Edit the profile, review its targets and save it again, then run it.' : 'Ask an admin to review and re-save the profile.'}`);
+      } else {
+        setError(errorMessage(e));
+      }
     } finally {
       setStartingRunId(null);
     }

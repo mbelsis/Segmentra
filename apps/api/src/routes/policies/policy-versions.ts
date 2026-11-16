@@ -6,9 +6,21 @@ import { ACTIVE_TEST_SESSION_STATUSES } from '../../services/host-lock.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { comparePolicyVersions } from '../../services/policy-diff.js';
 import { isPolicyVersionHighRisk } from '../../services/high-risk.js';
-import { recordPolicyVersionEditor } from '../../lib/policy-editors.js';
+import { RULE_ORDER_SQL, lockPolicySetNextVersionNumber, recordPolicyVersionEditor, versionContentHash } from '../../lib/policy-editors.js';
+import { unresolvedRuleReferences } from '../../lib/rule-references.js';
+import { auditRequest } from '../../services/audit.js';
 import { notifyPolicyVersionEvent } from '../../services/notifications.js';
-import { interfaceNamesSchema, interfaceRolesSchema, interfaceScopeTypeSchema } from '../../lib/rule-validation.js';
+import {
+  interfaceNamesSchema,
+  interfaceRolesSchema,
+  interfaceScopeTypeSchema,
+  ruleCommentSchema,
+  validateRuleSemantics
+} from '../../lib/rule-validation.js';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Most sample hosts one impact-diff request may compile for (each host compiles both versions). */
+export const MAX_IMPACT_DIFF_HOSTS = 50;
 
 export const policyVersionsRouter = Router();
 policyVersionsRouter.use(requireAuth);
@@ -53,18 +65,46 @@ const createVersionSchema = z.object({
 });
 
 /**
- * Lock the policy set row and compute the next version number inside the caller's transaction,
- * so concurrent creates/clones can't pick the same number (backed by the unique index from migration 025).
- * Returns null if the policy set does not exist.
+ * Lock the policy set row and compute the next version number inside the caller's transaction, so concurrent
+ * creates/clones can't pick the same number (unique index from migration 025) and a deleted version's number is
+ * never handed out again (migration 046). Returns null if the policy set does not exist.
  */
-async function nextVersionNumber(client: { query: (text: string, params?: any[]) => Promise<any> }, policySetId: string): Promise<number | null> {
-  const ps = await client.query(`SELECT id FROM policy_sets WHERE id=$1 FOR UPDATE`, [policySetId]);
-  if (!ps.rows[0]) return null;
-  const latest = await client.query(
-    `SELECT COALESCE(MAX(version_number), 0)::int AS v FROM policy_versions WHERE policy_set_id=$1`,
-    [policySetId]
+const nextVersionNumber = lockPolicySetNextVersionNumber;
+
+/**
+ * Why a version cannot be submitted: rules the API would refuse today (e.g. combined by a race, or stored before a
+ * validation existed), interface scopes that match no interface (the compiler refuses them), and TAG / VLAN / HOST /
+ * IoT asset references that no longer exist (the rule would silently match nothing).
+ */
+export async function versionSubmitProblems(
+  db: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> },
+  version: { id: string; interface_scope_type: string | null; interface_scope_roles: string[] | null; interface_scope_names: string[] | null }
+): Promise<{ problems: string[]; ruleCount: number }> {
+  const problems: string[] = [];
+  const emptyScope = (type: string | null, roles: string[] | null, names: string[] | null) =>
+    (type === 'INTERFACE_NAME' && !(names ?? []).length) || (type === 'INTERFACE_ROLE' && !(roles ?? []).length);
+  if (emptyScope(version.interface_scope_type, version.interface_scope_roles, version.interface_scope_names)) {
+    problems.push(`The policy interface scope ${version.interface_scope_type} lists no ${version.interface_scope_type === 'INTERFACE_NAME' ? 'interface names' : 'roles'}, so it matches no interface; add some or use ALL_INTERFACES`);
+  }
+  const { rows: rules } = await db.query(
+    `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
+    [version.id]
   );
-  return (latest.rows[0]?.v ?? 0) + 1;
+  for (const r of rules) {
+    const label = `Rule #${r.order_index}`;
+    for (const m of validateRuleSemantics({
+      protocol: r.protocol, ports: r.ports, sourceType: r.source_type, sourceValue: r.source_value,
+      direction: r.direction ?? 'IN', destinationType: r.destination_type ?? null, destinationValue: r.destination_value ?? null
+    })) problems.push(`${label}: ${m}`);
+    if (r.comment != null && r.comment !== '' && !ruleCommentSchema.safeParse(r.comment).success) {
+      problems.push(`${label}: the comment contains characters that are not allowed (quotes, backslashes, backticks, $ or line breaks) or is longer than 255 characters`);
+    }
+    if (r.use_policy_interface_scope === false && emptyScope(r.interface_scope_type, r.interface_scope_roles, r.interface_scope_names)) {
+      problems.push(`${label}: its interface scope ${r.interface_scope_type} lists nothing, so it matches no interface`);
+    }
+  }
+  problems.push(...(await unresolvedRuleReferences(rules, db)));
+  return { problems, ruleCount: rules.length };
 }
 
 // Write operations require operator/admin
@@ -101,6 +141,13 @@ policyVersionsRouter.post('/policy-sets/:id/versions', requireRole('operator', '
       ]
     );
     await recordPolicyVersionEditor(client, rows[0].id, userId);
+    await auditRequest(req, {
+      action: 'POLICY_VERSION_CREATE', entityType: 'policy_version', entityId: rows[0].id,
+      metadata: {
+        policySetId: req.params.id, versionNumber: nextVersion, changeSummary: b.changeSummary ?? null,
+        interfaceScope: { type: b.interfaceScopeType, roles: b.interfaceScopeRoles ?? null, names: b.interfaceScopeNames ?? null }
+      }
+    }, client);
     await client.query('COMMIT');
     res.status(201).json({ version: rows[0] });
   } catch (e) {
@@ -175,19 +222,46 @@ policyVersionsRouter.put('/policy-versions/:versionId', requireRole('operator', 
   const parsed = createVersionSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
-  const { rows } = await pool.query(
-    `UPDATE policy_versions
-     SET change_summary = COALESCE($2, change_summary),
-         interface_scope_type = COALESCE($3, interface_scope_type),
-         interface_scope_roles = COALESCE($4, interface_scope_roles),
-         interface_scope_names = COALESCE($5, interface_scope_names)
-     WHERE id=$1 AND (status='DRAFT' OR status='REJECTED')
-     RETURNING *`,
-    [req.params.versionId, b.changeSummary ?? null, b.interfaceScopeType ?? null, b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null]
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'not_found_or_not_editable' });
-  await recordPolicyVersionEditor(pool, rows[0].id, req.auth!.userId);
-  res.json({ version: rows[0] });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const cur = await client.query(
+      `SELECT * FROM policy_versions WHERE id=$1 AND (status='DRAFT' OR status='REJECTED') FOR UPDATE`,
+      [req.params.versionId]
+    );
+    if (!cur.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found_or_not_editable' });
+    }
+    const { rows } = await client.query(
+      `UPDATE policy_versions
+       SET change_summary = COALESCE($2, change_summary),
+           interface_scope_type = COALESCE($3, interface_scope_type),
+           interface_scope_roles = COALESCE($4, interface_scope_roles),
+           interface_scope_names = COALESCE($5, interface_scope_names)
+       WHERE id=$1
+       RETURNING *`,
+      [req.params.versionId, b.changeSummary ?? null, b.interfaceScopeType ?? null, b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null]
+    );
+    await recordPolicyVersionEditor(client, rows[0].id, req.auth!.userId);
+    const fields = ['change_summary', 'interface_scope_type', 'interface_scope_roles', 'interface_scope_names'];
+    const changed = fields.filter((f) => JSON.stringify(cur.rows[0][f] ?? null) !== JSON.stringify(rows[0][f] ?? null));
+    await auditRequest(req, {
+      action: 'POLICY_VERSION_UPDATE', entityType: 'policy_version', entityId: rows[0].id,
+      metadata: {
+        policySetId: rows[0].policy_set_id, versionNumber: rows[0].version_number, fields: changed,
+        old: Object.fromEntries(changed.map((f) => [f, cur.rows[0][f] ?? null])),
+        new: Object.fromEntries(changed.map((f) => [f, rows[0][f] ?? null]))
+      }
+    }, client);
+    await client.query('COMMIT');
+    res.json({ version: rows[0] });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 });
 
 /**
@@ -214,39 +288,59 @@ async function approvalTrail(version: any): Promise<Record<string, unknown>> {
 
 policyVersionsRouter.post('/policy-versions/:versionId/submit-approval', requireRole('operator', 'admin'), async (req, res) => {
   const userId = req.auth!.userId;
-  const noteParse = z.object({ reason: z.string().trim().max(1000).optional() }).safeParse(req.body ?? {});
+  const noteParse = z.object({ reason: z.string().trim().max(1000).optional(), allowEmpty: z.boolean().optional() }).safeParse(req.body ?? {});
   if (!noteParse.success) return res.status(400).json({ error: 'invalid_body', message: 'The reason can be at most 1000 characters' });
   const submissionNote = noteParse.data.reason ? noteParse.data.reason : null;
 
-  // Evaluate high-risk status before submission
-  const isHighRisk = await isPolicyVersionHighRisk({
-    policyVersionId: req.params.versionId
-  });
-  
   const client = await pool.connect();
   let rows: any[] = [];
   let previousStatus: string | null = null;
+  let isHighRisk = false;
+  let refusal: { status: number; body: Record<string, unknown> } | null = null;
   try {
     await client.query('BEGIN');
-    const prev = await client.query(`SELECT status FROM policy_versions WHERE id=$1 FOR UPDATE`, [req.params.versionId]);
+    const prev = await client.query(`SELECT * FROM policy_versions WHERE id=$1 FOR UPDATE`, [req.params.versionId]);
     previousStatus = prev.rows[0]?.status ?? null;
     if (previousStatus === 'DRAFT' || previousStatus === 'REJECTED') {
-      const upd = await client.query(
-        `UPDATE policy_versions
-         SET status='PENDING_APPROVAL', submitted_at=now(), submitted_by=$3, rejection_reason=NULL, is_high_risk=$2, submission_note=$4
-         WHERE id=$1
-         RETURNING *`,
-        [req.params.versionId, isHighRisk, userId, submissionNote]
-      );
-      rows = upd.rows;
+      // Rules cannot change while the version row is locked, so what is checked here is what gets submitted.
+      const { problems, ruleCount } = await versionSubmitProblems(client, prev.rows[0]);
+      if (problems.length) {
+        refusal = {
+          status: 400,
+          body: { error: 'version_not_submittable', message: `This version cannot be submitted: ${problems.join('; ')}`, details: problems }
+        };
+      } else if (ruleCount === 0 && noteParse.data.allowEmpty !== true) {
+        refusal = {
+          status: 400,
+          body: {
+            error: 'empty_version',
+            message: 'This version has no rules: deploying it leaves only the default deny and the SSH baseline on the hosts. Submit again with allowEmpty: true if that is intended.'
+          }
+        };
+      } else {
+        isHighRisk = await isPolicyVersionHighRisk({ policyVersionId: req.params.versionId, db: client });
+        // A resubmitted version starts a new review: earlier rejection/approval fields are cleared (the audit log
+        // keeps the history), so the row never shows a rejection next to a later approval.
+        const upd = await client.query(
+          `UPDATE policy_versions
+           SET status='PENDING_APPROVAL', submitted_at=now(), submitted_by=$3, is_high_risk=$2, submission_note=$4,
+               rejection_reason=NULL, rejected_by=NULL, rejected_at=NULL,
+               approved_by=NULL, approved_at=NULL, approved_rules_hash=NULL
+           WHERE id=$1
+           RETURNING *`,
+          [req.params.versionId, isHighRisk, userId, submissionNote]
+        );
+        rows = upd.rows;
+      }
     }
-    await client.query('COMMIT');
+    await client.query(refusal ? 'ROLLBACK' : 'COMMIT');
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();
   }
+  if (refusal) return res.status(refusal.status).json(refusal.body);
   if (!rows[0]) return res.status(404).json({ error: 'not_found_or_not_submittable' });
   const resubmitted = previousStatus === 'REJECTED';
   await pool.query(
@@ -265,42 +359,78 @@ policyVersionsRouter.post(
     const approverId = req.auth!.userId;
     if (!approverId) return res.status(401).json({ error: 'user_not_found' });
 
-    const vRes = await pool.query(
-      `SELECT created_by, submitted_by, is_high_risk,
-              EXISTS (SELECT 1 FROM policy_version_editors e WHERE e.policy_version_id = pv.id AND e.user_id = $2) AS is_editor
-       FROM policy_versions pv WHERE id=$1`,
-      [req.params.versionId, approverId]
-    );
-    if (!vRes.rows[0]) return res.status(404).json({ error: 'not_found' });
-
-    const isHighRisk = vRes.rows[0].is_high_risk === true;
-
-    // Separation of duties: the approver must not have created, edited or submitted this version
-    const v = vRes.rows[0];
-    if (v.created_by === approverId || v.submitted_by === approverId || v.is_editor) {
-      return res.status(403).json({
-        error: 'cannot_approve_own_changes',
-        message: 'You cannot approve a policy version that you created, edited or submitted. A different approver is required for separation of duties.'
-      });
+    const bodyParse = z.object({ expectedSubmittedAt: z.string().datetime({ offset: true }).optional() }).safeParse(req.body ?? {});
+    if (!bodyParse.success) {
+      return res.status(400).json({ error: 'invalid_body', message: 'expectedSubmittedAt must be an ISO 8601 date-time (the submitted_at of the version you reviewed)' });
     }
+    const expectedSubmittedAt = bodyParse.data.expectedSubmittedAt ? new Date(bodyParse.data.expectedSubmittedAt) : null;
 
-    // Re-check the same conditions atomically with the status transition
-    const { rows } = await pool.query(
-      `UPDATE policy_versions pv
-       SET status='APPROVED', approved_by=$2, approved_at=now()
-       WHERE pv.id=$1 AND pv.status='PENDING_APPROVAL'
-         AND pv.created_by IS DISTINCT FROM $2
-         AND pv.submitted_by IS DISTINCT FROM $2
-         AND NOT EXISTS (SELECT 1 FROM policy_version_editors e WHERE e.policy_version_id = pv.id AND e.user_id = $2)
-       RETURNING *`,
-      [req.params.versionId, approverId]
-    );
-    if (!rows[0]) return res.status(404).json({ error: 'not_found_or_not_approvable' });
+    const client = await pool.connect();
+    let rows: any[] = [];
+    let isHighRisk = false;
+    let refusal: { status: number; body: Record<string, unknown> } | null = null;
+    try {
+      await client.query('BEGIN');
+      const vRes = await client.query(
+        `SELECT pv.*,
+                EXISTS (SELECT 1 FROM policy_version_editors e WHERE e.policy_version_id = pv.id AND e.user_id = $2) AS is_editor
+         FROM policy_versions pv WHERE id=$1 FOR UPDATE`,
+        [req.params.versionId, approverId]
+      );
+      const v = vRes.rows[0];
+      isHighRisk = v?.is_high_risk === true;
+      if (!v) {
+        refusal = { status: 404, body: { error: 'not_found' } };
+      } else if (v.created_by === approverId || v.submitted_by === approverId || v.is_editor) {
+        // Separation of duties: the approver must not have created, edited or submitted this version
+        refusal = {
+          status: 403,
+          body: {
+            error: 'cannot_approve_own_changes',
+            message: 'You cannot approve a policy version that you created, edited or submitted. A different approver is required for separation of duties.'
+          }
+        };
+      } else if (v.status !== 'PENDING_APPROVAL') {
+        refusal = { status: 404, body: { error: 'not_found_or_not_approvable' } };
+      } else if (
+        expectedSubmittedAt &&
+        (!v.submitted_at || Math.abs(new Date(v.submitted_at).getTime() - expectedSubmittedAt.getTime()) >= 1)
+      ) {
+        // Approval is bound to the submission that was reviewed: after a reject, edit and resubmit, an approve
+        // clicked on the old page must not approve the new content.
+        refusal = {
+          status: 409,
+          body: {
+            error: 'version_changed',
+            message: 'This version was resubmitted after you opened it. Reload it and review the current rules before approving.',
+            submittedAt: v.submitted_at
+          }
+        };
+      } else {
+        const hash = await versionContentHash(client, req.params.versionId);
+        const upd = await client.query(
+          `UPDATE policy_versions pv
+           SET status='APPROVED', approved_by=$2, approved_at=now(), approved_rules_hash=$3
+           WHERE pv.id=$1 AND pv.status='PENDING_APPROVAL'
+           RETURNING *`,
+          [req.params.versionId, approverId, hash]
+        );
+        rows = upd.rows;
+        if (!rows[0]) refusal = { status: 404, body: { error: 'not_found_or_not_approvable' } };
+      }
+      await client.query(refusal ? 'ROLLBACK' : 'COMMIT');
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+    if (refusal) return res.status(refusal.status).json(refusal.body);
     const trail = await approvalTrail(rows[0]);
     await pool.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
        VALUES ($1,'POLICY_APPROVE','policy_version',$2,$3)`,
-      [approverId, req.params.versionId, { by: req.auth!.username, isHighRisk, decision: 'APPROVED', decidedBy: req.auth!.username, decidedAt: rows[0].approved_at, ...trail }]
+      [approverId, req.params.versionId, { by: req.auth!.username, isHighRisk, decision: 'APPROVED', decidedBy: req.auth!.username, decidedAt: rows[0].approved_at, contentHash: rows[0].approved_rules_hash, submittedAt: rows[0].submitted_at, ...trail }]
     );
     notifyPolicyVersionEvent('POLICY_APPROVED', req.params.versionId, {
       approvedBy: req.auth!.username, approvedAt: rows[0].approved_at, requestedBy: trail.requestedBy, requestedAt: trail.requestedAt,
@@ -389,7 +519,7 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
       `SELECT order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment,
               use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
               destination_type, destination_value
-       FROM policy_rules WHERE policy_version_id=$1 ORDER BY order_index ASC`,
+       FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
       [req.params.versionId]
     );
 
@@ -451,12 +581,12 @@ policyVersionsRouter.get('/policy-versions/:versionId/diff', requireRole('viewer
   const [aRules, bRules] = await Promise.all([
     pool.query(
       `SELECT order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value, log_mode, comment
-       FROM policy_rules WHERE policy_version_id=$1 ORDER BY order_index ASC`,
+       FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
       [from]
     ),
     pool.query(
       `SELECT order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value, log_mode, comment
-       FROM policy_rules WHERE policy_version_id=$1 ORDER BY order_index ASC`,
+       FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
       [req.params.versionId]
     )
   ]);
@@ -559,11 +689,18 @@ policyVersionsRouter.post('/policy-versions/:versionId/archive', requireRole('op
  * Body: { currentVersionId: string, hostIds: string[] }
  */
 policyVersionsRouter.post('/policy-versions/:candidateVersionId/impact-diff', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
-  const { currentVersionId, hostIds } = req.body;
+  const { currentVersionId, hostIds } = req.body ?? {};
   const candidateVersionId = req.params.candidateVersionId;
 
-  if (!currentVersionId || !Array.isArray(hostIds) || hostIds.length === 0) {
-    return res.status(400).json({ error: 'invalid_body' });
+  if (
+    typeof currentVersionId !== 'string' || !UUID_REGEX.test(currentVersionId) || !UUID_REGEX.test(candidateVersionId) ||
+    !Array.isArray(hostIds) || hostIds.length === 0 || hostIds.length > MAX_IMPACT_DIFF_HOSTS ||
+    !hostIds.every((h: unknown) => typeof h === 'string' && UUID_REGEX.test(h))
+  ) {
+    return res.status(400).json({
+      error: 'invalid_body',
+      message: `Send currentVersionId (uuid) and hostIds (1-${MAX_IMPACT_DIFF_HOSTS} host uuids).`
+    });
   }
 
   try {
@@ -575,7 +712,9 @@ policyVersionsRouter.post('/policy-versions/:candidateVersionId/impact-diff', re
 
     res.json({ diff: diffResults });
   } catch (error: any) {
-    res.status(500).json({ error: 'diff_failed', message: error.message });
+    // eslint-disable-next-line no-console
+    console.error('[impact-diff] failed:', error?.message ?? error);
+    res.status(500).json({ error: 'diff_failed', message: error?.name === 'CompileError' ? String(error.message) : 'The impact analysis failed.' });
   }
 });
 

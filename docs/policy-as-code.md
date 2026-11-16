@@ -7,7 +7,7 @@ A policy set can be exported to, and imported from, a **YAML or JSON document**.
 - **It never approves or deploys anything.** It creates the policy set, or adds a new **DRAFT** version to the policy set with the same name. The draft goes through the normal submit, approve and deploy workflow (including separation of duties: the user who imported a version cannot approve it).
 - **It is idempotent.** Applying the same document again changes nothing, also before the draft was approved.
 - **A dry run shows exactly what would change** (rules added and removed, reordering, warnings) and writes nothing. It runs the same code path as a real import and rolls it back.
-- **The scope is protected.** The scope of an existing policy set decides which hosts a deployment targets, so a different scope in the document is only reported, not applied, unless you ask for it.
+- **The scope is protected.** The scope of an existing policy set decides which hosts a deployment targets, so a different scope in the document is only reported, not applied, unless you ask for it. (A deployment to hosts outside the scope is possible, but it needs a deployment approval.)
 
 Three ways to use it: the web UI (Policy Sets → **Import YAML/JSON**, and **Export YAML / JSON** per version), the API, and the command-line tool `scripts/segmentra-policy.mjs` for CI.
 
@@ -29,7 +29,7 @@ Three ways to use it: the web UI (Policy Sets → **Import YAML/JSON**, and **Ex
                                          submit for approval → approve → deploy (unchanged workflow)
 ```
 
-1. **Identity is the name.** `metadata.name` finds the policy set. No policy set with that name: it is created. Exactly one: it gets a new version when the rules differ. More than one: the import refuses.
+1. **Identity is the name.** `metadata.name` finds the policy set, ignoring case. No policy set with that name: it is created. Exactly one with the same spelling: it gets a new version when the rules differ. One that differs only in case (`Web-Servers` against `web-servers`) is refused with `409 policy_set_name_taken`; more than one match is refused (`ambiguous_policy_set`). Two concurrent first imports of the same name create one policy set.
 2. **References are names.** Tags, VLANs, hosts and IoT assets are looked up by name at import time and stored as ids, exactly as if the rule had been created in the UI. An export turns the ids back into names. The entities must already exist: a document never creates a tag, VLAN or host.
 3. **Validation comes first.** Every rule is validated on its own with the same checks the rule editor applies (ports, CIDRs, protocol/port combinations, FORWARD destinations), unknown keys are errors, and all problems are listed together with their path. Nothing is written when anything is wrong.
 4. **The comparison decides what happens.** The document is compared with the *base* version (the one a new draft would build on: the latest deployed or approved version, otherwise the latest) and with existing DRAFTs, rule by rule and in order, ignoring the numbers in `order`. The same content means `unchanged`: this is what makes `apply` safe to run on every push to Git.
@@ -138,7 +138,8 @@ Instead of `protocol` and `ports`, a rule can name a service from the OT/IoT cat
 | Different rules | `new_version`: a DRAFT vN+1 with the document's rules |
 | Different scope | not applied; a warning says so, `scopeChangeSkipped: true` and `changes` lists it (`scope: TAG web -> TAG db (not applied: needs updateScope)`). Applied with `updateScope` (UI checkbox, `--update-scope`, `?updateScope=true`) |
 | Same rules, but the description (when the document has one) or the scope (with `updateScope`) differs | `updated`: the policy set is changed, no new version; `changes` lists what changed |
-| Several policy sets with the same name | refused (`409 ambiguous_policy_set`); rename them so the name is unique |
+| A policy set whose name differs only in case | refused (`409 policy_set_name_taken`) |
+| Several policy sets with the same name (ignoring case) | refused (`409 ambiguous_policy_set`); rename them so the name is unique |
 
 The file is the source of truth for the rules: rules not in the document are not in the new version. The sequence of rules (by `order`) is compared, not the numbers, so renumbering alone is not a change; a pure reordering is reported as one. The document does not create tags, VLANs, hosts or IoT assets, and it never deletes a policy set. `metadata.name` is the identity, so renaming it creates a different policy set.
 

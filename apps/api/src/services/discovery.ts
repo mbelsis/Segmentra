@@ -37,6 +37,10 @@ const LOGIN_CONCURRENCY = 16;
 const LOGIN_TIMEOUT_MS = 30_000;
 /** A RUNNING run older than this is considered abandoned (process crash) and marked FAILED. */
 const STALE_RUN_HOURS = 6;
+/** A running run refreshes discovery_runs.heartbeat_at this often ... */
+export const RUN_HEARTBEAT_MS = 30_000;
+/** ... and a RUNNING run whose heartbeat is older than this belongs to a process that is gone. */
+export const RUN_HEARTBEAT_STALE_SECONDS = 120;
 
 // ---------------------------------------------------------------- IPv4 helpers
 
@@ -158,6 +162,64 @@ export async function resolveTargets(
   return { problems, warnings, resolved, uniqueAddressCount: all.size };
 }
 
+// ---------------------------------------------------------------- approved networks (E-02)
+
+/**
+ * VLAN subnets are operator-editable, but a discovery run sends the admin-chosen SSH credential to every address of
+ * its networks. The subnets a VLAN target resolved to when an admin saved the profile are stored with the target set
+ * (discovery_targets.approved_vlan_subnets); a run is refused while any of them differs, until an admin re-saves.
+ */
+export async function snapshotVlanSubnets(
+  db: { query: (sql: string, params?: any[]) => Promise<{ rows: any[] }> },
+  vlanIds: string[]
+): Promise<Record<string, string | null>> {
+  const ids = [...new Set(vlanIds)];
+  if (ids.length === 0) return {};
+  const { rows } = await db.query(`SELECT id::text AS id, subnet FROM vlans WHERE id = ANY($1::uuid[])`, [ids]);
+  return Object.fromEntries(rows.map((r: any) => [String(r.id), r.subnet ? String(r.subnet).trim() : null]));
+}
+
+/** Differences between the approved snapshot and the current VLAN subnets; empty = unchanged. */
+export function vlanSubnetDrift(
+  vlanIds: string[],
+  approved: Record<string, string | null> | null | undefined,
+  current: Record<string, string | null>
+): string[] {
+  if (!approved) return vlanIds.length ? ['the approved networks of this target set were never recorded'] : [];
+  const out: string[] = [];
+  for (const vid of [...new Set(vlanIds)]) {
+    const was = Object.prototype.hasOwnProperty.call(approved, vid) ? (approved[vid] ?? null) : undefined;
+    const now = Object.prototype.hasOwnProperty.call(current, vid) ? (current[vid] ?? null) : undefined;
+    if (was === now) continue;
+    const show = (v: string | null | undefined) => (v === undefined ? 'deleted' : v === null ? 'no subnet' : v);
+    out.push(`VLAN ${vid}: ${show(was)} when the profile was saved, now ${show(now)}`);
+  }
+  return out;
+}
+
+export class DiscoveryTargetsChangedError extends Error {
+  constructor(readonly details: string[]) {
+    super(
+      `The networks of this profile changed since an admin saved it (${details.join('; ')}). ` +
+        'Discovery sends the SSH credential to every address it scans, so the run is refused until an admin reviews and re-saves the profile.'
+    );
+  }
+}
+
+/** Throws DiscoveryTargetsChangedError when a VLAN target of the profile no longer has its approved subnet. */
+export async function assertApprovedNetworks(profileId: string): Promise<void> {
+  const { rows } = await pool.query(
+    `SELECT position, vlan_ids, approved_vlan_subnets FROM discovery_targets WHERE profile_id = $1 ORDER BY position, created_at`,
+    [profileId]
+  );
+  const current = await snapshotVlanSubnets(pool, rows.flatMap((r: any) => (r.vlan_ids ?? []).map(String)));
+  const details: string[] = [];
+  rows.forEach((r: any, i: number) => {
+    for (const d of vlanSubnetDrift((r.vlan_ids ?? []).map(String), r.approved_vlan_subnets, current)) details.push(`target set ${i + 1}: ${d}`);
+  });
+  if (details.length) throw new DiscoveryTargetsChangedError(details);
+}
+
 // ---------------------------------------------------------------- run lifecycle
 
 export class DiscoveryAlreadyRunningError extends Error {
@@ -197,8 +259,8 @@ export async function startDiscoveryRun(profileId: string, trigger: 'manual' | '
   let runId: string;
   try {
     const { rows } = await pool.query(
-      `INSERT INTO discovery_runs (profile_id, trigger, status, created_by)
-       VALUES ($1, $2, 'RUNNING', $3) RETURNING id`,
+      `INSERT INTO discovery_runs (profile_id, trigger, status, created_by, heartbeat_at)
+       VALUES ($1, $2, 'RUNNING', $3, now()) RETURNING id`,
       [profileId, trigger, actorUserId]
     );
     runId = rows[0].id;
@@ -230,7 +292,7 @@ async function finishRun(runId: string, status: 'SUCCEEDED' | 'FAILED', counts: 
     `UPDATE discovery_runs
         SET status = $2, finished_at = now(), addresses_scanned = $3, ssh_open = $4, login_ok = $5,
             imported = $6, already_present = $7, login_failed = $8, results = $9::jsonb, error = $10
-      WHERE id = $1`,
+      WHERE id = $1 AND status = 'RUNNING'`,
     [runId, status, counts.addressesScanned, counts.sshOpen, counts.loginOk, counts.imported, counts.alreadyPresent, counts.loginFailed,
       JSON.stringify(results.slice(0, MAX_RESULT_ENTRIES)), error]
   );
@@ -244,6 +306,11 @@ async function executeRun(runId: string, profileId: string, trigger: 'manual' | 
   let status: 'SUCCEEDED' | 'FAILED' = 'SUCCEEDED';
   let error: string | null = null;
   let profileName = '';
+  // Heartbeat: lets a restarting (or second) API process tell this live run from one whose process died (E-10).
+  const heartbeat = setInterval(() => {
+    pool.query(`UPDATE discovery_runs SET heartbeat_at = now() WHERE id = $1 AND status = 'RUNNING'`, [runId]).catch(() => {});
+  }, RUN_HEARTBEAT_MS);
+  heartbeat.unref?.();
 
   try {
     const { rows: profiles } = await pool.query(`SELECT * FROM discovery_profiles WHERE id = $1`, [profileId]);
@@ -261,6 +328,7 @@ async function executeRun(runId: string, profileId: string, trigger: 'manual' | 
       vlanIds: (t.vlan_ids ?? []).map(String)
     }));
     if (targets.length === 0) throw new Error('profile has no target sets');
+    await assertApprovedNetworks(profileId);
     const { problems, warnings, resolved } = await resolveTargets(targets, { strictVlans: false });
     if (problems.length) throw new Error(problems.join('; '));
     if (warnings.length) {
@@ -324,11 +392,18 @@ async function executeRun(runId: string, profileId: string, trigger: 'manual' | 
     // The default tag is created on first use (only when something is actually imported).
     let tagIdPromise: Promise<string> | null = null;
     const getTagId = () => {
-      tagIdPromise ??= pool.query(
-        `WITH ins AS (INSERT INTO tags (name, description) VALUES ($1, 'Applied by inventory discovery') ON CONFLICT (name) DO NOTHING RETURNING id)
-         SELECT id FROM ins UNION ALL SELECT id FROM tags WHERE name = $1 LIMIT 1`,
-        [profile.default_tag_name]
-      ).then((r) => String(r.rows[0].id));
+      // Tag names are unique ignoring case: reuse "New-Server" when "new-server" exists.
+      const lookup = () => pool.query(`SELECT id FROM tags WHERE lower(name) = lower($1) ORDER BY name = $1 DESC LIMIT 1`, [profile.default_tag_name]);
+      tagIdPromise ??= lookup().then(async (r) => {
+        if (r.rows[0]) return String(r.rows[0].id);
+        await pool.query(
+          `INSERT INTO tags (name, description) VALUES ($1, 'Applied by inventory discovery') ON CONFLICT DO NOTHING`,
+          [profile.default_tag_name]
+        );
+        const again = await lookup();
+        if (!again.rows[0]) throw new Error(`could not create tag ${profile.default_tag_name}`);
+        return String(again.rows[0].id);
+      });
       return tagIdPromise;
     };
 
@@ -382,6 +457,7 @@ async function executeRun(runId: string, profileId: string, trigger: 'manual' | 
     status = 'FAILED';
     error = String(e?.message ?? e).slice(0, 2000);
   } finally {
+    clearInterval(heartbeat);
     for (const p of materialized.values()) {
       p.then((m) => m.cleanup()).catch(() => {});
     }
@@ -441,7 +517,7 @@ export async function insertWithFreeHostname(
     let name = '';
     while (!name) {
       const c = candidates.next().value as string;
-      const { rows } = await client.query(`SELECT 1 FROM hosts WHERE hostname = $1`, [c]);
+      const { rows } = await client.query(`SELECT 1 FROM hosts WHERE hostname = $1 OR lower(hostname) = lower($1)`, [c]);
       if (!rows[0]) name = c;
     }
     await client.query('SAVEPOINT segmentra_host_insert');
@@ -549,14 +625,27 @@ async function importHost(params: {
 
 // ---------------------------------------------------------------- scheduler
 
-/** Mark RUNNING runs that can no longer be progressing as FAILED. */
+/**
+ * Mark RUNNING runs that can no longer be progressing as FAILED: their heartbeat stopped (the process running them
+ * is gone; also at startup, `all`), or they are older than STALE_RUN_HOURS. A run of another live API process keeps
+ * its heartbeat fresh and is left alone (E-10).
+ */
 export async function failStaleDiscoveryRuns(opts: { all?: boolean } = {}): Promise<number> {
   const { rowCount } = await pool.query(
     `UPDATE discovery_runs
         SET status = 'FAILED', finished_at = now(),
-            error = COALESCE(error, $1)
-      WHERE status = 'RUNNING' ${opts.all ? '' : `AND started_at < now() - make_interval(hours => ${STALE_RUN_HOURS})`}`,
-    [opts.all ? 'interrupted: the API restarted while this run was in progress' : `abandoned: still RUNNING after ${STALE_RUN_HOURS} hours`]
+            error = COALESCE(error, CASE
+              WHEN COALESCE(heartbeat_at, started_at) < now() - make_interval(secs => $1::int)
+                THEN $2
+              ELSE $3 END)
+      WHERE status = 'RUNNING'
+        AND (COALESCE(heartbeat_at, started_at) < now() - make_interval(secs => $1::int)
+             ${opts.all ? '' : `OR started_at < now() - make_interval(hours => ${STALE_RUN_HOURS})`})`,
+    [
+      RUN_HEARTBEAT_STALE_SECONDS,
+      opts.all ? 'interrupted: the API restarted while this run was in progress' : 'interrupted: the process running it stopped (no heartbeat)',
+      `abandoned: still RUNNING after ${STALE_RUN_HOURS} hours`
+    ]
   );
   return rowCount ?? 0;
 }

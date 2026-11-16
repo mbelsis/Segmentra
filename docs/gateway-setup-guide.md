@@ -249,7 +249,7 @@ ip route 10.0.62.0/24 via 10.0.10.100
 
 ## Step 8: Register IoT Assets
 
-Go to **OT/IoT → Assets** and register the devices behind this gateway. Assign each device to the gateway.
+Go to **OT/IoT → Assets** and register the devices behind this gateway. Assign each device to the gateway (the gateway host must exist in Inventory and be enabled).
 
 ---
 

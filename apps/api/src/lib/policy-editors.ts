@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 type Queryable = { query: (text: string, params?: any[]) => Promise<any> };
 
 /**
@@ -13,3 +15,141 @@ export async function recordPolicyVersionEditor(db: Queryable, policyVersionId: 
 }
 
 export const EDITABLE_VERSION_STATUSES = ['DRAFT', 'REJECTED'];
+
+/** The one rule order used everywhere (UI list, render, bundle, diff, export, clone): order_index, then id. */
+export const RULE_ORDER_SQL = 'order_index ASC, id ASC';
+
+/** Largest order_index PostgreSQL's int column can hold. */
+export const MAX_ORDER_INDEX = 2147483647;
+
+/**
+ * Lock the version row (FOR UPDATE) and verify it is editable, inside the caller's transaction.
+ * This closes the race between "is it DRAFT?" and the write (e.g. a concurrent submit/approve).
+ */
+export async function lockEditableVersion(
+  client: Queryable,
+  versionId: string
+): Promise<{ ok: true; version: any } | { ok: false; status: number; body: any }> {
+  const v = await client.query(`SELECT * FROM policy_versions WHERE id=$1 FOR UPDATE`, [versionId]);
+  if (!v.rows[0]) return { ok: false, status: 404, body: { error: 'version_not_found' } };
+  if (!EDITABLE_VERSION_STATUSES.includes(v.rows[0].status)) {
+    return { ok: false, status: 400, body: { error: 'version_not_editable', message: 'Only DRAFT or REJECTED versions can be edited' } };
+  }
+  return { ok: true, version: v.rows[0] };
+}
+
+/**
+ * Lock the policy set row and return the next version number: numbers are never reused, even after the latest
+ * DRAFT/REJECTED version was deleted (policy_sets.last_version_number, kept by a trigger, migration 046).
+ * Returns null if the policy set does not exist. Must run inside the caller's transaction.
+ */
+export async function lockPolicySetNextVersionNumber(client: Queryable, policySetId: string): Promise<number | null> {
+  const ps = await client.query(
+    `SELECT GREATEST(ps.last_version_number,
+                     COALESCE((SELECT MAX(version_number) FROM policy_versions pv WHERE pv.policy_set_id = ps.id), 0))::int AS v
+       FROM policy_sets ps WHERE ps.id = $1 FOR UPDATE`,
+    [policySetId]
+  );
+  if (!ps.rows[0]) return null;
+  return Number(ps.rows[0].v ?? 0) + 1;
+}
+
+/**
+ * Order indexes for rules copied from a source that may contain ties (template rules, rows stored before
+ * migration 046): keeps every index that is free and moves a tied one just after its predecessor, in
+ * (order_index, input position) order. Input must already be sorted by order_index.
+ */
+export function uniqueOrderIndexes(indexes: number[]): number[] {
+  const out: number[] = [];
+  for (const raw of indexes) {
+    const n = Number(raw);
+    const prev = out.length ? out[out.length - 1] : null;
+    out.push(prev !== null && n <= prev ? prev + 1 : n);
+  }
+  return out;
+}
+
+/**
+ * SHA-256 over the canonical content of a version (interface scope + rules in deployment order). Stored at approval
+ * (policy_versions.approved_rules_hash) so it can later be shown what exactly was approved.
+ */
+export async function versionContentHash(db: Queryable, versionId: string): Promise<string | null> {
+  const v = await db.query(
+    `SELECT interface_scope_type, interface_scope_roles, interface_scope_names FROM policy_versions WHERE id = $1`,
+    [versionId]
+  );
+  if (!v.rows[0]) return null;
+  const rules = await db.query(
+    `SELECT order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value,
+            log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names
+       FROM policy_rules WHERE policy_version_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
+    [versionId]
+  );
+  const canonical = JSON.stringify({
+    interfaceScope: [v.rows[0].interface_scope_type, v.rows[0].interface_scope_roles ?? null, v.rows[0].interface_scope_names ?? null],
+    rules: rules.rows.map((r: any) => [
+      Number(r.order_index), r.direction ?? 'IN', r.action, r.protocol, r.ports ?? null, r.source_type, r.source_value,
+      r.destination_type ?? null, r.destination_value ?? null, r.log_mode ?? 'NONE', r.comment ?? null,
+      r.use_policy_interface_scope !== false, r.interface_scope_type ?? null, r.interface_scope_roles ?? null, r.interface_scope_names ?? null,
+    ]),
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+/** A policy set name that is already used (case-insensitively). */
+export class PolicySetNameTakenError extends Error {
+  readonly code = 'policy_set_name_taken';
+  readonly status = 409;
+  constructor(readonly policySetName: string) {
+    super(`A policy set named "${policySetName}" already exists (names are compared case-insensitively). Choose another name.`);
+    this.name = 'PolicySetNameTakenError';
+  }
+}
+
+/**
+ * Serialise writers of one policy set name (transaction-scoped advisory lock on the lower-cased name) and refuse a
+ * name another policy set already uses, compared case-insensitively. Must run inside the caller's transaction,
+ * before the INSERT/UPDATE that stores the name.
+ */
+export async function assertPolicySetNameAvailable(client: Queryable, name: string, excludeId: string | null = null): Promise<void> {
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`segmentra-policy-set-name:${name.trim().toLowerCase()}`]);
+  const { rows } = await client.query(
+    `SELECT id FROM policy_sets WHERE lower(name) = lower($1) AND ($2::uuid IS NULL OR id <> $2::uuid) LIMIT 1`,
+    [name.trim(), excludeId]
+  );
+  if (rows[0]) throw new PolicySetNameTakenError(name.trim());
+}
+
+/** For generated names (auto-apply, recommendations): `base`, else `base (2)`, `base (3)`, ... whichever is free. */
+export async function availablePolicySetName(client: Queryable, base: string): Promise<string> {
+  for (let i = 1; i < 1000; i++) {
+    const candidate = i === 1 ? base : `${base} (${i})`;
+    try {
+      await assertPolicySetNameAvailable(client, candidate);
+      return candidate;
+    } catch (e) {
+      if (!(e instanceof PolicySetNameTakenError)) throw e;
+    }
+  }
+  return `${base} (${Date.now()})`;
+}
+
+/** True when any string in a JSON-like value contains a NUL character (PostgreSQL text cannot store it). */
+export function containsNul(value: unknown, depth = 0): boolean {
+  if (depth > 50) return false;
+  if (typeof value === 'string') return value.includes('\u0000');
+  if (Array.isArray(value)) return value.some((v) => containsNul(v, depth + 1));
+  if (value && typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>).some(([k, v]) => k.includes('\u0000') || containsNul(v, depth + 1));
+  }
+  return false;
+}
+
+/** Express middleware: 400 for a request body containing a NUL character (instead of a PostgreSQL 500). */
+export function rejectNulBodies(req: { body?: unknown }, res: { status: (n: number) => { json: (b: unknown) => unknown } }, next: () => void) {
+  if (containsNul(req.body)) {
+    res.status(400).json({ error: 'invalid_body', message: 'Text fields must not contain NUL characters.' });
+    return;
+  }
+  next();
+}
