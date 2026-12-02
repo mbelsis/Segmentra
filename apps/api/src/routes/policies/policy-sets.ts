@@ -114,6 +114,9 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
       hostIds: scopeType === 'HOST_LIST' ? (b.hostIds ?? (typeChanged ? [] : null)) : null
     });
 
+    // Scope changes need a deployment approval afterwards (deployments.ts hostsOutsideScope): a changed type / tag /
+    // VLAN stamps policy_sets.scope_changed_at (trigger, migration 051), and hosts added to a HOST_LIST get a fresh
+    // policy_set_hosts.assigned_at (replaceHostList keeps the rows of hosts that stay).
     const { rows } = await client.query(
       `UPDATE policy_sets
        SET name = COALESCE($2, name),

@@ -1,6 +1,31 @@
 # Upgrade notes
 
-What changes for operators when upgrading to the release that adds migrations 045–050. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)).
+What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
+
+## Release with migrations 051–052 (audit round 7)
+
+**Migrations.** `051_scope_membership_times` records when a host joined a tag, a VLAN or a policy set's host list, and when a policy set's scope changed; all existing memberships count as old (`-infinity`), so nothing that deploys today starts needing an approval because of the upgrade. It also adds `deployment_hosts.may_be_applied`, filled from the messages of hosts whose outcome was unknown. `052_unique_mgmt_ip` adds a unique index on the management address; if several hosts share one it prints a `WARNING` listing them and skips the index (give each machine one host row, then run the migrations again).
+
+**Compiled rules change on every host** (hosts show drift until the next deployment): the output chain always accepts ICMPv6 neighbour discovery, MLD and DHCPv6 client traffic, the input chain also accepts MLD, Swarm nodes always allow the cluster ports **to** their peers, and a CIDR covered by another one in the same rule is dropped.
+
+**Behaviour changes to expect:**
+
+- **Second-person approvals:** a deployment needs a deployment approval when a target host joined the policy set's scope after the version was approved, or the scope changed after the approval. Onboarding a new host into an approved policy is therefore a two-person step. Deployments are refused when the version's rules no longer match their approved hash (`409 version_changed_since_approval`).
+- **Admin-only now:** removing a previous backend's rules; changing the subnet of a VLAN, or the address or FORWARD-used tags of an IoT asset, that approved rules use; Kubernetes system namespaces, deny-all and overwriting unmanaged policies; recording enforcement-point ACL text; host edits that would make a tag rule assign or remove a credential-scoped tag.
+- **Re-enter secrets for a new destination:** changing an LDAP URL or a Kubernetes API server URL, or turning TLS off, needs the bind password / cluster credentials again.
+- **Discovery** adds new hosts disabled; enable them in Inventory after review. Tag rules evaluate enabled hosts only.
+- **Expiry:** temporary deployments now expire whatever state they were left in (QUEUED after a retry, FAILED, PAUSED); REVERT chooses the previous version per host and can create several revert deployments; a version a pending REVERT needs cannot be archived (`409 version_needed_for_revert`).
+- **iptables hosts with IPv6 but no `ip6tables-restore`** now fail readiness and deployment instead of leaving IPv6 unfiltered; install `ip6tables` (or disable IPv6 on the host).
+- **Ansible** uses the API's pinned host keys; keys the runner had pinned only in its own file are pinned again on first contact.
+- **Logins:** the 5-failure backoff now applies per username and client address; a separate limit (`SEGMENTRA_LOGIN_USER_MAX_FAILURES`, default 50 per 15 minutes) covers all addresses.
+- **SIEM:** the catch-up window is 24 hours (`SEGMENTRA_SIEM_CATCHUP_MINUTES`) instead of 60 minutes; older unsent events produce one `SIEM_FORWARDING_GAP` audit event. Prefer TCP: UDP delivery cannot be confirmed.
+- **Demo data:** loading it by piping the SQL into the database no longer creates usable accounts; use `npm run db:demo` on a development install. The legacy `demo-data/seed-demo-data.js` script is gone.
+
+New environment variables: `SEGMENTRA_LOGIN_USER_MAX_FAILURES`, `SEGMENTRA_SIEM_CATCHUP_MINUTES`, `SEGMENTRA_K8S_PROTECTED_NAMESPACES` (see [installation](installation.md)).
+
+---
+
+## Release with migrations 045–050
 
 ## Before you upgrade
 

@@ -8,6 +8,7 @@ import { canonicalLdapUsername, ldapLogin } from '../services/ldap.js';
 import { verifyPassword, hashPassword, burnPasswordCheck, needsRehash, passwordSchema, firstIssueMessage } from '../services/password.js';
 import { auditIpFromRequest, auditRequest, createAuditEvent } from '../services/audit.js';
 import { pool } from '../db/pool.js';
+import { env } from '../lib/env.js';
 
 export const authRouter = Router();
 
@@ -20,16 +21,24 @@ const loginSchema = z.object({
 const NO_ENTITY = '00000000-0000-0000-0000-000000000000';
 
 // ---------------------------------------------------------------------------------------------------------
-// Login throttling (in memory, one API instance is the supported topology).
+// Login throttling (in memory, one API instance is the supported topology). Three independent limits, all
+// checked and counted BEFORE the password check (a concurrent burst cannot run more checks than the limit):
 //
-// Per client IP (req.ip, which honours TRUST_PROXY): at most IP_MAX_ATTEMPTS failed attempts per window.
-// The attempt is counted BEFORE the password check (a concurrent burst cannot run more checks than the
-// limit) and refunded when the login succeeds, so a success never clears failures recorded against other
-// usernames from the same address.
-// Per username (case-insensitive, whether or not the account exists, so the answer reveals nothing): after
-// USER_FREE_FAILURES failures every further attempt waits an exponentially growing backoff (30 s, 1 min, ...,
-// at most 15 min), also counted before the check; a successful login clears it.
-// Both maps are bounded and pruned.
+// 1. Per client IP (req.ip, which honours TRUST_PROXY): at most IP_MAX_ATTEMPTS attempts per 15-minute
+//    window. A successful login refunds its own attempt only, so a success never clears failures recorded
+//    against other usernames from the same address.
+// 2. Per (username, client IP) — the strict backoff: after USER_FREE_FAILURES failures every further attempt
+//    of that username FROM THAT ADDRESS waits an exponentially growing backoff (30 s, 1 min, ..., at most
+//    15 min). It is keyed by address so that an attacker elsewhere cannot lock the real user out: a wrong
+//    password from another address never delays the user's own login. A successful login clears it.
+// 3. Per username across all addresses (against distributed guessing): at most USER_MAX_FAILURES attempts
+//    in a SLIDING 15-minute window (timestamps of individual attempts, not a lock that each attempt
+//    extends). Refused (429) attempts are not counted, so a trickle of wrong passwords can never keep the
+//    account locked: it takes USER_MAX_FAILURES attempts within 15 minutes, i.e. at least
+//    USER_MAX_FAILURES / IP_MAX_ATTEMPTS distinct addresses, to block the username, and the block ends 15
+//    minutes after the oldest of them. A successful login refunds its own attempt.
+// Usernames are compared case-insensitively whether or not the account exists, so the answer reveals nothing.
+// All maps are bounded and pruned.
 // ---------------------------------------------------------------------------------------------------------
 export const IP_MAX_ATTEMPTS = 10;
 const IP_WINDOW_MS = 15 * 60 * 1000;
@@ -37,10 +46,16 @@ export const USER_FREE_FAILURES = 5;
 const USER_BACKOFF_BASE_MS = 30 * 1000;
 const USER_BACKOFF_MAX_MS = 15 * 60 * 1000;
 const USER_ENTRY_TTL_MS = 30 * 60 * 1000;
+/** Attempts per username over all addresses in USER_WINDOW_MS (SEGMENTRA_LOGIN_USER_MAX_FAILURES, default 50). */
+export const USER_MAX_FAILURES = env.SEGMENTRA_LOGIN_USER_MAX_FAILURES;
+export const USER_WINDOW_MS = 15 * 60 * 1000;
 const MAX_TRACKED_KEYS = 50_000;
 
 const ipAttempts = new Map<string, { count: number; resetAt: number }>();
-const userFailures = new Map<string, { failures: number; last: number }>();
+/** Key: `${ip}\n${username}`. */
+const pairFailures = new Map<string, { failures: number; last: number }>();
+/** Key: username; value: attempt timestamps within USER_WINDOW_MS, oldest first, at most USER_MAX_FAILURES. */
+const userWindow = new Map<string, number[]>();
 
 function boundMap<K, V>(map: Map<K, V>, max: number) {
   // Map iteration order is insertion order: drop the oldest entries first.
@@ -55,9 +70,22 @@ function loginUserKey(username: string): string {
   return username.trim().toLowerCase().slice(0, 256);
 }
 
+function pairKey(ip: string, username: string): string {
+  return `${ip}\n${loginUserKey(username)}`;
+}
+
 function userBackoffMs(failures: number): number {
   if (failures < USER_FREE_FAILURES) return 0;
   return Math.min(USER_BACKOFF_MAX_MS, USER_BACKOFF_BASE_MS * 2 ** Math.min(failures - USER_FREE_FAILURES, 10));
+}
+
+/** Drop timestamps that left the sliding window; returns the remaining list (deleted from the map when empty). */
+function liveUserWindow(key: string, now: number): number[] {
+  const list = userWindow.get(key);
+  if (!list) return [];
+  while (list.length && now - list[0] >= USER_WINDOW_MS) list.shift();
+  if (!list.length) userWindow.delete(key);
+  return list;
 }
 
 /** Milliseconds until this IP may try again (0 = allowed now). */
@@ -71,15 +99,23 @@ export function ipRetryAfterMs(ip: string, now = Date.now()): number {
   return e.count >= IP_MAX_ATTEMPTS ? e.resetAt - now : 0;
 }
 
-/** Milliseconds until this username may be tried again (0 = allowed now). */
-export function userRetryAfterMs(username: string, now = Date.now()): number {
-  const e = userFailures.get(loginUserKey(username));
+/** Milliseconds until this username may be tried again from this address (strict per-address backoff; 0 = allowed now). */
+export function userRetryAfterMs(username: string, ip: string, now = Date.now()): number {
+  const e = pairFailures.get(pairKey(ip, username));
   if (!e) return 0;
   const wait = e.last + userBackoffMs(e.failures) - now;
   return wait > 0 ? wait : 0;
 }
 
-/** Count one attempt for the IP and the username before the password is checked. */
+/** Milliseconds until this username may be tried again from anywhere (cross-address sliding window; 0 = allowed now). */
+export function userGlobalRetryAfterMs(username: string, now = Date.now()): number {
+  const list = liveUserWindow(loginUserKey(username), now);
+  if (list.length < USER_MAX_FAILURES) return 0;
+  // Allowed again when the oldest attempt that keeps the window full leaves it.
+  return Math.max(1, list[list.length - USER_MAX_FAILURES] + USER_WINDOW_MS - now);
+}
+
+/** Count one attempt for the IP, the (username, IP) pair and the username before the password is checked. */
 export function reserveLoginAttempt(ip: string, username: string, now = Date.now()) {
   const ipEntry = ipAttempts.get(ip);
   if (!ipEntry || now > ipEntry.resetAt) {
@@ -89,29 +125,47 @@ export function reserveLoginAttempt(ip: string, username: string, now = Date.now
   } else {
     ipEntry.count++;
   }
-  const key = loginUserKey(username);
-  const userEntry = userFailures.get(key);
-  if (!userEntry || now - userEntry.last > USER_ENTRY_TTL_MS + userBackoffMs(userEntry.failures)) {
-    userFailures.delete(key);
-    userFailures.set(key, { failures: 1, last: now });
-    boundMap(userFailures, MAX_TRACKED_KEYS);
+  const pk = pairKey(ip, username);
+  const pairEntry = pairFailures.get(pk);
+  if (!pairEntry || now - pairEntry.last > USER_ENTRY_TTL_MS + userBackoffMs(pairEntry.failures)) {
+    pairFailures.delete(pk);
+    pairFailures.set(pk, { failures: 1, last: now });
+    boundMap(pairFailures, MAX_TRACKED_KEYS);
   } else {
-    userEntry.failures++;
-    userEntry.last = now;
+    pairEntry.failures++;
+    pairEntry.last = now;
   }
+  const uk = loginUserKey(username);
+  const list = liveUserWindow(uk, now);
+  if (!userWindow.has(uk)) {
+    userWindow.set(uk, list);
+    boundMap(userWindow, MAX_TRACKED_KEYS);
+  }
+  list.push(now);
+  if (list.length > USER_MAX_FAILURES) list.splice(0, list.length - USER_MAX_FAILURES);
 }
 
-/** A successful login: refund this attempt for the IP (other failures stay) and clear the username's failures. */
-export function loginSucceeded(ip: string, username: string) {
+/**
+ * A successful login: refund this attempt for the IP and the username's cross-address window (other failures
+ * stay) and clear the (username, IP) backoff.
+ */
+export function loginSucceeded(ip: string, username: string, reservedAt?: number) {
   const ipEntry = ipAttempts.get(ip);
   if (ipEntry && ipEntry.count > 0) ipEntry.count--;
-  userFailures.delete(loginUserKey(username));
+  pairFailures.delete(pairKey(ip, username));
+  const list = userWindow.get(loginUserKey(username));
+  if (list?.length) {
+    const i = reservedAt === undefined ? -1 : list.lastIndexOf(reservedAt);
+    list.splice(i >= 0 ? i : list.length - 1, 1);
+    if (!list.length) userWindow.delete(loginUserKey(username));
+  }
 }
 
 /** For tests: forget all throttling and collapsed-audit state. */
 export function resetLoginThrottleForTests() {
   ipAttempts.clear();
-  userFailures.clear();
+  pairFailures.clear();
+  userWindow.clear();
   pwChangeFailures.clear();
   collapsedAudit.clear();
 }
@@ -231,9 +285,10 @@ setInterval(() => {
   for (const [ip, entry] of ipAttempts) {
     if (now > entry.resetAt) ipAttempts.delete(ip);
   }
-  for (const [key, entry] of userFailures) {
-    if (now - entry.last > USER_ENTRY_TTL_MS + userBackoffMs(entry.failures)) userFailures.delete(key);
+  for (const [key, entry] of pairFailures) {
+    if (now - entry.last > USER_ENTRY_TTL_MS + userBackoffMs(entry.failures)) pairFailures.delete(key);
   }
+  for (const key of [...userWindow.keys()]) liveUserWindow(key, now);
   for (const [key, entry] of pwChangeFailures) {
     if (now > entry.resetAt) pwChangeFailures.delete(key);
   }
@@ -257,14 +312,17 @@ authRouter.post('/login', async (req, res) => {
 
   // Throttling is checked and the attempt counted before any password work (see above).
   const ipWait = ipRetryAfterMs(clientIp);
-  const userWait = ipWait ? 0 : userRetryAfterMs(username);
-  if (ipWait || userWait) {
-    // An IP-wide block is collapsed per IP (whatever usernames are sprayed), a username block per username.
+  const pairWait = ipWait ? 0 : userRetryAfterMs(username, clientIp);
+  const userWait = ipWait || pairWait ? 0 : userGlobalRetryAfterMs(username);
+  if (ipWait || pairWait || userWait) {
+    // An IP-wide block is collapsed per IP (whatever usernames are sprayed), a (username, IP) backoff per
+    // IP + username, the cross-address username limit per username.
+    const scope = ipWait ? 'ip' : pairWait ? 'username_ip' : 'username';
     await auditCollapsedLoginEvent(
       'LOGIN_RATE_LIMITED', req, ipWait ? '(any)' : username,
-      ipWait ? { scope: 'ip', lastUsername: username.trim().slice(0, 128) } : { scope: 'username' }
+      ipWait ? { scope, lastUsername: username.trim().slice(0, 128) } : { scope }
     );
-    const seconds = Math.max(1, Math.ceil((ipWait || userWait) / 1000));
+    const seconds = Math.max(1, Math.ceil((ipWait || pairWait || userWait) / 1000));
     res.setHeader?.('Retry-After', String(seconds));
     return res.status(429).json({
       error: 'too_many_attempts',
@@ -273,14 +331,15 @@ authRouter.post('/login', async (req, res) => {
         : `Too many failed login attempts for this account. Please try again in ${seconds} seconds.`
     });
   }
-  reserveLoginAttempt(clientIp, username);
+  const reservedAt = Date.now();
+  reserveLoginAttempt(clientIp, username, reservedAt);
 
   const fail = async (reason: string, entityId?: string, method: 'local' | 'ldap' = 'local') => {
     await auditCollapsedLoginEvent('LOGIN_FAILED', req, username, { reason, method }, entityId);
     return res.status(401).json({ error: 'invalid_credentials', message: GENERIC_LOGIN_ERROR });
   };
   const succeeded = async (user: { id: string; username: string }, method: 'local' | 'ldap') => {
-    loginSucceeded(clientIp, username);
+    loginSucceeded(clientIp, username, reservedAt);
     await createAuditEvent({
       actorUserId: user.id,
       action: 'LOGIN_SUCCESS',

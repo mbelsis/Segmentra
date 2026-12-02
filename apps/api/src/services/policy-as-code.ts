@@ -477,9 +477,15 @@ async function readScope(client: PoolClient, set: any): Promise<NormalizedScope>
 const sameScope = (a: NormalizedScope, b: NormalizedScope) =>
   a.type === b.type && a.tagId === b.tagId && a.vlanId === b.vlanId && [...a.hostIds].sort().join() === [...b.hostIds].sort().join();
 
+/**
+ * Store an imported scope. A changed scope type / tag / VLAN stamps policy_sets.scope_changed_at (trigger, migration
+ * 051); the host list keeps the rows of hosts that stay in it (their policy_set_hosts.assigned_at is kept), removes the
+ * others and adds new ones with a fresh assigned_at. Both feed the deployment scope check (deployments.ts
+ * hostsOutsideScope): hosts that joined the scope after a version's approval need a deployment approval.
+ */
 async function writeScope(client: PoolClient, setId: string, scope: NormalizedScope) {
   await client.query(`UPDATE policy_sets SET scope_type = $2, scope_tag_id = $3, scope_vlan_id = $4 WHERE id = $1`, [setId, scope.type, scope.tagId, scope.vlanId]);
-  await client.query(`DELETE FROM policy_set_hosts WHERE policy_set_id = $1`, [setId]);
+  await client.query(`DELETE FROM policy_set_hosts WHERE policy_set_id = $1 AND NOT (host_id = ANY($2::uuid[]))`, [setId, scope.hostIds]);
   for (const h of scope.hostIds) await client.query(`INSERT INTO policy_set_hosts (policy_set_id, host_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [setId, h]);
 }
 

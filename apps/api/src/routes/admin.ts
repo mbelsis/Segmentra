@@ -175,6 +175,24 @@ const putLdapSchema = z.object({
     .optional()
 });
 
+/** scheme://host:port of an LDAP URL (default ports 389 / 636), for deciding whether the destination changed. */
+export function ldapDestination(raw: string | null | undefined): string {
+  const v = String(raw ?? '').trim();
+  try {
+    const u = new URL(v);
+    const scheme = u.protocol.replace(/:$/, '').toLowerCase();
+    const port = u.port || (scheme === 'ldaps' ? '636' : scheme === 'ldap' ? '389' : '');
+    return `${scheme}://${u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')}:${port}`;
+  } catch {
+    return v.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+/** The connection is encrypted: an ldaps:// URL, or StartTLS on an ldap:// URL. */
+function ldapTlsOn(url: string | null | undefined, startTls: boolean | null | undefined): boolean {
+  return String(url ?? '').trim().toLowerCase().startsWith('ldaps://') || startTls === true;
+}
+
 adminRouter.put('/ldap-settings', requireAuth, requireRole('admin'), async (req, res) => {
   const parsed = putLdapSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
@@ -186,6 +204,21 @@ adminRouter.put('/ldap-settings', requireAuth, requireRole('admin'), async (req,
             (bind_password_secret_id IS NOT NULL) AS has_bind_password, (tls_ca_cert_secret_id IS NOT NULL) AS has_ca_cert
      FROM ldap_settings ORDER BY created_at DESC LIMIT 1`
   );
+  // The stored bind password never follows a new destination: a changed URL host/port/scheme, or a downgrade from
+  // LDAPS / StartTLS to an unencrypted connection, needs the bind password re-entered in the same request.
+  const prev = previous.rows[0];
+  if (prev?.has_bind_password && (s.bindPassword === undefined || s.bindPassword === '')) {
+    const destinationChanged = ldapDestination(prev.url) !== ldapDestination(s.url);
+    const tlsDowngraded = (ldapTlsOn(prev.url, prev.start_tls) && !ldapTlsOn(s.url, s.startTls)) || (prev.use_ldaps === true && !s.useLdaps);
+    if (destinationChanged || tlsDowngraded) {
+      return res.status(400).json({
+        error: 'bind_password_required_for_new_destination',
+        message: destinationChanged
+          ? `The directory changed (${ldapDestination(prev.url)} -> ${ldapDestination(s.url)}): enter the bind password again (or send null to clear it). The stored bind password is never sent to a new destination.`
+          : 'LDAPS / StartTLS was turned off: enter the bind password again (or send null to clear it). The stored bind password is never sent over a connection with weaker protection without being re-entered.',
+      });
+    }
+  }
   let bindPasswordSecretId: string | null = null;
   if (s.bindPassword === undefined || s.bindPassword === '') {
     // Keep the existing bind password (settings are versioned: copy it from the latest row)

@@ -20,8 +20,20 @@
  *    deduplicate on the eventId SD parameter.
  *  - Nothing is claimed while no SIEM integration is enabled (checked through a 10s cache).
  *  - A catch-up sweep runs at startup, after every LISTEN reconnect and every minute: it forwards
- *    unforwarded rows from the last SIEM_CATCHUP_MINUTES (bounded, at most SWEEP_BATCH per run).
- *    This covers notifications lost while the LISTEN connection was down and retries failures.
+ *    unforwarded rows from the last SEGMENTRA_SIEM_CATCHUP_MINUTES (default 1440 = 24 h; bounded, at
+ *    most SWEEP_BATCH per run). This covers notifications lost while the LISTEN connection was down
+ *    and retries failures. The sweep stops at the first event that no collector accepted (the
+ *    collector is down: a TCP black hole would otherwise cost the 5 s timeout per event), and until a
+ *    later sweep delivers again new events are left to the sweep instead of being sent one by one.
+ *  - Events that are still unforwarded when they leave the catch-up window are never sent. The sweep
+ *    reports them: a warning in the log and ONE audit event SIEM_FORWARDING_GAP (count, oldest, newest)
+ *    per gap occurrence. A gap is open from its first report until a sweep finds no newly aged-out
+ *    events; events aging out meanwhile are counted in the log only. Across restarts the newest
+ *    timestamp of the last SIEM_FORWARDING_GAP event marks what was already reported. Only events
+ *    created while a SIEM integration existed and was enabled are considered (approximated by the
+ *    creation time of the oldest enabled SIEM integration).
+ *  - UDP: a datagram send "succeeds" whether or not a collector receives it, so over UDP events lost
+ *    in the network are recorded as forwarded. TCP is the transport with delivery feedback.
  *  - The LISTEN connection is health-checked every minute and reconnected with exponential
  *    backoff (1s .. 30s) when it drops.
  *  - stopSiemAuditListener() (shutdown) stops listening and waits, bounded, for the event being
@@ -38,8 +50,12 @@ import { env } from '../lib/env.js';
 import { forwardAuditToSiem, getEnabledSiemConfigs } from './siem-forwarder.js';
 
 const CHANNEL = 'segmentra_audit';
-/** How far back the catch-up sweep looks for events that were never forwarded. */
-export const SIEM_CATCHUP_MINUTES = 60;
+/** How far back the catch-up sweep looks for events that were never forwarded (SEGMENTRA_SIEM_CATCHUP_MINUTES, default 24 h). */
+export const SIEM_CATCHUP_MINUTES = env.SEGMENTRA_SIEM_CATCHUP_MINUTES;
+/** Audit action written once per forwarding gap (unforwarded events that left the catch-up window). */
+export const SIEM_GAP_ACTION = 'SIEM_FORWARDING_GAP';
+const GAP_ENTITY_ID = '00000000-0000-0000-0000-000000000000';
+const GAP_LOG_INTERVAL_MS = 60 * 60 * 1000;
 const SWEEP_BATCH = 500;
 const SWEEP_INTERVAL_MS = 60_000;
 const MIN_BACKOFF_MS = 1_000;
@@ -56,6 +72,10 @@ let started = false;
 let queue: Promise<void> = Promise.resolve();
 let sweeping = false;
 let stopping = false;
+/** Set when no collector accepted an event; cleared when a sweep delivers again. While set, LISTEN notifications are left to the sweep. */
+let collectorsDownSince: number | null = null;
+/** An open forwarding gap (already reported by one SIEM_FORWARDING_GAP event). */
+let openGap: { newest: Date; count: number; lastLogAt: number } | null = null;
 
 function log(msg: string, err?: unknown): void {
   // eslint-disable-next-line no-console
@@ -66,13 +86,28 @@ function log(msg: string, err?: unknown): void {
 
 function enqueue(id: string): void {
   if (stopping) return; // left unforwarded: the sweep of the next process sends it
+  // While the collectors are down, do not spend a send timeout per new event: the next sweep sends it.
+  if (collectorsDownSince !== null) return;
   queue = queue.then(async () => { await forwardAuditEventById(id); }).catch((e) => log(`Failed to forward audit event ${id}:`, e));
+}
+
+/** For tests: forget the in-memory collector and gap state. */
+export function resetSiemListenerStateForTests(): void {
+  collectorsDownSince = null;
+  openGap = null;
+  sweeping = false;
+  stopping = false;
 }
 
 /** Claim one audit event and forward it. Returns true when this process sent it. */
 export async function forwardAuditEventById(id: string): Promise<boolean> {
+  return (await forwardOne(id)) === 'sent';
+}
+
+/** 'sent': delivered; 'skipped': nothing to do (no SIEM, already forwarded or claimed elsewhere); 'failed': no collector accepted it. */
+async function forwardOne(id: string): Promise<'sent' | 'skipped' | 'failed'> {
   const configs = await getEnabledSiemConfigs();
-  if (configs.length === 0) return false; // nothing to send to; leave the row unclaimed
+  if (configs.length === 0) return 'skipped'; // nothing to send to; leave the row unclaimed
 
   const { rows } = await pool.query(
     `WITH claimed AS (
@@ -87,7 +122,7 @@ export async function forwardAuditEventById(id: string): Promise<boolean> {
     [id, SIEM_CLAIM_LEASE_SECONDS]
   );
   const row = rows[0];
-  if (!row) return false; // already forwarded, or being sent by another process (or the sweep)
+  if (!row) return 'skipped'; // already forwarded, or being sent by another process (or the sweep)
 
   let result: { sent: number; targets: number };
   try {
@@ -103,20 +138,80 @@ export async function forwardAuditEventById(id: string): Promise<boolean> {
     });
   } catch (e) {
     await pool.query(`UPDATE audit_events SET siem_claimed_at = NULL WHERE id = $1 AND siem_forwarded_at IS NULL`, [id]).catch(() => {});
+    collectorsDownSince ??= Date.now();
     throw e;
   }
   if (result.sent > 0) {
     // Second phase: only now is the event recorded as forwarded.
     await pool.query(`UPDATE audit_events SET siem_forwarded_at = now(), siem_claimed_at = NULL WHERE id = $1`, [id]);
-    return true;
+    return 'sent';
   }
   // Every collector failed (or none is configured any more): release the claim so the sweep retries
   // within the catch-up window.
   await pool.query(`UPDATE audit_events SET siem_claimed_at = NULL WHERE id = $1 AND siem_forwarded_at IS NULL`, [id]);
-  return false;
+  if (result.targets > 0) {
+    collectorsDownSince ??= Date.now();
+    return 'failed';
+  }
+  return 'skipped';
 }
 
-/** Forward unforwarded events (unclaimed, or claimed longer ago than the lease) from the last SIEM_CATCHUP_MINUTES (bounded). */
+/**
+ * Report unforwarded events that left the catch-up window (they will never be sent): a log warning and one
+ * SIEM_FORWARDING_GAP audit event per gap occurrence (see the header). Never throws.
+ */
+export async function checkForwardingGap(): Promise<void> {
+  try {
+    // Only events newer than the last reported gap (persisted in the audit trail, so a restart does not report it again).
+    const last = await pool.query(
+      `SELECT metadata->>'newest' AS newest FROM audit_events WHERE action = $1 ORDER BY timestamp DESC LIMIT 1`,
+      [SIEM_GAP_ACTION]
+    );
+    const persisted = last.rows[0]?.newest ? new Date(String(last.rows[0].newest)) : null;
+    const after = [openGap?.newest, persisted].filter((d): d is Date => !!d && !Number.isNaN(d.getTime()))
+      .reduce<Date | null>((a, d) => (!a || d > a ? d : a), null);
+    const { rows } = await pool.query(
+      `SELECT count(*)::int AS n, min(timestamp) AS oldest, max(timestamp) AS newest
+         FROM audit_events
+        WHERE siem_forwarded_at IS NULL
+          AND timestamp <= now() - make_interval(mins => $1)
+          AND ($2::timestamptz IS NULL OR timestamp > $2::timestamptz)
+          AND timestamp >= (SELECT min(created_at) FROM integrations WHERE type = 'siem' AND enabled = true)
+          AND action <> $3`,
+      [SIEM_CATCHUP_MINUTES, after ? after.toISOString() : null, SIEM_GAP_ACTION]
+    );
+    const n = Number(rows[0]?.n ?? 0);
+    if (n === 0) {
+      if (openGap) log(`Forwarding gap closed: ${openGap.count} audit event(s) were never forwarded (older than ${SIEM_CATCHUP_MINUTES} minutes)`);
+      openGap = null;
+      return;
+    }
+    const oldest = new Date(rows[0].oldest);
+    const newest = new Date(rows[0].newest);
+    const now = Date.now();
+    if (openGap) {
+      // The same outage: count it, log at most hourly, no further audit event.
+      openGap.count += n;
+      openGap.newest = newest;
+      if (now - openGap.lastLogAt >= GAP_LOG_INTERVAL_MS) {
+        openGap.lastLogAt = now;
+        log(`WARNING: forwarding gap continues: ${openGap.count} audit event(s) so far left the ${SIEM_CATCHUP_MINUTES}-minute catch-up window unforwarded (newest ${newest.toISOString()})`);
+      }
+      return;
+    }
+    openGap = { newest, count: n, lastLogAt: now };
+    log(`WARNING: ${n} audit event(s) from ${oldest.toISOString()} to ${newest.toISOString()} were never forwarded to the SIEM and are older than the ${SIEM_CATCHUP_MINUTES}-minute catch-up window (SEGMENTRA_SIEM_CATCHUP_MINUTES); they will not be sent. Export them from /api/audit.`);
+    await pool.query(
+      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, ip_address, metadata)
+       VALUES (NULL, $1, 'siem', $2, NULL, $3::jsonb)`,
+      [SIEM_GAP_ACTION, GAP_ENTITY_ID, JSON.stringify({ count: n, oldest: oldest.toISOString(), newest: newest.toISOString(), catchupMinutes: SIEM_CATCHUP_MINUTES })]
+    );
+  } catch (e) {
+    log('Forwarding gap check failed:', e);
+  }
+}
+
+/** Forward unforwarded events (unclaimed, or claimed longer ago than the lease) from the last SIEM_CATCHUP_MINUTES (bounded), then report a forwarding gap. */
 export async function sweepPendingAuditEvents(): Promise<number> {
   if (sweeping || stopping) return 0;
   sweeping = true;
@@ -133,19 +228,35 @@ export async function sweepPendingAuditEvents(): Promise<number> {
       [SIEM_CATCHUP_MINUTES, SWEEP_BATCH, SIEM_CLAIM_LEASE_SECONDS]
     );
     let sent = 0;
-    for (const r of rows) {
+    let failedAt = -1;
+    for (let i = 0; i < rows.length; i++) {
       if (stopping) break;
+      const r = rows[i];
       // Run through the same queue as notifications so ordering/claims stay consistent.
+      const result: { outcome: 'sent' | 'skipped' | 'failed' } = { outcome: 'failed' };
       await new Promise<void>((resolve) => {
         queue = queue
           .then(async () => {
-            if (await forwardAuditEventById(r.id)) sent++;
+            result.outcome = await forwardOne(r.id);
           })
           .catch((e) => log(`Failed to forward audit event ${r.id}:`, e))
           .finally(resolve);
       });
+      if (result.outcome === 'sent') sent++;
+      else if (result.outcome === 'failed') {
+        // No collector accepted it: the collector is down. Stop instead of paying the send timeout for every
+        // remaining event; the next sweep tries again.
+        failedAt = i;
+        break;
+      }
+    }
+    if (failedAt >= 0) {
+      log(`No SIEM collector accepted an event; catch-up stopped with ${rows.length - failedAt} event(s) left for the next sweep`);
+    } else if (sent > 0 || rows.length === 0) {
+      collectorsDownSince = null;
     }
     if (sent > 0) log(`Catch-up forwarded ${sent} pending audit event(s)`);
+    await checkForwardingGap();
     return sent;
   } finally {
     sweeping = false;

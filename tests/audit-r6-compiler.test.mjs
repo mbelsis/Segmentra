@@ -69,7 +69,8 @@ test('D-03: enforced output path accepts loopback and replies before any OUT/BOT
   const rules = [rule(), rule({ orderIndex: 20, direction: 'OUT', action: 'DENY', protocol: 'any', ports: null, sourceValue: '10.9.1.0/24' })];
   const nftOut = nftChain(compileHostPolicy(input('nftables', { rules })).text, 'output');
   assert.deepEqual(nftOut.slice(1, 3), ['oif "lo" accept', 'ct state established,related accept']);
-  assert.equal(nftOut[3], 'ip daddr 10.9.1.0/24 drop');
+  // Round 7: the IPv6 ND / MLD / DHCPv6-client output baseline (indexes 3-5) also precedes every OUT rule.
+  assert.equal(nftOut[6], 'ip daddr 10.9.1.0/24 drop');
   for (const be of ['iptables', 'ufw']) {
     const c = compileHostPolicy(input(be, { rules }));
     const allow = be === 'ufw' ? 'ACCEPT' : 'RETURN';

@@ -16,8 +16,11 @@ RUN pip install --no-cache-dir ansible-core==2.21.6
 # unknown hosts are added to the known_hosts file on first connect, while a CHANGED
 # key for a known host fails the connection. ServerAlive*: a host that stops answering mid-run
 # (its multiplexed master connection would otherwise hang until the playbook timeout) is
-# reported unreachable after ~60 s. known_hosts lives on a volume
-# (see docker-compose.yml) so it survives container rebuilds.
+# reported unreachable after ~60 s. Deployment runs override ANSIBLE_SSH_ARGS (same options) with
+# UserKnownHostsFile=/bundles/<deployment>/known_hosts: a copy of the API's known_hosts, so Ansible
+# verifies hosts against the keys the SSH executor pinned, and keys accepted here are written back to
+# the API's file after the run (packages/executor/src/run-ansible.ts). /runner/ssh/known_hosts (on a
+# volume, see docker-compose.yml) is only used when a run gets no such copy.
 ENV ANSIBLE_HOST_KEY_CHECKING=True \
     ANSIBLE_SSH_ARGS="-C -o ControlMaster=auto -o ControlPersist=60s -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/runner/ssh/known_hosts" \
     ANSIBLE_RETRY_FILES_ENABLED=False

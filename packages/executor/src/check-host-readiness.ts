@@ -3,6 +3,7 @@ import { DETECT_FIREWALL_BACKEND, isManagedBackend } from './manager-scripts.js'
 import { runSshCommand, runSshSudo, usesSudoPassword, type SshConnectionOptions, type SudoErrorKind } from './ssh-options.js';
 import { checkHostPersistence, persistenceAvailable } from './persistence.js';
 import type { PersistenceMethod } from './persist-scripts.js';
+import { HOST_HAS_IPV6_SH, IP6TABLES_RESTORE_MISSING_MSG } from './iptables-scripts.js';
 
 /** Reboot persistence capability of a host (distribution's own service; see persist-scripts.ts). */
 export interface HostPersistenceCapability {
@@ -172,9 +173,16 @@ export async function checkHostReadiness(host: SshHostInfo, opts: SshConnectionO
       result.ready = false;
       result.errors.push('iptables-restore is not available');
     }
-    const restore6Check = await run('command -v ip6tables-restore 2>/dev/null');
+    const restore6Check = await run('PATH="$PATH:/usr/sbin:/sbin"; command -v ip6tables-restore 2>/dev/null');
     if (restore6Check.exitCode !== 0) {
-      result.warnings.push('ip6tables-restore is not available; IPv6 rules will not be applied');
+      // Deployments fail on such a host when it has IPv6 (IPv6 would stay unfiltered); see iptablesApplyScript.
+      const v6 = await run(`if ${HOST_HAS_IPV6_SH}; then echo yes; else echo no; fi`);
+      if (v6.exitCode === 0 && v6.stdout.trim() === 'no') {
+        result.warnings.push('ip6tables-restore is not available; IPv6 rules will not be applied (the host has no IPv6 address)');
+      } else {
+        result.ready = false;
+        result.errors.push(`${IP6TABLES_RESTORE_MISSING_MSG} (install ip6tables / iptables with IPv6 support, or disable IPv6 on the host)`);
+      }
     }
   }
 

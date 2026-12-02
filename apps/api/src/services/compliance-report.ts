@@ -208,7 +208,13 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
   }));
 
   // Kubernetes
-  const clusters = await q(`SELECT name, cni, (credentials_secret_id IS NOT NULL) AS has_credentials, tls_skip_verify, enabled FROM k8s_clusters ORDER BY name`);
+  // TLS is unverified when the admin switched it off OR the stored kubeconfig disables it itself (the same
+  // effective value routes/kubernetes.ts uses for every connection).
+  const clusters = await q(
+    `SELECT name, cni, (credentials_secret_id IS NOT NULL) AS has_credentials,
+            (COALESCE(tls_skip_verify, false) OR COALESCE(kubeconfig_tls_skip_verify, false)) AS effective_tls_skip_verify, enabled
+       FROM k8s_clusters ORDER BY name`
+  );
   // One record per (cluster, namespace, name): the APPLIED one when there is one (it owns the live object,
   // and its live_state is what k8s_drift reports), otherwise the newest. A manifest that was only
   // generated after the applied one must not hide it.
@@ -255,7 +261,7 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
     access: { users: users.length, active: activeUsers.length, roleCounts, admins: roleCounts['admin'] ?? 0, ldapEnabled: !!ldap?.enabled, inactiveDays: p.inactiveUserDays, inactive: cap(inactiveUsers) },
     credentials: { ssh: credRows.length, maxAgeDays: p.credentialMaxAgeDays, older: cap(oldCreds), all: cap(credRows) },
     iot: { assets: enabledAssets.length, gateways: gwCount, byCriticality: assetsByCrit, coverage: { summary: cov.summary, zones: cov.zones }, coverageRows: cap(covRows), unprotected: cap(unprotectedAssets.map((a) => ({ name: a.name, type: a.asset_type, criticality: a.criticality, zone: a.zone, ip: a.ip_address }))), all: cap(assets.map((a) => ({ name: a.name, type: a.asset_type, criticality: a.criticality, zone: a.zone, ip: a.ip_address, enabled: a.enabled, gateways: a.gateways }))) },
-    kubernetes: { clusters: clusters.length, withCredentials: clusters.filter((c) => c.has_credentials).length, tlsNotVerified: clusters.filter((c) => c.tls_skip_verify).length, cniUnknown: clusters.filter((c) => c.cni === 'unknown').length, policiesByStatus: k8sByStatus, driftedPolicies: k8sPolicies.filter((r) => r.live_state === 'DRIFTED').length },
+    kubernetes: { clusters: clusters.length, withCredentials: clusters.filter((c) => c.has_credentials).length, tlsNotVerified: clusters.filter((c) => c.effective_tls_skip_verify).length, cniUnknown: clusters.filter((c) => c.cni === 'unknown').length, policiesByStatus: k8sByStatus, driftedPolicies: k8sPolicies.filter((r) => r.live_state === 'DRIFTED').length },
     swarm: { nodes: swarmHosts.length, clusters: swarmByCluster, withPublishedPortEnforcement: swarmHosts.filter((h) => h.docker_published_ports).length },
     drift,
   };
@@ -487,7 +493,11 @@ export type ReportIntegrity = {
   message: string;
 };
 
-/** What the integrity values cover; repeated in the HTML and CSV output. */
+/**
+ * What the integrity values cover; repeated in the HTML output and in the JSON response (`integrity.scope`). CSV
+ * files carry no copy (a leading text row would break consumers that expect the header first); a CSV download
+ * states its result in the X-Segmentra-Report-Integrity header and is refused when the check fails.
+ */
 export const INTEGRITY_SCOPE =
   'The SHA-256 and HMAC cover the stored report content (the JSON snapshot: metrics, controls and evidence). They do not cover the title, '
   + 'and not the audit_events CSV dataset, which is regenerated from the audit log at download time.';
@@ -498,8 +508,23 @@ const hexEqual = (a: string, b: string) => {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 };
 
-export function verifyReportIntegrity(row: { content_sha256: string; content_hmac?: string | null }, content: unknown): ReportIntegrity {
+/**
+ * Re-check a stored report. `hmacRequired`: the caller found a report WITH an HMAC created no later than this one,
+ * so this report was created after keyed integrity was introduced (migration 049) and a missing HMAC means the row
+ * was tampered with (HMAC removed to downgrade to the recomputable SHA-256), not a genuinely old report.
+ */
+export function verifyReportIntegrity(
+  row: { content_sha256: string; content_hmac?: string | null },
+  content: unknown,
+  opts: { hmacRequired?: boolean } = {}
+): ReportIntegrity {
   const sha256Matches = hexEqual(contentHash(content), row.content_sha256);
+  if (!row.content_hmac && opts.hmacRequired) {
+    return {
+      sha256: row.content_sha256, verified: false, algorithm: 'sha256', legacy: false, sha256Matches, hmacMatches: null,
+      message: 'MISMATCH: the keyed HMAC is missing from a report created after keyed integrity was introduced (the stored report was altered)',
+    };
+  }
   if (!row.content_hmac) {
     return {
       sha256: row.content_sha256, verified: sha256Matches, algorithm: 'sha256', legacy: true, sha256Matches, hmacMatches: null,

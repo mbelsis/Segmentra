@@ -170,6 +170,24 @@
       register: ip6_tools_detect
       changed_when: false
 
+    # Same rule as run-ssh.ts (HOST_HAS_IPV6_SH in packages/executor/src/iptables-scripts.ts): without ip6tables-restore
+    # the IPv6 policy cannot be enforced; on a host with IPv6 that would leave IPv6 unfiltered while the deployment
+    # reports success, so the host fails here, before anything is changed.
+    - name: Check whether the host has IPv6 (ip6tables-restore missing)
+      when: ip6_will_apply and ip6_tools_detect.stdout != 'yes'
+      shell: |
+        PATH="$PATH:/usr/sbin:/sbin"
+        if command -v ip6tables-restore >/dev/null 2>&1; then echo present
+        elif awk '$6 != "lo" { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null; then echo missing
+        else echo no-ipv6; fi
+      register: ip6_missing_detect
+      changed_when: false
+
+    - name: Fail when IPv6 would stay unfiltered
+      when: ip6_will_apply and (ip6_missing_detect.stdout | default('present')) == 'missing'
+      fail:
+        msg: "ip6tables-restore not found: IPv6 would stay unfiltered (the host has IPv6 addresses; install ip6tables, or disable IPv6 on the host); nothing was changed"
+
     - name: Backup ip6tables SEGMENTRA chains
       when: iptables_will_apply and ip6_tools_detect.stdout == 'yes'
       become: true
@@ -278,7 +296,10 @@
       when: seg_apply_failed_msg is defined
       meta: end_host
 
-    # Exit 0 = cancelled before it fired; 9 = it fired or is firing (never stopped half-way); else = failed.
+    # Same text as revertCancelScript() in packages/executor/src/run-ssh.ts. Idempotent: a retry after a cancel whose
+    # result was lost reports 0 again (<marker>.cancelled is written before the timer / watchdog is stopped).
+    # Exit 0 = cancelled before it fired; 9 = it fired or is firing (its own marker, or the .service is active; never
+    # stopped half-way); 10 = the watchdog is gone without firing and was not cancelled by us (lost); else = failed.
     # Stopping the .timer does not stop a .service it already started, so that is checked too.
     # Status: pending | running | done (fired, restore succeeded) | failed (fired, restore failed: non-zero
     # <marker>.rc, or the transient .service failed / Result != success) | gone (neither scheduled nor fired).
@@ -287,12 +308,22 @@
         tok: "{{ seg_revert_sched.stdout_lines | last }}"
         m: "{{ seg_revert_marker | quote }}"
         mrc: "{{ (seg_revert_marker ~ '.rc') | quote }}"
+        mc: "{{ (seg_revert_marker ~ '.cancelled') | quote }}"
         svc: "{{ (seg_revert_unit ~ '.service') | quote }}"
         tmr: "{{ (seg_revert_unit ~ '.timer') | quote }}"
       set_fact:
         seg_revert_cancel_sh: |-
           {% if tok.startswith('systemd:') %}
           if [ -e {{ m }} ]; then exit 9; fi
+          if [ -e {{ mc }} ]; then
+            case "$(systemctl is-active {{ svc }} 2>/dev/null)" in active|activating|deactivating|reloading|refreshing) exit 9 ;; esac
+            if ! systemctl is-active --quiet {{ tmr }} 2>/dev/null; then
+              if [ -e {{ m }} ]; then exit 9; fi
+              systemctl reset-failed {{ tmr }} {{ svc }} >/dev/null 2>&1
+              rm -f {{ (seg_revert_marker ~ '.sh') | quote }}; exit 0
+            fi
+          fi
+          touch {{ mc }} || exit 1
           if ! systemctl stop {{ tmr }}; then if [ -e {{ m }} ]; then exit 9; fi; exit 1; fi
           case "$(systemctl is-active {{ svc }} 2>/dev/null)" in active|activating|deactivating|reloading|refreshing) exit 9 ;; esac
           if [ -e {{ m }} ]; then exit 9; fi
@@ -301,7 +332,12 @@
           exit 0
           {% else %}
           pid={{ tok[4:] }}
-          if [ -e {{ m }} ] || ! kill -0 "$pid" 2>/dev/null; then exit 9; fi
+          if [ -e {{ m }} ]; then exit 9; fi
+          if ! kill -0 "$pid" 2>/dev/null; then
+            if [ -e {{ mc }} ]; then rm -f {{ (seg_revert_marker ~ '.sh') | quote }}; exit 0; fi
+            exit 10
+          fi
+          touch {{ mc }} || exit 1
           kill "$pid" 2>/dev/null
           sleep 1
           if kill -0 "$pid" 2>/dev/null; then exit 1; fi
@@ -346,9 +382,16 @@
         - name: Check for ip6tables-restore
           when: ip6_will_apply
           become: true
-          shell: "command -v ip6tables-restore >/dev/null 2>&1 && echo yes || echo no"
+          shell: |
+            PATH="$PATH:/usr/sbin:/sbin"
+            if command -v ip6tables-restore >/dev/null 2>&1; then echo yes
+            elif awk '$6 != "lo" { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null; then echo missing
+            else echo no-ipv6; fi
           register: ip6_detect
           changed_when: false
+          # "ip6tables-restore not found: IPv6 would stay unfiltered" (normally refused in the prepare play already);
+          # the rescue below rolls back the IPv4 part.
+          failed_when: ip6_detect.stdout == 'missing'
 
         - name: Apply ip6tables chains SEGMENTRA-IN/OUT(/FWD) and INPUT/OUTPUT(/FORWARD) jumps
           when: ip6_will_apply and ip6_detect.stdout == 'yes'
@@ -362,9 +405,9 @@
             var: ip6_apply.stdout_lines
 
         - name: Warn when IPv6 rules could not be applied
-          when: ip6_will_apply and ip6_detect.stdout != 'yes'
+          when: ip6_will_apply and ip6_detect.stdout == 'no-ipv6'
           debug:
-            msg: "warning: ip6tables-restore not found; IPv6 rules not applied"
+            msg: "warning: ip6tables-restore not found; the host has no IPv6 address, IPv6 rules not applied"
 
         - name: Close the pre-apply SSH connection
           meta: reset_connection
@@ -382,7 +425,7 @@
           register: seg_revert_cancel
           retries: 2
           delay: 1
-          until: seg_revert_cancel.rc in [0, 9]
+          until: seg_revert_cancel.rc in [0, 9, 10]
           changed_when: true
 
         - name: Retire legacy policy files (migration done)

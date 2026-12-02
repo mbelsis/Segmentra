@@ -200,7 +200,8 @@ async function main() {
       return { status: 'TIMEOUT', message: '', stderr: '' };
     };
     const setBackend = (b) => api('PUT', `/hosts/${host.id}`, { token: op, body: { firewallBackend: b } });
-    const removeBackend = (b) => raw('POST', `/hosts/${host.id}/firewall/remove-backend-rules`, { token: op, body: { backend: b } });
+    // Admin-only since audit round 7 (it takes enforcement off the host).
+    const removeBackend = (b) => raw('POST', `/hosts/${host.id}/firewall/remove-backend-rules`, { token: admin, body: { backend: b } });
 
     // ------------------------------------------------------------------------------------------------------------
     console.log('\n1. Switching the firewall backend');

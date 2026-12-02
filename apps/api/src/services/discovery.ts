@@ -24,7 +24,6 @@ import {
 import { pool } from '../db/pool.js';
 import { createAuditEvent } from './audit.js';
 import { EFFECTIVE_CREDENTIAL_LATERAL, materializeSshCredential, sshAuthFields, type MaterializedSshCredential } from './ssh-credentials.js';
-import { evaluateHostAgainstRules } from './tag-rule-engine.js';
 import { triggerTemplateAutoApply } from './template-engine.js';
 
 export const MAX_ADDRESSES_PER_NETWORK = 4096; // /20
@@ -535,6 +534,10 @@ export async function insertWithFreeHostname(
   throw Object.assign(new Error(`no free hostname for ${ip} after ${HOSTNAME_INSERT_ATTEMPTS} attempts (base "${base}")`), { cause: lastError });
 }
 
+/** Shown with every imported host (run results / Inventory). */
+export const DISCOVERED_HOST_DISABLED_NOTE =
+  'added disabled: review the host in Inventory and enable it (tag rules, deployments and policy sources use enabled hosts only)';
+
 async function importHost(params: {
   ip: string;
   port: number;
@@ -575,9 +578,12 @@ async function importHost(params: {
     // candidate and race on hosts.hostname UNIQUE. Serialise them on the base name; names created elsewhere
     // (another base whose suffixed form collides, the inventory API) are handled by retrying on 23505.
     await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`segmentra-discovery-hostname:${base}`]);
+    // Added DISABLED: hostname and OS are self-reported by the machine, and enabled hosts feed TAG/VLAN source sets,
+    // deployments and tag rules (which may assign tags SSH credentials are scoped to). An operator reviews the host in
+    // the inventory and enables it; tag rules evaluate it from then on.
     const inserted = await insertWithFreeHostname(client, base, ip, (name) => client.query(
       `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, os_family, firewall_backend, enabled)
-       VALUES ($1, $2, $3, $4, $5, true) RETURNING id`,
+       VALUES ($1, $2, $3, $4, $5, false) RETURNING id`,
       [name, ip, port, facts.osId, backend]
     ));
     hostname = inserted.hostname;
@@ -604,10 +610,7 @@ async function importHost(params: {
     client.release();
   }
 
-  void evaluateHostAgainstRules(hostId).catch((e) => {
-    // eslint-disable-next-line no-console
-    console.error(`[Discovery] Tag rule evaluation for ${hostname} failed:`, e);
-  });
+  warnings.push(DISCOVERED_HOST_DISABLED_NOTE);
 
   return {
     ip,

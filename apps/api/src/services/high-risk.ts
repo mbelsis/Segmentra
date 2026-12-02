@@ -68,23 +68,8 @@ export async function isPolicyVersionHighRisk(params: {
   }
 
   // "sensitive" ports to watch (you can expand/tune)
-  const sensitivePorts = new Set(['22', '5432', '3306', '1433', '3389']);
   function allowsSensitivePort(ports: string | null): boolean {
-    if (!ports) return false;
-    const parts = ports.split(',').map(x => x.trim());
-    for (const p of parts) {
-      if (sensitivePorts.has(p)) return true;
-      // Check for ranges that include sensitive ports (e.g., "20-25" includes 22)
-      if (p.includes('-')) {
-        const [start, end] = p.split('-').map(x => parseInt(x.trim(), 10));
-        if (!isNaN(start) && !isNaN(end)) {
-          for (const sensitivePort of Array.from(sensitivePorts).map(Number)) {
-            if (sensitivePort >= start && sensitivePort <= end) return true;
-          }
-        }
-      }
-    }
-    return false;
+    return explicitPortsIncludeSensitive(ports);
   }
 
   // Get management VLAN CIDRs for SSH access check
@@ -156,8 +141,12 @@ export async function isPolicyVersionHighRisk(params: {
       return true;
     }
 
-    // (c) SSH/management ports from "anywhere" (not just mgmt VLAN)
-    if (proto === 'tcp' && allowsSensitivePort(ports)) {
+    // (c) SSH/management ports from "anywhere" (not just mgmt VLAN). A rule without ports (tcp with no ports, or
+    //     protocol any) opens every port, the sensitive ones included. Outbound rules only count with explicit
+    //     sensitive ports (as before): "allow out any to X" does not open management access to this host.
+    const inbound = (r.direction ?? 'IN') !== 'OUT';
+    const coversSensitive = (proto === 'tcp' && allowsSensitivePort(ports)) || (inbound && coversSensitivePortsWithoutList(proto, ports));
+    if (coversSensitive) {
       if (sourceType === 'CIDR') {
         // If it's a very broad CIDR or not the management VLAN, it's high-risk
         if (isVeryBroadCidr(sourceValue) || !isManagementCidr(sourceValue)) {
@@ -170,9 +159,50 @@ export async function isPolicyVersionHighRisk(params: {
         return true;
       }
     }
+
+    // (d) FORWARD between broad networks: a source of at least a /16 (IPv4) or /48 (IPv6) routed to "any" or to a
+    //     destination CIDR of at least that size, whatever the ports (the gateway opens one large network to another).
+    if (
+      r.direction === 'FORWARD' &&
+      sourceType === 'CIDR' && isBroadForwardCidr(sourceValue) &&
+      r.destination_type === 'CIDR' && isBroadForwardCidr(String(r.destination_value ?? ''))
+    ) {
+      return true;
+    }
   }
 
   return false;
+}
+
+/** Ports whose exposure beyond the management VLAN makes a version high-risk (SSH, databases, RDP). */
+export const SENSITIVE_PORTS = [22, 5432, 3306, 1433, 3389];
+
+/** True when an explicit port list ("22", "20-25,80") includes a sensitive port. Null/empty = no explicit list = false. */
+export function explicitPortsIncludeSensitive(ports: string | null | undefined): boolean {
+  if (!ports) return false;
+  const parts = String(ports).split(',').map((x) => x.trim()).filter(Boolean);
+  for (const p of parts) {
+    const [a, b] = p.split('-').map((x) => parseInt(x.trim(), 10));
+    if (Number.isNaN(a)) continue;
+    const end = b === undefined || Number.isNaN(b) ? a : b;
+    if (SENSITIVE_PORTS.some((s) => s >= a && s <= end)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a rule without a port list opens every sensitive port: tcp with no ports, or protocol any (= tcp and
+ * udp, every port). udp and icmp never cover the (tcp) sensitive ports.
+ */
+export function coversSensitivePortsWithoutList(protocol: string | null | undefined, ports: string | null | undefined): boolean {
+  const noPorts = ports === null || ports === undefined || String(ports).trim() === '';
+  if (protocol === 'any') return true;
+  return protocol === 'tcp' && noPorts;
+}
+
+/** FORWARD "broad network" threshold: any / *, or a list covering at least a /16 (IPv4) or a /48 (IPv6). */
+export function isBroadForwardCidr(value: string): boolean {
+  return coversAtLeast(value, 16, 48);
 }
 
 type ParsedCidr = { family: 4 | 6; start: bigint; size: bigint };
@@ -184,6 +214,7 @@ type ParsedCidr = { family: 4 | 6; start: bigint; size: bigint };
 export function parseCidrForRisk(raw: string): ParsedCidr | null {
   const [addr, prefixText, ...rest] = String(raw).trim().split('/');
   if (rest.length) return null;
+  if (addr.includes('%')) return null;
   const family = net.isIP(addr);
   if (family !== 4 && family !== 6) return null;
   const bits = family === 4 ? 32 : 128;
@@ -207,6 +238,11 @@ export function cidrKey(raw: string): string | null {
  * overlaps, at least a /8 of IPv4 or a /16 of IPv6.
  */
 export function isVeryBroadSource(value: string): boolean {
+  return coversAtLeast(value, 8, 16);
+}
+
+/** A CIDR list (or any / *) covering, after merging overlaps, at least a /v4Prefix of IPv4 or a /v6Prefix of IPv6. */
+function coversAtLeast(value: string, v4Prefix: number, v6Prefix: number): boolean {
   if (!value) return false;
   const parts = String(value).split(',').map((c) => c.trim()).filter(Boolean);
   if (parts.some((c) => /^(any|\*)$/i.test(c))) return true;
@@ -232,7 +268,7 @@ export function isVeryBroadSource(value: string): boolean {
     if (curStart !== null) total += curEnd - curStart;
     return total;
   };
-  return covered(byFamily[4]) >= 1n << 24n || covered(byFamily[6]) >= 1n << 112n;
+  return covered(byFamily[4]) >= 1n << BigInt(32 - v4Prefix) || covered(byFamily[6]) >= 1n << BigInt(128 - v6Prefix);
 }
 
 function ipv4ToBigInt(addr: string): bigint | null {

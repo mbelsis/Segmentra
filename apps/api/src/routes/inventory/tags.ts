@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
+import { ruleTagScopeGuard } from '../../services/tag-rule-engine.js';
 
 export const tagsRouter = Router();
 tagsRouter.use(requireAuth);
@@ -58,23 +59,51 @@ tagsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
     return res.status(400).json({ error: 'cannot_rename_system_tag', message: `The tag "${existing[0].name}" is a system tag and cannot be renamed.` });
   }
 
-  const { rows } = await pool.query(
-    `UPDATE tags
-     SET name = COALESCE($2, name),
-         description = COALESCE($3, description)
-     WHERE id=$1
-     RETURNING *`,
-    [req.params.id, parsed.data.name ?? null, parsed.data.description ?? null]
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  const renamed = !!existing[0] && !!parsed.data.name && parsed.data.name !== existing[0].name;
+  const admin = Boolean(req.auth?.roles?.includes('admin'));
+  let tag: any;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Non-admins: tag rules match tag NAMES (has_tag, tag equals/contains/matches); a rename must not make a rule
+    // assign or remove a credential-scoped tag on the hosts carrying this tag.
+    let ruleGuard: Awaited<ReturnType<typeof ruleTagScopeGuard>> | null = null;
+    if (renamed && !admin) {
+      const carriers = (await client.query(`SELECT host_id FROM host_tags WHERE tag_id = $1`, [req.params.id])).rows.map((r: any) => String(r.host_id));
+      ruleGuard = await ruleTagScopeGuard(client, { hostIds: carriers });
+    }
+    const { rows } = await client.query(
+      `UPDATE tags
+       SET name = COALESCE($2, name),
+           description = COALESCE($3, description)
+       WHERE id=$1
+       RETURNING *`,
+      [req.params.id, parsed.data.name ?? null, parsed.data.description ?? null]
+    );
+    if (!rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
+    }
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(blocked);
+    }
+    tag = rows[0];
+    await client.query(
+      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+       VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
+      [req.auth!.username, 'TAG_UPDATE', 'tag', req.params.id, JSON.stringify({ tagId: req.params.id, changes: parsed.data })]
+    );
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-    [req.auth!.username, 'TAG_UPDATE', 'tag', req.params.id, JSON.stringify({ tagId: req.params.id, changes: parsed.data })]
-  );
-
-  res.json({ tag: rows[0] });
+  res.json({ tag });
 });
 
 tagsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res) => {

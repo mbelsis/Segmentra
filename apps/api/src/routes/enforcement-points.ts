@@ -119,8 +119,18 @@ enforcementPointsRouter.delete('/:id', requireRole('admin'), async (req, res) =>
   res.json({ ok: true });
 });
 
-// Deploy ACL to enforcement point
+// Record an ACL for an enforcement point. Segmentra has no ACL generator for network devices, so aclConfig is free
+// text written by the caller and NOT derived from the policy version it is filed under: an approved version id does
+// not make the text approved. It is therefore admin only (an operator could otherwise file arbitrary device config
+// under an approved version), stored with its SHA-256 and reported as source "manual" in the response and the audit
+// event. (Should a generator be added, an operator could be allowed when the text equals the generated config.)
 enforcementPointsRouter.post('/:id/deploy-acl', requireRole('operator', 'admin'), async (req, res) => {
+  if (!req.auth?.roles.includes('admin')) {
+    return res.status(403).json({
+      error: 'manual_acl_requires_admin',
+      message: 'The ACL text is operator-provided and not generated from the policy version; only an admin can record it.',
+    });
+  }
   const bodySchema = z.object({
     policyVersionId: z.string().uuid(),
     aclName: z.string().min(1),
@@ -159,13 +169,18 @@ enforcementPointsRouter.post('/:id/deploy-acl', requireRole('operator', 'admin')
   await pool.query(
     `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
      VALUES ($1, 'ACL_RECORD', 'enforcement_acl', $2, $3)`,
-    [userId, rows[0].id, JSON.stringify({ enforcementPointId: req.params.id, aclName: b.aclName, status: 'PENDING', hash })]
+    [userId, rows[0].id, JSON.stringify({
+      enforcementPointId: req.params.id, policyVersionId: b.policyVersionId, aclName: b.aclName, status: 'PENDING',
+      source: 'manual', configSha256: hash, hash,
+    })]
   );
 
   res.status(201).json({
     acl: rows[0],
     deployed: false,
-    message: 'ACL recorded for manual deployment (status PENDING). Segmentra does not push configuration to this device; apply it on the device and record completion there.'
+    source: 'manual',
+    configSha256: hash,
+    message: 'ACL recorded for manual deployment (status PENDING). The ACL text was provided by the caller, not generated from the policy version. Segmentra does not push configuration to this device; apply it on the device and record completion there.'
   });
 });
 

@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
+import { approvedRuleReferences, policySetList } from '../../lib/approved-references.js';
+import { ruleTagScopeGuard } from '../../services/tag-rule-engine.js';
 import { isAllAddressesCidr, isValidCidr } from '../../services/ip-utils.js';
 import { auditIpFromRequest } from '../../services/audit.js';
 
@@ -28,10 +30,17 @@ const vlanSchema = z.object({
     .refine((v) => v === undefined || v === null || v === '' || (v.includes('/') && isValidCidr(v)), { message: 'subnet must be a CIDR like 10.0.10.0/24' })
 });
 
+/** A VLAN subnet that is "every address" (0.0.0.0/0, ::/0) is never right: refused for everyone. */
+export const VLAN_SUBNET_TOO_WIDE = {
+  error: 'vlan_subnet_too_wide',
+  message: 'A VLAN subnet cannot be 0.0.0.0/0 or ::/0 (every address): rules using the VLAN would apply to anywhere.'
+} as const;
+
 // Write operations require operator/admin
 vlansRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = vlanSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
+  if (parsed.data.subnet && isAllAddressesCidr(parsed.data.subnet)) return res.status(400).json(VLAN_SUBNET_TOO_WIDE);
   const { rows } = await pool.query(
     `INSERT INTO vlans (vlan_tag, name, description, subnet) VALUES ($1, $2, $3, $4) RETURNING *`,
     [parsed.data.vlanTag, parsed.data.name, parsed.data.description ?? null, parsed.data.subnet || null]
@@ -94,6 +103,30 @@ vlansRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(403).json(DISCOVERY_VLAN_SUBNET_ADMIN_ONLY);
     }
+    if (subnetChanged && isAllAddressesCidr(parsed.data.subnet)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json(VLAN_SUBNET_TOO_WIDE);
+    }
+    // Rules of approved (or pending) versions resolve a VLAN to its subnet at compile time (FORWARD destinations,
+    // subnet-mode sources): changing it would widen what the approver reviewed. Admin-only.
+    if (subnetChanged && !admin) {
+      const refs = await approvedRuleReferences(client, 'VLAN', [req.params.id]);
+      if (refs.rules > 0) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: 'vlan_subnet_in_approved_policy',
+          message: `This VLAN is used by ${refs.rules} rule(s) of approved or pending policy versions (policy set(s) ${policySetList(refs.policySets)}); those rules apply to its subnet. Only admins can change the subnet of such a VLAN.`,
+          policySets: refs.policySets
+        });
+      }
+    }
+    // Non-admins: tag rules on vlan_tag must not move the VLAN's hosts into or out of a credential-scoped tag.
+    const vlanTagChanged = !!info && parsed.data.vlanTag !== undefined && Number(parsed.data.vlanTag) !== Number(info.vlan_tag);
+    let ruleGuard: Awaited<ReturnType<typeof ruleTagScopeGuard>> | null = null;
+    if (vlanTagChanged && !admin) {
+      const members = (await client.query(`SELECT id FROM hosts WHERE vlan_id = $1`, [req.params.id])).rows.map((r: any) => String(r.id));
+      ruleGuard = await ruleTagScopeGuard(client, { hostIds: members });
+    }
 
     const { rows } = await client.query(
       `UPDATE vlans
@@ -116,6 +149,11 @@ vlansRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
     if (!rows[0]) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
+    }
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(blocked);
     }
 
     await client.query(

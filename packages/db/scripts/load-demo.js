@@ -4,7 +4,8 @@
 //   npm run db:demo -- --remove  remove it again (packages/db/demo/demo-remove.sql)
 //
 // The dataset is idempotent (fixed ids, ON CONFLICT DO NOTHING) and only for evaluating the UI:
-// it contains well-known demo user passwords. Loading therefore refuses (unless `--force`, or
+// this loader enables its demo users with a well-known password (the SQL file alone inserts them
+// disabled). Loading therefore refuses (unless `--force`, or
 // SEGMENTRA_DEMO_FORCE=1, is given) when
 //   - NODE_ENV=production,
 //   - DATABASE_URL points to anything but a local database (localhost / 127.0.0.1 / ::1 / socket),
@@ -66,6 +67,11 @@ if (!remove && !force && !isLocalDatabaseUrl(databaseUrl)) {
   );
   process.exit(1);
 }
+// bcrypt (cost 12) of the published demo password SegmentraDemo2026!.
+const DEMO_PASSWORD_HASH = '$2b$12$dmmUuluZCjVUxUV3HAtaU.veHdjBIzyDyTM99MwS0Sg8fbcjtnE8u';
+// The placeholder demo-data.sql inserts (bcrypt of a random secret that was discarded).
+const DISABLED_PLACEHOLDER_HASH = '$2b$12$8MskDED.L7BiTpDploxGrufMArm/uC23AKnDO6D/ofRTAC4.vj3KC';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const sqlPath = path.resolve(here, '..', 'demo', remove ? 'demo-remove.sql' : 'demo-data.sql');
 const sql = fs.readFileSync(sqlPath, 'utf8');
@@ -99,9 +105,22 @@ try {
   }
   // The file is a single transaction (BEGIN ... COMMIT); any failure rolls everything back.
   await client.query(sql);
+  let enabled = 0;
+  if (!remove) {
+    // demo-data.sql inserts the demo users disabled, with a placeholder hash nobody knows, so a file
+    // piped into a database by hand never creates usable accounts. Only this loader (behind the
+    // checks above) enables them with the documented demo password. Rows that no longer carry the
+    // placeholder (password changed or account managed since) are left alone.
+    const upd = await client.query(
+      `UPDATE users SET is_active = true, password_hash = $1
+        WHERE id::text LIKE 'aaaaaaaa-0000-4000-8000-%' AND password_hash = $2`,
+      [DEMO_PASSWORD_HASH, DISABLED_PLACEHOLDER_HASH]
+    );
+    enabled = upd.rowCount ?? 0;
+  }
   const after = await counts(client);
   const delta = Object.fromEntries(Object.keys(after).map((k) => [k, after[k] - before[k]]));
-  const unchanged = Object.values(delta).every((n) => n === 0);
+  const unchanged = Object.values(delta).every((n) => n === 0) && enabled === 0;
   if (remove) console.log(unchanged ? 'No demo data found; nothing changed.' : 'Demo data removed:');
   else console.log(unchanged ? 'Demo data was already present; nothing changed.' : 'Demo data loaded:');
   for (const [table, n] of Object.entries(after)) {

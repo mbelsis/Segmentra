@@ -5,7 +5,7 @@ import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { auditRequest } from '../services/audit.js';
 import {
-  CSV_DATASETS, DEFAULT_PARAMS, FRAMEWORK_IDS, buildReport, csvDataset, renderHtml, verifyReportIntegrity, type FrameworkId,
+  CSV_DATASETS, DEFAULT_PARAMS, FRAMEWORK_IDS, INTEGRITY_SCOPE, buildReport, csvDataset, renderHtml, verifyReportIntegrity, type FrameworkId,
 } from '../services/compliance-report.js';
 
 /**
@@ -15,7 +15,10 @@ import {
  *   GET  /compliance/reports/:id?format=json|html|csv&dataset=...
  * Reports are immutable: there is no update or delete (and migration 049 rejects UPDATE/DELETE in the database).
  * Every read re-checks the stored content: HMAC-SHA256 keyed with the installation key for new reports, the plain
- * SHA-256 for reports created before migration 049 ("legacy integrity").
+ * SHA-256 for reports created before migration 049 ("legacy integrity"). A report without HMAC that was created no
+ * earlier than some report that has one cannot be legacy: it fails the check (an HMAC removed to downgrade it).
+ * CSV downloads are refused (409 report_integrity_failed) when the check fails, and otherwise carry
+ * X-Segmentra-Report-Integrity: verified | legacy.
  */
 export const complianceReportsRouter = Router();
 complianceReportsRouter.use(requireAuth);
@@ -79,7 +82,20 @@ complianceReportsRouter.get('/:id', requireRole('viewer', 'operator', 'approver'
   const r = rows[0];
   if (!r) return res.status(404).json({ error: 'not_found' });
   const content = typeof r.content === 'string' ? JSON.parse(r.content) : r.content;
-  const integrity = verifyReportIntegrity(r, content);
+  let hmacRequired = false;
+  if (!r.content_hmac) {
+    // Compared inside SQL: a JS Date would truncate created_at to milliseconds.
+    const keyed = await pool.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM compliance_reports k
+          WHERE k.content_hmac IS NOT NULL AND k.id <> $1
+            AND k.created_at <= (SELECT created_at FROM compliance_reports WHERE id = $1)
+       ) AS has_older_hmac`,
+      [r.id]
+    );
+    hmacRequired = keyed.rows[0]?.has_older_hmac === true;
+  }
+  const integrity = verifyReportIntegrity(r, content, { hmacRequired });
   const format = String(req.query.format ?? 'json');
 
   if (format === 'html') {
@@ -92,16 +108,21 @@ complianceReportsRouter.get('/:id', requireRole('viewer', 'operator', 'approver'
   if (format === 'csv') {
     const dataset = String(req.query.dataset ?? 'controls');
     if (!(CSV_DATASETS as readonly string[]).includes(dataset)) return res.status(400).json({ error: 'invalid_dataset', datasets: CSV_DATASETS });
+    // A CSV file cannot show the integrity result next to the data, so an altered report is not exported at all.
+    if (!integrity.verified) {
+      return res.status(409).json({ error: 'report_integrity_failed', message: integrity.message, integrity });
+    }
     const csv = await csvDataset(content, dataset, r);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="compliance-${String(r.id).slice(0, 8)}-${dataset}.csv"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Segmentra-Report-Integrity', integrity.legacy ? 'legacy' : 'verified');
     return res.send(csv);
   }
   if (format !== 'json') return res.status(400).json({ error: 'invalid_format', formats: ['json', 'html', 'csv'] });
   res.json({
     id: r.id, title: r.title, frameworks: r.frameworks, createdAt: r.created_at, generatedBy: r.generated_by_username,
     period: { from: r.period_from, to: r.period_to }, summary: r.summary,
-    integrity, datasets: CSV_DATASETS, content,
+    integrity: { ...integrity, scope: INTEGRITY_SCOPE }, datasets: CSV_DATASETS, content,
   });
 });

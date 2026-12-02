@@ -10,6 +10,17 @@ import {
 } from '../services/iot-discovery.js';
 import { PROTOCOLS } from '../services/iot-protocols.js';
 import { getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential } from '../services/ssh-credentials.js';
+import { isUsableHostAddress, normalizeIotAddress } from '../services/ip-utils.js';
+
+/**
+ * A device address from the discovery review: one IPv4/IPv6 address (no prefix, no IPv6 zone id such as
+ * fe80::1%eth0, not 0.0.0.0 / ::). Returns the canonical text, or null.
+ */
+export function discoveredDeviceAddress(value: string): string | null {
+  const v = String(value ?? '').trim();
+  if (v.includes('/') || !isUsableHostAddress(v)) return null;
+  return normalizeIotAddress(v);
+}
 
 /**
  * IoT/OT extras (docs/iot.md): protocol catalog, protection coverage, passive discovery of devices from a gateway's neighbour
@@ -171,7 +182,6 @@ iotExtrasRouter.post('/discover/import', requireRole('operator', 'admin'), async
   if (!gw) return res.status(404).json({ error: 'gateway_not_found' });
   if (gw.enabled === false) return res.status(409).json({ error: 'gateway_disabled', message: 'The gateway host is disabled; enable it before assigning devices to it.' });
 
-  const net = await import('node:net');
   const created: Array<{ id: string; name: string; ip: string; mac: string }> = [];
   const skipped: Array<{ ip: string; mac: string; reason: string }> = [];
   const macs = parsed.data.devices.map((d) => normalizeMac(d.mac)).filter((m): m is string => !!m);
@@ -179,15 +189,16 @@ iotExtrasRouter.post('/discover/import', requireRole('operator', 'admin'), async
   for (const d of parsed.data.devices) {
     const mac = normalizeMac(d.mac);
     if (!mac) { skipped.push({ ip: d.ip, mac: d.mac, reason: 'invalid MAC address' }); continue; }
-    if (!net.isIP(d.ip)) { skipped.push({ ip: d.ip, mac, reason: 'invalid IP address' }); continue; }
+    const ip = discoveredDeviceAddress(d.ip);
+    if (!ip) { skipped.push({ ip: d.ip, mac, reason: 'invalid IP address (a single address without prefix or zone id)' }); continue; }
     // Compare separator-free hex on both sides: manually created assets may hold AA-BB-CC-... or aabb.ccdd.eeff.
     const dup = await pool.query(
       `SELECT name FROM iot_assets
         WHERE regexp_replace(lower(coalesce(mac_address, '')), '[^0-9a-f]', '', 'g') = $1
            OR split_part(btrim(ip_address), '/', 1) = $2 LIMIT 1`,
-      [mac.replace(/:/g, ''), d.ip]
+      [mac.replace(/:/g, ''), ip]
     );
-    if (dup.rows[0]) { skipped.push({ ip: d.ip, mac, reason: `already registered as "${dup.rows[0].name}"` }); continue; }
+    if (dup.rows[0]) { skipped.push({ ip, mac, reason: `already registered as "${dup.rows[0].name}"` }); continue; }
     const vendor = vendors.get(ouiPrefix(mac)) ?? null;
     const name = d.name ?? `${(vendor ?? 'device').split(/[\s,]+/)[0].toLowerCase()}-${mac.replace(/:/g, '').slice(-6)}`;
     const client = await pool.connect();
@@ -196,16 +207,16 @@ iotExtrasRouter.post('/discover/import', requireRole('operator', 'admin'), async
       const a = (await client.query(
         `INSERT INTO iot_assets (name, asset_type, vendor, mac_address, ip_address, zone, criticality, fingerprint, discovered_by, enabled)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true) RETURNING id`,
-        [name, d.assetType ?? suggestAssetType(vendor), vendor, mac, d.ip, d.zone ?? null, d.criticality,
+        [name, d.assetType ?? suggestAssetType(vendor), vendor, mac, ip, d.zone ?? null, d.criticality,
          JSON.stringify({ source: 'gateway-neighbors', gateway: gw.hostname, interface: d.iface ?? null, firstSeenAt: new Date().toISOString(), mac, vendor }),
          `gateway-neighbors:${gw.hostname}`]
       )).rows[0];
       await client.query(`INSERT INTO iot_asset_gateways (asset_id, host_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [a.id, gw.id]);
       await client.query('COMMIT');
-      created.push({ id: a.id, name, ip: d.ip, mac });
+      created.push({ id: a.id, name, ip, mac });
     } catch (e: any) {
       await client.query('ROLLBACK').catch(() => {});
-      skipped.push({ ip: d.ip, mac, reason: `could not create: ${e?.message ?? e}` });
+      skipped.push({ ip, mac, reason: `could not create: ${e?.message ?? e}` });
     } finally {
       client.release();
     }

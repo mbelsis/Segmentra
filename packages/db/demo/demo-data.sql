@@ -7,7 +7,12 @@
 -- several states and an audit trail.
 --
 -- Load it with:   npm run db:demo            (uses DATABASE_URL, refuses NODE_ENV=production)
--- or directly:    psql "$DATABASE_URL" -f packages/db/demo/demo-data.sql
+--
+-- Only load it through `npm run db:demo` (packages/db/scripts/load-demo.js). The
+-- demo users below are inserted DISABLED, with a password hash nobody knows;
+-- load-demo.js, which refuses production and non-local databases, activates
+-- them and sets the demo password afterwards. Piping this file into a database
+-- by hand therefore never creates accounts with a well-known password.
 --
 -- Requirements: migrations applied and `npm run db:seed` run first (roles, the
 -- admin user and the system tags). The script is idempotent: every row has a
@@ -16,7 +21,7 @@
 -- credentials, so deployments, readiness and compliance checks fail honestly
 -- until you point the inventory at real servers.
 --
--- Demo users (password for all three: SegmentraDemo2026!):
+-- Demo users (enabled by load-demo.js with the password SegmentraDemo2026!):
 --   maria.p  operator    nikos.k  approver    ana.v  viewer
 -- ============================================================================
 
@@ -24,14 +29,18 @@ BEGIN;
 
 -- ----------------------------------------------------------------------------
 -- Users (attribution for policies, approvals and deployments)
+-- Inserted disabled (is_active=false) with the bcrypt hash of a random secret
+-- that was thrown away, so they cannot log in. The hash is non-NULL on purpose:
+-- a NULL hash would make them look like directory (LDAP) accounts. load-demo.js
+-- enables them (only rows still carrying this placeholder hash).
 -- ----------------------------------------------------------------------------
 INSERT INTO users (id, username, display_name, email, is_active, password_hash, created_at, last_login_at) VALUES
-  ('aaaaaaaa-0000-4000-8000-000000000001', 'maria.p', 'Maria Papadopoulou', 'maria.p@example.com', true,
-   '$2b$12$dmmUuluZCjVUxUV3HAtaU.veHdjBIzyDyTM99MwS0Sg8fbcjtnE8u', now() - interval '40 days', now() - interval '1 day'),
-  ('aaaaaaaa-0000-4000-8000-000000000002', 'nikos.k', 'Nikos Karalis', 'nikos.k@example.com', true,
-   '$2b$12$dmmUuluZCjVUxUV3HAtaU.veHdjBIzyDyTM99MwS0Sg8fbcjtnE8u', now() - interval '40 days', now() - interval '2 days'),
-  ('aaaaaaaa-0000-4000-8000-000000000003', 'ana.v', 'Ana Vidal', 'ana.v@example.com', true,
-   '$2b$12$dmmUuluZCjVUxUV3HAtaU.veHdjBIzyDyTM99MwS0Sg8fbcjtnE8u', now() - interval '30 days', now() - interval '5 days')
+  ('aaaaaaaa-0000-4000-8000-000000000001', 'maria.p', 'Maria Papadopoulou', 'maria.p@example.com', false,
+   '$2b$12$8MskDED.L7BiTpDploxGrufMArm/uC23AKnDO6D/ofRTAC4.vj3KC', now() - interval '40 days', now() - interval '1 day'),
+  ('aaaaaaaa-0000-4000-8000-000000000002', 'nikos.k', 'Nikos Karalis', 'nikos.k@example.com', false,
+   '$2b$12$8MskDED.L7BiTpDploxGrufMArm/uC23AKnDO6D/ofRTAC4.vj3KC', now() - interval '40 days', now() - interval '2 days'),
+  ('aaaaaaaa-0000-4000-8000-000000000003', 'ana.v', 'Ana Vidal', 'ana.v@example.com', false,
+   '$2b$12$8MskDED.L7BiTpDploxGrufMArm/uC23AKnDO6D/ofRTAC4.vj3KC', now() - interval '30 days', now() - interval '5 days')
 ON CONFLICT DO NOTHING;
 
 INSERT INTO user_roles (user_id, role_id)
@@ -344,5 +353,24 @@ INSERT INTO audit_events (id, actor_user_id, action, entity_type, entity_id, "ti
   ('77777777-0000-4000-8000-000000000017', 'aaaaaaaa-0000-4000-8000-000000000002', 'POLICY_APPROVE', 'policy_version', '33333333-0000-4000-8000-000000000041', now() - interval '3 days', '10.10.0.81', '{"by": "nikos.k", "isHighRisk": false, "decision": "APPROVED", "decidedBy": "nikos.k"}'),
   ('77777777-0000-4000-8000-000000000018', 'aaaaaaaa-0000-4000-8000-000000000001', 'POLICY_SUBMIT', 'policy_version', '33333333-0000-4000-8000-000000000022', now() - interval '1 day', '10.10.0.77', '{"versionNumber": 2, "policySetName": "Database tier"}')
 ON CONFLICT DO NOTHING;
+
+-- ----------------------------------------------------------------------------
+-- Scope membership times (migration 051). A host that joined a policy set's scope after a version was approved needs
+-- a deployment approval. The sample memberships above are inserted now, but in the story they predate the sample
+-- approvals, so they are backdated; otherwise every sample deployment would wait for an approval. The VLAN time is
+-- written by a trigger, which is switched off for this one statement (inside this transaction only).
+-- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'host_tags' AND column_name = 'assigned_at') THEN
+    UPDATE host_tags SET assigned_at = '-infinity'
+     WHERE host_id::text LIKE '11111111-0000-4000-8000-%' AND source <> 'rule';
+    UPDATE policy_set_hosts SET assigned_at = '-infinity'
+     WHERE policy_set_id::text LIKE '22222222-0000-4000-8000-%';
+    ALTER TABLE hosts DISABLE TRIGGER trg_hosts_vlan_assigned_at;
+    UPDATE hosts SET vlan_assigned_at = '-infinity' WHERE id::text LIKE '11111111-0000-4000-8000-%';
+    ALTER TABLE hosts ENABLE TRIGGER trg_hosts_vlan_assigned_at;
+  END IF;
+END $$;
 
 COMMIT;

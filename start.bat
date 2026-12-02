@@ -4,7 +4,9 @@ setlocal enabledelayedexpansion
 REM Segmentra launcher (Windows)
 REM Usage: start.bat [dev|prod]
 REM   dev  - Development mode with bootstrap token
-REM   prod - Production mode (no bootstrap)
+REM   prod - Local production-like run (no bootstrap): NODE_ENV=production for the API, which
+REM          listens on 127.0.0.1 only (HOST) over plain HTTP; the UI is still the Vite dev server.
+REM          NOT a production install: use .\install.ps1 --production (docker compose) for that.
 
 cd /d "%~dp0"
 
@@ -158,6 +160,10 @@ if /I not "%MODE%"=="prod" if /I not "%NODE_ENV%"=="production" if "%SEGMENTRA_A
 
 REM Set optional environment variables with defaults
 if "%PORT%"=="" set "PORT=8080"
+REM prod mode: with NODE_ENV=production the API would listen on all interfaces over plain HTTP. This
+REM mode is a local run next to the Vite dev server, so keep it on loopback (set HOST to override).
+if /I "%MODE%"=="prod" if "%HOST%"=="" set "HOST=127.0.0.1"
+if /I "%MODE%"=="prod" if "%SEGMENTRA_API_URL%"=="" set "SEGMENTRA_API_URL=http://127.0.0.1:%PORT%"
 if "%BUNDLES_DIR%"=="" set "BUNDLES_DIR=./data/bundles"
 REM Keep the host keys of managed hosts out of the user's own %USERPROFILE%\.ssh\known_hosts.
 if "%SEGMENTRA_KNOWN_HOSTS%"=="" set "SEGMENTRA_KNOWN_HOSTS=%~dp0data\ssh\known_hosts"
@@ -218,6 +224,11 @@ echo [segmentra] Services:
 echo [segmentra]   API: http://localhost:%PORT%/api/health
 echo [segmentra]   UI:  http://localhost:5173 (check terminal window)
 echo.
+if /I not "%MODE%"=="prod" goto prod_note_done
+echo [segmentra] NOTE: prod mode is a local test run - API on 127.0.0.1, plain HTTP, Vite dev UI.
+echo [segmentra]   For a production install use .\install.ps1 --production (docker compose), see docs\installation.md.
+echo.
+:prod_note_done
 
 echo [segmentra] ========================================
 echo [segmentra] Default Login Credentials

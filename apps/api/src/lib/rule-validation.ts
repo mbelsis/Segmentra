@@ -64,10 +64,11 @@ export function normalizePorts(ports: string | null | undefined): string | null 
 /** order_index of a rule: a non-negative PostgreSQL int. */
 export const orderIndexSchema = z.number().int().min(0).max(2147483647, 'orderIndex must be at most 2147483647');
 
-/** IPv4/IPv6 address or CIDR with a valid prefix length. */
+/** IPv4/IPv6 address or CIDR with a valid prefix length (no IPv6 zone id such as fe80::1%eth0: nothing compiles it). */
 export function isIpOrCidr(value: string): boolean {
   const [addr, prefix, ...rest] = value.trim().split('/');
   if (rest.length > 0) return false;
+  if (addr.includes('%')) return false;
   const family = net.isIP(addr);
   if (!family) return false;
   if (prefix === undefined) return true;

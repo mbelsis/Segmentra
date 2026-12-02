@@ -71,7 +71,7 @@ export const NOTIFICATION_EVENT_TYPES = [
 
 export type NotificationEventType = (typeof NOTIFICATION_EVENT_TYPES)[number];
 
-interface NotificationPayload {
+export interface NotificationPayload {
   eventType: NotificationEventType;
   subject: string;
   body: Record<string, any>;
@@ -260,25 +260,39 @@ async function createLogEntry(channelId: string, payload: NotificationPayload): 
   return rows[0].id;
 }
 
-async function sendSlack(config: any, payload: NotificationPayload): Promise<void> {
-  const webhookUrl = config.webhookUrl;
-  if (!webhookUrl) throw new Error('Slack webhook URL not configured');
+/**
+ * Escape text for Slack message formatting (https://api.slack.com/reference/surfaces/formatting#escaping): &, < and >
+ * become HTML entities, so a policy set name or a remote error such as "<!channel>" or "<https://x|label>" is shown
+ * literally instead of becoming a mention or a disguised link. Applied to every value Segmentra puts into a Slack
+ * payload. (Webhook channels receive JSON data, not markup; email is not implemented; there is no Teams channel.)
+ */
+export function escapeSlackText(value: unknown): string {
+  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
 
+/** The Slack payload of a notification (exported for tests). */
+export function buildSlackPayload(payload: NotificationPayload, nowSeconds = Math.floor(Date.now() / 1000)) {
   const color = payload.eventType.includes('FAILED') || payload.eventType.includes('DRIFT') || payload.eventType.includes('EXCESSIVE')
     ? '#a63d2f'
     : payload.eventType.includes('APPROVED') || payload.eventType.includes('COMPLETED')
     ? '#5a7a3a'
     : '#8b6914';
-
-  const slackPayload = {
+  return {
     attachments: [{
       color,
-      title: payload.subject,
+      title: escapeSlackText(payload.subject),
       text: formatBody(payload.body),
       footer: 'Segmentra',
-      ts: Math.floor(Date.now() / 1000),
+      ts: nowSeconds,
     }],
   };
+}
+
+async function sendSlack(config: any, payload: NotificationPayload): Promise<void> {
+  const webhookUrl = config.webhookUrl;
+  if (!webhookUrl) throw new Error('Slack webhook URL not configured');
+
+  const slackPayload = buildSlackPayload(payload);
 
   const resp = await postJson(webhookUrl, { 'Content-Type': 'application/json' }, slackPayload);
   if (!resp.ok) throw new Error(describeBadResponse('Slack', resp));
@@ -352,10 +366,11 @@ export async function sendTestToChannel(channel: { id: string; type: string; con
   }
 }
 
+/** Slack mrkdwn body: one "*key*: value" line per field, keys and values escaped (escapeSlackText). */
 function formatBody(body: Record<string, any>): string {
   return Object.entries(body)
     .filter(([, v]) => v !== null && v !== undefined)
-    .map(([k, v]) => `*${k}*: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+    .map(([k, v]) => `*${escapeSlackText(k)}*: ${escapeSlackText(typeof v === 'object' ? JSON.stringify(v) : v)}`)
     .join('\n');
 }
 

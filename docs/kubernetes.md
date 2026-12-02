@@ -15,6 +15,8 @@ With credentials stored, Segmentra talks to the Kubernetes API to **apply** a ge
 - **Label-based sources** — register workloads with their pod labels and map them to Segmentra tags. A rule whose source is such a tag allows those pods by `namespaceSelector` + `podSelector`, which works on every CNI. A TAG can mix host IPs and labelled workloads.
 - **Apply, Dry run, Check and Remove from Segmentra** — server-side apply creates or updates the policy; **Dry run** validates it first; **Check** compares the live policy with Segmentra's manifest (in sync, drifted, missing); **Remove** deletes it. Status, last error and drift state are tracked per manifest, and every action is audited.
 - **Safety guards** — Segmentra only touches policies carrying the `app.kubernetes.io/managed-by: segmentra` label and refuses to overwrite or delete a same-named policy it did not create. It refuses to apply an older manifest over a newer one, and apply asks for confirmation showing the generation warnings.
+- **Admin-only operations** — operators generate and apply Segmentra-managed policies in ordinary namespaces. Only admins may generate or apply into `kube-system`, `kube-public`, `kube-node-lease` and the namespaces listed in `SEGMENTRA_K8S_PROTECTED_NAMESPACES` (`403 protected_namespace_requires_admin`), generate or apply a namespace-wide deny (`allowDenyAll`, or a manifest with empty ingress: `403 deny_all_requires_admin`), and `overwrite` a policy Segmentra does not manage (`403 overwrite_requires_admin`).
+- **Credentials and a new address** — changing a cluster's API server URL, or turning TLS verification off, needs the credentials (token, service account, cloud login or kubeconfig) in the same request (`400 credentials_required_for_new_destination`), so stored credentials are never sent to a new server.
 - **Manual route** — you can still copy the `kubectl apply` command or download the JSON and apply it with your own pipeline.
 
 ## Limitations
@@ -137,7 +139,7 @@ For in-cluster clients use **workload tags**: register the workload (`POST /api/
 
 ### Workloads
 
-The `k8s_workloads` table can hold workloads (namespace, kind, name, labels, pod IPs, service ClusterIP and ports), and the **Workloads** tab lists them with a namespace filter. Segmentra has no workload discovery: the **sync** endpoint returns `501 not_implemented`. In the UI, **+ Add workload** on the Workloads tab registers a workload (namespace, kind, name and at least one pod label) and the **+ tag** selector maps it to a Segmentra tag. Register workloads with `POST /api/k8s/clusters/:id/workloads` (re-posting the same namespace, kind and name updates its labels), or insert them directly (for example with the demo data script, `demo-data/seed-demo-data.js`).
+The `k8s_workloads` table can hold workloads (namespace, kind, name, labels, pod IPs, service ClusterIP and ports), and the **Workloads** tab lists them with a namespace filter. Segmentra has no workload discovery: the **sync** endpoint returns `501 not_implemented`. In the UI, **+ Add workload** on the Workloads tab registers a workload (namespace, kind, name and at least one pod label) and the **+ tag** selector maps it to a Segmentra tag. Register workloads with `POST /api/k8s/clusters/:id/workloads` (re-posting the same namespace, kind and name updates its labels).
 
 ### Workload-to-Tag Mapping
 

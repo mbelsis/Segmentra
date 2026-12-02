@@ -40,7 +40,9 @@ test('iptables: a manager allows 2377, 7946 tcp/udp and 4789/udp from each peer,
 
 test('a worker does not open 2377; encrypted overlays also allow ESP', () => {
   const worker = compileHostPolicy(input({ swarm: { role: 'worker', peerCidrs: peers } })).text;
-  assert.ok(!worker.includes('--dport 2377'));
+  // No inbound 2377 on a worker; outbound 2377 to the peers (the managers) is allowed since round 7.
+  assert.ok(!worker.includes('-A SEGMENTRA-IN -p tcp -s 172.28.77.12 --dport 2377') && !/SEGMENTRA-IN .*--dport 2377/.test(worker));
+  assert.ok(worker.includes('-A SEGMENTRA-OUT -p tcp -d 172.28.77.12 --dport 2377'));
   assert.ok(worker.includes('--dport 7946') && worker.includes('--dport 4789'));
   assert.ok(!worker.includes('-p esp'));
   const enc = compileHostPolicy(input({ swarm: { role: 'worker', peerCidrs: ['172.28.77.12'], encryptedOverlay: true } })).text;

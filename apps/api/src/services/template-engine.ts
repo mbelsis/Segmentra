@@ -17,6 +17,30 @@ export class TemplateInstantiateError extends Error {
   }
 }
 
+/** Audit actions that change a template's content (TEMPLATE_INSTANTIATE / TEMPLATE_DELETE do not). */
+export const TEMPLATE_EDIT_ACTIONS = ['TEMPLATE_CREATE', 'TEMPLATE_UPDATE', 'TEMPLATE_RULE_CREATE', 'TEMPLATE_RULE_UPDATE', 'TEMPLATE_RULE_DELETE'];
+
+/**
+ * Everyone who wrote this template: its creator, its latest editor, and every actor of a template edit in the audit
+ * log (entity policy_template, the template id). There is no editor table for templates; the audit log is complete
+ * because every template route writes an event and audit events are never pruned.
+ */
+export async function templateEditors(
+  db: { query: (sql: string, params?: any[]) => Promise<{ rows: any[] }> },
+  templateId: string,
+  template: { created_by?: string | null; updated_by?: string | null }
+): Promise<string[]> {
+  const { rows } = await db.query(
+    `SELECT DISTINCT actor_user_id::text AS id FROM audit_events
+      WHERE entity_type = 'policy_template' AND entity_id = $1::uuid AND action = ANY($2::text[]) AND actor_user_id IS NOT NULL`,
+    [templateId, TEMPLATE_EDIT_ACTIONS]
+  );
+  const ids = [template.created_by, template.updated_by, ...rows.map((r: any) => r.id)]
+    .filter((x): x is string => !!x)
+    .map(String);
+  return [...new Set(ids)];
+}
+
 export async function instantiateTemplate(
   templateId: string,
   /** The user who instantiates; null = system (auto-apply triggered without a user). */
@@ -115,10 +139,12 @@ export async function instantiateTemplate(
       ]
     );
     const version = vRes.rows[0];
-    // Separation of duties: whoever instantiated it, and whoever wrote the template's rules, may not approve it.
+    // Separation of duties: whoever instantiated it, and EVERY user who ever wrote the template or its rules, may not
+    // approve it (created_by / updated_by only keep the first and the latest author).
     await recordPolicyVersionEditor(client, version.id, userId);
-    await recordPolicyVersionEditor(client, version.id, template.created_by);
-    await recordPolicyVersionEditor(client, version.id, template.updated_by);
+    for (const editor of await templateEditors(client, templateId, template)) {
+      await recordPolicyVersionEditor(client, version.id, editor);
+    }
 
     // Clone template rules into policy rules (template rules may share an order index; versions may not)
     const orderIndexes = uniqueOrderIndexes(templateRules.map((r: any) => Number(r.order_index)));

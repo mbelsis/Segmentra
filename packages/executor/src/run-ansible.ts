@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
+import { resolveKnownHosts, writePrivateFileSync } from './ssh-options.js';
 
 export const DEFAULT_ANSIBLE_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -31,6 +33,72 @@ export function ansibleAgentWrapper(keys: Array<{ keyPath: string }>): string {
   });
   lines.push('"$@"');
   return lines.join('\n');
+}
+
+/** File name of the run's known_hosts copy inside the bundle directory. */
+export const ANSIBLE_KNOWN_HOSTS_FILE = 'known_hosts';
+
+/**
+ * ANSIBLE_SSH_ARGS of a run that uses the API's pinned host keys: the runner image's defaults
+ * (infra/ansible-runner/Dockerfile) with UserKnownHostsFile pointing at the bundle's copy. accept-new: a host the API
+ * has never contacted is accepted on first use and written back to the API's known_hosts after the run (see
+ * runAnsiblePlaybook), a CHANGED key fails the connection.
+ */
+export function ansibleSshArgs(runnerKnownHostsPath: string): string {
+  if (!SAFE_RUNNER_PATH.test(runnerKnownHostsPath) || runnerKnownHostsPath.split('/').includes('..')) {
+    throw new Error(`Unsafe runner known_hosts path: ${runnerKnownHostsPath}`);
+  }
+  return [
+    '-C -o ControlMaster=auto -o ControlPersist=60s -o ServerAliveInterval=15 -o ServerAliveCountMax=4',
+    `-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${runnerKnownHostsPath}`
+  ].join(' ');
+}
+
+function knownHostLines(text: string): string[] {
+  return text.split('\n').map((l) => l.trim()).filter((l) => l !== '' && !l.startsWith('#'));
+}
+
+/**
+ * Copy the API's known_hosts (SEGMENTRA_KNOWN_HOSTS, else ~/.ssh/known_hosts - the file the SSH executor uses) into
+ * `<bundleDir>/known_hosts` (0600) so the playbook verifies hosts against the same pinned keys. Returns the copy's
+ * path and the lines it started with (for writeBackKnownHosts).
+ */
+export function prepareAnsibleKnownHosts(bundleDir: string, apiKnownHostsPath?: string): { file: string; source: string; initial: Set<string> } {
+  const source = resolveKnownHosts(apiKnownHostsPath).path;
+  let content = '';
+  try { content = fs.readFileSync(source, 'utf8'); } catch { /* no keys pinned yet */ }
+  const file = path.join(bundleDir, ANSIBLE_KNOWN_HOSTS_FILE);
+  writePrivateFileSync(file, content && !content.endsWith('\n') ? `${content}\n` : content);
+  return { file, source, initial: new Set(knownHostLines(content)) };
+}
+
+/**
+ * After the run: append the host keys the runner accepted for the first time (lines of the bundle copy that were not
+ * in it before) to the API's known_hosts, so a host first contacted through Ansible is pinned for the SSH executor
+ * too, then remove the copy. Lines already in the API's file (also ones the SSH executor added meanwhile) are not
+ * duplicated. Returns the number of lines added.
+ */
+export function writeBackKnownHosts(prep: { file: string; source: string; initial: Set<string> }): number {
+  let added = 0;
+  try {
+    let after = '';
+    try { after = fs.readFileSync(prep.file, 'utf8'); } catch { return 0; }
+    let current = '';
+    try { current = fs.readFileSync(prep.source, 'utf8'); } catch { /* created below */ }
+    const have = new Set(knownHostLines(current));
+    const fresh = [...new Set(knownHostLines(after))].filter((l) => !prep.initial.has(l) && !have.has(l));
+    if (fresh.length > 0) {
+      const exists = fs.existsSync(prep.source);
+      if (!exists) fs.mkdirSync(path.dirname(prep.source), { recursive: true, mode: 0o700 });
+      const prefix = current && !current.endsWith('\n') ? '\n' : '';
+      fs.appendFileSync(prep.source, `${prefix}${fresh.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+      if (!exists) fs.chmodSync(prep.source, 0o600);
+      added = fresh.length;
+    }
+  } finally {
+    try { fs.rmSync(prep.file, { force: true }); } catch { /* best effort */ }
+  }
+  return added;
 }
 
 export interface AnsibleHostOutcome {
@@ -66,6 +134,13 @@ export function parseAnsibleRecap(stdout: string): Map<string, AnsibleHostOutcom
   return out;
 }
 
+/** API-side bundle directory of a runner inventory path /bundles/<deployment>/inventory.ini (undefined otherwise). */
+export function defaultLocalBundleDir(inventoryPath: string): string | undefined {
+  const m = /^\/bundles\/([A-Za-z0-9_-]+)\/[^/]+$/.exec(inventoryPath);
+  if (!m) return undefined;
+  return path.join(process.env.BUNDLES_DIR || './data/bundles', m[1]);
+}
+
 export async function runAnsiblePlaybook(params: {
   runnerContainer: string;
   inventoryPath: string; // path inside runner container
@@ -80,13 +155,40 @@ export async function runAnsiblePlaybook(params: {
   stderrPath?: string; // host filesystem path
   /** Overall timeout in ms (default 30 minutes). The playbook is killed when exceeded. */
   timeoutMs?: number;
-}): Promise<{ exitCode: number; command: string; timedOut?: boolean; error?: string }> {
+  /**
+   * API-side path of the run's bundle directory (the directory the runner sees as dirname(inventoryPath)). The API's
+   * known_hosts is copied there and the playbook verifies host keys against it (see prepareAnsibleKnownHosts); keys
+   * accepted on first use are written back after the run. Default: $BUNDLES_DIR (else ./data/bundles) + the
+   * deployment directory name of inventoryPath, when that directory exists. Without a bundle directory the runner
+   * keeps using its own known_hosts (/runner/ssh/known_hosts).
+   */
+  bundleDir?: string;
+  /** API known_hosts to pin against (default: SEGMENTRA_KNOWN_HOSTS, else ~/.ssh/known_hosts, as the SSH executor). */
+  knownHostsPath?: string;
+}): Promise<{ exitCode: number; command: string; timedOut?: boolean; error?: string; knownHostsAdded?: number; knownHostsWarning?: string }> {
   const timeoutMs = params.timeoutMs && params.timeoutMs > 0 ? params.timeoutMs : DEFAULT_ANSIBLE_TIMEOUT_MS;
   const timeoutSec = Math.ceil(timeoutMs / 1000);
   const ansibleArgs = ['ansible-playbook', '-i', params.inventoryPath, params.playbookPath];
   const agentKeys = params.agentKeys ?? [];
   const secretEnv: Record<string, string> = {};
   const envFlags: string[] = [];
+  // Host keys: the same pinned keys as the SSH executor (one known_hosts for both executors).
+  let khPrep: ReturnType<typeof prepareAnsibleKnownHosts> | undefined;
+  let knownHostsWarning: string | undefined;
+  const runnerBundleDir = path.posix.dirname(params.inventoryPath);
+  const localBundleDir = params.bundleDir ?? defaultLocalBundleDir(params.inventoryPath);
+  if (localBundleDir && fs.existsSync(localBundleDir)) {
+    try {
+      khPrep = prepareAnsibleKnownHosts(localBundleDir, params.knownHostsPath);
+      secretEnv.ANSIBLE_SSH_ARGS = ansibleSshArgs(path.posix.join(runnerBundleDir, ANSIBLE_KNOWN_HOSTS_FILE));
+      envFlags.push('-e', 'ANSIBLE_SSH_ARGS'); // value from the docker client's environment
+    } catch (e: any) {
+      khPrep = undefined;
+      knownHostsWarning = `could not hand the pinned host keys to the Ansible runner (${e?.message ?? e}); the runner's own known_hosts was used`;
+    }
+  } else {
+    knownHostsWarning = 'bundle directory not found; the Ansible runner used its own known_hosts';
+  }
   let runArgs = ansibleArgs;
   if (agentKeys.length > 0) {
     agentKeys.forEach((k, i) => {
@@ -112,7 +214,13 @@ export async function runAnsiblePlaybook(params: {
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      resolve(r);
+      let knownHostsAdded: number | undefined;
+      if (khPrep) {
+        try { knownHostsAdded = writeBackKnownHosts(khPrep); } catch (e: any) {
+          knownHostsWarning = `could not write newly accepted host keys back to ${khPrep.source}: ${e?.message ?? e}`;
+        }
+      }
+      resolve({ ...r, ...(knownHostsAdded !== undefined ? { knownHostsAdded } : {}), ...(knownHostsWarning ? { knownHostsWarning } : {}) });
     };
 
     const child = spawn('docker', args, {
