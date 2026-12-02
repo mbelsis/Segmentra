@@ -41,6 +41,10 @@ export async function resolveScope(
   return { scopeTagId: null, scopeVlanId: null, hostIds };
 }
 
+/**
+ * Replace a HOST_LIST: rows of hosts that stay are kept (so their policy_set_hosts.assigned_at, used by the deployment
+ * scope check, is kept); never delete-and-reinsert them.
+ */
 export async function replaceHostList(db: Queryable, policySetId: string, hostIds: string[]): Promise<void> {
   await db.query(`DELETE FROM policy_set_hosts WHERE policy_set_id=$1 AND NOT (host_id = ANY($2::uuid[]))`, [policySetId, hostIds]);
   await db.query(

@@ -14,7 +14,7 @@ This builds the current code, starts a temporary API + PostgreSQL + 3 target-con
 
 `npm run test:installers` unit-tests how the installers' development database settings are worked out from `.env` (no Docker needed).
 
-Unit and regression tests use Node's built-in `node:test` runner: the `tests/*.test.mjs` files import the built `dist` modules and need neither Docker nor a running API (most stub the database). `npm run test:audit-r6` builds and runs the `tests/audit-r6-*.test.mjs` suites (authentication, policy lifecycle, deployments, compiler, executor, inventory, audit/reporting, sessions and Kubernetes); `test:audit-r4`, `test:audit-r5`, `test:security` and `test:review-fixes` group earlier suites. A single file runs with `node --test tests/<file>.test.mjs` after `npm run build`.
+Unit and regression tests use Node's built-in `node:test` runner: the `tests/*.test.mjs` files import the built `dist` modules and need neither Docker nor a running API (most stub the database). `npm run test:audit-r7` builds and runs the `tests/audit-r7-*.test.mjs` suites (authentication and integrations, compiler and executor, deployments/expiry/scope, inventory); `npm run test:audit-r6` does the same for `tests/audit-r6-*.test.mjs` (authentication, policy lifecycle, deployments, compiler, executor, inventory, audit/reporting, sessions and Kubernetes); `test:audit-r4`, `test:audit-r5`, `test:security` and `test:review-fixes` group earlier suites. A single file runs with `node --test tests/<file>.test.mjs` after `npm run build`.
 
 `npm run test:lab:iot`, `npm run test:lab:swarm`, `npm run test:lab:k8s` and `npm run test:lab:base` run the [test labs](../docs/lab.md) from start to finish on a disposable Segmentra.
 

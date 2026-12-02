@@ -4,6 +4,7 @@ import type { PoolClient } from 'pg';
 
 import { pool } from '../db/pool.js';
 import { cidrContains, isValidCidr } from './ip-utils.js';
+import { CREDENTIAL_SCOPE_CHANGE_FORBIDDEN, credentialScopedIds } from './ssh-credentials.js';
 import { triggerTemplateAutoApply } from './template-engine.js';
 
 // Helper: check if IP matches a CIDR range (IPv4 and IPv6)
@@ -20,6 +21,16 @@ export const MAX_REGEX_QUANTIFIERS = 10;
 export const REGEX_TIME_BUDGET_MS = 100;
 /** Budget for the validation probe run on create/update. */
 const REGEX_VALIDATION_BUDGET_MS = 50;
+/**
+ * Total regex time of one evaluation (one reconciliation, preview or dry run). Regex batches block the calling thread
+ * (Atomics.wait) for up to their budget, so without a total cap many slow patterns would add up. Once it is spent, the
+ * patterns not evaluated yet match nothing for the rest of that evaluation (logged once).
+ */
+export const REGEX_EVALUATION_BUDGET_MS = 500;
+/** Distinct regex patterns evaluated per evaluation; further patterns match nothing (logged once). */
+export const MAX_REGEX_PATTERNS_PER_EVALUATION = 100;
+/** `matches` conditions allowed in one tag rule. */
+export const MAX_REGEX_CONDITIONS_PER_RULE = 10;
 
 // ---------------------------------------------------------------------------
 // Budgeted regex execution
@@ -118,6 +129,27 @@ export class RegexMatcher {
   private memo = new Map<string, Map<string, boolean>>();
   private poisoned = new Set<string>();
   readonly problems: string[] = [];
+  /** Wall-clock time spent waiting for regex batches so far. */
+  private spentMs = 0;
+  private budgetReported = false;
+
+  constructor(
+    private readonly totalBudgetMs = REGEX_EVALUATION_BUDGET_MS,
+    private readonly maxPatterns = MAX_REGEX_PATTERNS_PER_EVALUATION
+  ) {}
+
+  /** True once the evaluation's total regex budget (time or pattern count) is used up. */
+  get exhausted(): boolean {
+    return this.spentMs >= this.totalBudgetMs;
+  }
+
+  private budgetExhausted(pattern: string, why: string) {
+    this.poisoned.add(pattern);
+    this.memo.delete(pattern);
+    if (this.budgetReported) return;
+    this.budgetReported = true;
+    this.problems.push(`${why}; regex conditions not evaluated yet match nothing in this run`);
+  }
 
   prime(pattern: string, inputs: Iterable<string>): void {
     if (this.poisoned.has(pattern)) return;
@@ -127,10 +159,23 @@ export class RegexMatcher {
       return;
     }
     let m = this.memo.get(pattern);
-    if (!m) this.memo.set(pattern, (m = new Map()));
+    if (!m) {
+      if (this.memo.size >= this.maxPatterns) {
+        this.budgetExhausted(pattern, `more than ${this.maxPatterns} distinct regex patterns in one evaluation`);
+        return;
+      }
+      this.memo.set(pattern, (m = new Map()));
+    }
     const todo = Array.from(new Set(Array.from(inputs, (s) => String(s ?? '').slice(0, MAX_REGEX_INPUT_LENGTH)))).filter((s) => !m!.has(s));
     if (todo.length === 0) return;
-    const r = regexTestBatch(pattern, todo, REGEX_TIME_BUDGET_MS + todo.length);
+    const remaining = this.totalBudgetMs - this.spentMs;
+    if (remaining <= 0) {
+      this.budgetExhausted(pattern, `regex time budget of ${this.totalBudgetMs} ms for this evaluation used up`);
+      return;
+    }
+    const started = Date.now();
+    const r = regexTestBatch(pattern, todo, Math.min(REGEX_TIME_BUDGET_MS + todo.length, remaining));
+    this.spentMs += Date.now() - started;
     if (!r.ok) {
       this.poison(pattern, r.reason === 'timeout' ? 'regex exceeded its time budget' : r.reason === 'invalid' ? 'invalid regex' : 'regex engine unavailable');
       return;
@@ -479,6 +524,10 @@ export function validateRegexPattern(pattern: string): string | null {
 /** Validate tag-rule criteria before storing it. Returns a list of problems (empty = valid). */
 export function validateCriteria(criteria: TagRuleCriteria): string[] {
   const problems: string[] = [];
+  const regexCount = (criteria?.conditions ?? []).filter((c) => c?.operator === 'matches').length;
+  if (regexCount > MAX_REGEX_CONDITIONS_PER_RULE) {
+    problems.push(`at most ${MAX_REGEX_CONDITIONS_PER_RULE} "matches" (regex) conditions per rule (this one has ${regexCount})`);
+  }
   (criteria?.conditions ?? []).forEach((c, idx) => {
     if (c.operator === 'matches') {
       const reason = validateRegexPattern(String(c.value ?? ''));
@@ -490,6 +539,10 @@ export function validateCriteria(criteria: TagRuleCriteria): string[] {
   });
   return problems;
 }
+
+/** Fields and operators a tag-rule condition may use (the API route and backup import validate against these). */
+export const TAG_RULE_FIELDS = ['hostname', 'mgmt_ip', 'vlan_id', 'vlan_tag', 'os_family', 'environment', 'firewall_backend', 'tag'] as const;
+export const TAG_RULE_OPERATORS = ['equals', 'not_equals', 'matches', 'contains', 'in_cidr', 'has_tag'] as const;
 
 export interface TagRuleCondition {
   field: string;      // hostname, mgmt_ip, vlan_id, vlan_tag, os_family, environment, firewall_backend, tag
@@ -526,7 +579,11 @@ export interface HostData {
   tags?: HostTagInfo[];
 }
 
-async function getHostData(hostId?: string, db: Pick<PoolClient, 'query'> = pool): Promise<HostData[]> {
+/**
+ * Hosts tag rules are evaluated for: ENABLED hosts only (all of them, or the given ids). A disabled host (e.g. one
+ * just added by inventory discovery) keeps its stored tags untouched until it is enabled.
+ */
+async function getHostData(hostIds?: string[], db: Pick<PoolClient, 'query'> = pool): Promise<HostData[]> {
   const { rows } = await db.query(
     `SELECT h.id, h.hostname, host(h.mgmt_ip) AS mgmt_ip, h.vlan_id, v.vlan_tag, h.os_family, h.environment,
             h.firewall_backend,
@@ -538,10 +595,10 @@ async function getHostData(hostId?: string, db: Pick<PoolClient, 'query'> = pool
        LEFT JOIN vlans v ON h.vlan_id = v.id
        LEFT JOIN host_tags ht ON ht.host_id = h.id
        LEFT JOIN tags t ON t.id = ht.tag_id
-      WHERE ${hostId ? 'h.id = $1' : 'h.enabled = true'}
+      WHERE h.enabled = true${hostIds ? ' AND h.id = ANY($1::uuid[])' : ''}
       GROUP BY h.id, v.vlan_tag
       ORDER BY h.hostname ASC, h.id ASC`,
-    hostId ? [hostId] : []
+    hostIds ? [hostIds] : []
   );
   return rows.map((host: any) => ({
     id: host.id,
@@ -617,10 +674,24 @@ function evaluateCondition(condition: TagRuleCondition, host: HostData, matcher:
     case 'contains':
       return fieldValue.toLowerCase().includes(lower);
     case 'in_cidr':
+      if (!isValidCidr(value)) {
+        // A stored value that cannot be parsed (e.g. an IPv6 zone id saved before validation refused it) matches
+        // nothing; it must never fail the whole reconciliation.
+        warnInvalidCidrOnce(value);
+        return false;
+      }
       return ipMatchesCidr(fieldValue, value);
     default:
       return false;
   }
+}
+
+const reportedInvalidCidrs = new Set<string>();
+function warnInvalidCidrOnce(value: string) {
+  if (reportedInvalidCidrs.has(value) || reportedInvalidCidrs.size > 1000) return;
+  reportedInvalidCidrs.add(value);
+  // eslint-disable-next-line no-console
+  console.warn(`[tag-rules] in_cidr value ${JSON.stringify(value.slice(0, 80))} is not a valid CIDR; the condition matches nothing`);
 }
 
 /** Pure matcher: does a host satisfy the criteria? (regexes run off-thread with a time budget) */
@@ -682,7 +753,7 @@ type ReconcileResult = {
   assigned: Array<{ hostId: string; tagId: string; ruleId: string }>;
 };
 
-export type EvalRule = { id: string; tag_id: string; criteria: TagRuleCriteria; enabled: boolean };
+export type EvalRule = { id: string; tag_id: string; criteria: TagRuleCriteria; enabled: boolean; name?: string };
 
 /** Max (host, tag) changes listed per HOST_TAGS_RULE_SYNC audit event (the counts are always complete). */
 const AUDIT_CHANGE_LIMIT = 500;
@@ -747,17 +818,18 @@ export function computeRuleMatches(
 
 type EvaluationState = { rules: EvalRule[]; disabledIds: string[]; hosts: HostData[]; tagNameById: Map<string, string>; fingerprint: string };
 
-async function loadEvaluationState(db: Pick<PoolClient, 'query'>, hostId?: string): Promise<EvaluationState> {
+async function loadEvaluationState(db: Pick<PoolClient, 'query'>, hostIds?: string[]): Promise<EvaluationState> {
   const { rows } = await db.query(
-    `SELECT id, tag_id, criteria, enabled FROM tag_rules ORDER BY priority DESC, created_at ASC, id ASC`
+    `SELECT id, tag_id, name, criteria, enabled FROM tag_rules ORDER BY priority DESC, created_at ASC, id ASC`
   );
   const all: EvalRule[] = rows.map((r: any) => ({
     id: r.id,
     tag_id: r.tag_id,
+    name: r.name ?? undefined,
     enabled: !!r.enabled,
     criteria: (typeof r.criteria === 'string' ? JSON.parse(r.criteria) : r.criteria) as TagRuleCriteria,
   }));
-  const hosts = await getHostData(hostId, db);
+  const hosts = await getHostData(hostIds, db);
   const { rows: tagRows } = await db.query(`SELECT id, name FROM tags ORDER BY id`);
   const tagNameById = new Map<string, string>(tagRows.map((t: any) => [t.id, t.name]));
   const rules = all.filter((r) => r.enabled);
@@ -802,7 +874,8 @@ function reconcileRuleTags(opts: { hostId?: string } = {}): Promise<ReconcileRes
 }
 
 async function reconcileRuleTagsNow(opts: { hostId?: string } = {}): Promise<ReconcileResult> {
-  const pre = await loadEvaluationState(pool, opts.hostId);
+  const hostIds = opts.hostId ? [opts.hostId] : undefined;
+  const pre = await loadEvaluationState(pool, hostIds);
   const preResult = evaluateState(pre);
 
   const client = await pool.connect();
@@ -811,26 +884,21 @@ async function reconcileRuleTagsNow(opts: { hostId?: string } = {}): Promise<Rec
     // Serialize concurrent reconciliations (interval job vs. API calls).
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('segmentra_tag_rule_reconcile'))`);
 
-    const state = await loadEvaluationState(client, opts.hostId);
+    const state = await loadEvaluationState(client, hostIds);
     const { matchedByRule } = state.fingerprint === pre.fingerprint ? preResult : evaluateState(state);
     const { rules: enabledRules, disabledIds, hosts } = state;
-    const hostIds = hosts.map((h) => h.id);
+    const evaluatedHostIds = hosts.map((h) => h.id);
 
     const perRule = new Map<string, number>();
-    const desired = new Map<string, string>(); // `${hostId}|${tagId}` -> ruleId
+    const desired = desiredRuleTags(enabledRules, hosts, matchedByRule);
 
     for (const rule of enabledRules) {
       const matchedSet = matchedByRule.get(rule.id) ?? new Set<string>();
       const matchedIds: string[] = [];
       const unmatchedIds: string[] = [];
       for (const host of hosts) {
-        if (matchedSet.has(host.id)) {
-          matchedIds.push(host.id);
-          const key = `${host.id}|${rule.tag_id}`;
-          if (!desired.has(key)) desired.set(key, rule.id);
-        } else {
-          unmatchedIds.push(host.id);
-        }
+        if (matchedSet.has(host.id)) matchedIds.push(host.id);
+        else unmatchedIds.push(host.id);
       }
       perRule.set(rule.id, matchedIds.length);
       if (hosts.length > 0) {
@@ -845,19 +913,19 @@ async function reconcileRuleTagsNow(opts: { hostId?: string } = {}): Promise<Rec
     }
 
     // Disabled rules match nothing.
-    if (disabledIds.length > 0 && hostIds.length > 0) {
+    if (disabledIds.length > 0 && evaluatedHostIds.length > 0) {
       await client.query(
         `UPDATE tag_rule_results SET matched = false, evaluated_at = now()
           WHERE tag_rule_id = ANY($1::uuid[]) AND host_id = ANY($2::uuid[])`,
-        [disabledIds, hostIds]
+        [disabledIds, evaluatedHostIds]
       );
     }
 
     // Existing rule-assigned tags for the evaluated hosts.
-    const { rows: existing } = hostIds.length
+    const { rows: existing } = evaluatedHostIds.length
       ? await client.query(
           `SELECT host_id, tag_id, source_rule_id FROM host_tags WHERE source = 'rule' AND host_id = ANY($1::uuid[])`,
-          [hostIds]
+          [evaluatedHostIds]
         )
       : { rows: [] as any[] };
 
@@ -930,6 +998,123 @@ async function reconcileRuleTagsNow(opts: { hostId?: string } = {}): Promise<Rec
   }
 }
 
+/** (host, tag) -> owning rule: for each pair the highest-priority matching rule (rules come in priority order). */
+function desiredRuleTags(rules: EvalRule[], hosts: HostData[], matchedByRule: Map<string, Set<string>>): Map<string, string> {
+  const desired = new Map<string, string>(); // `${hostId}|${tagId}` -> ruleId
+  for (const rule of rules) {
+    const matchedSet = matchedByRule.get(rule.id) ?? new Set<string>();
+    for (const host of hosts) {
+      if (!matchedSet.has(host.id)) continue;
+      const key = `${host.id}|${rule.tag_id}`;
+      if (!desired.has(key)) desired.set(key, rule.id);
+    }
+  }
+  return desired;
+}
+
+/** A change a reconciliation would make to a host's rule-assigned tags. */
+export type RuleTagChange = {
+  hostId: string;
+  hostname: string;
+  tagId: string;
+  tagName: string;
+  ruleId: string | null;
+  ruleName: string | null;
+  change: 'assign' | 'remove';
+};
+
+/**
+ * Pure part of pendingRuleTagChanges: compare what the enabled rules want with the hosts' stored tags. A tag the host
+ * already carries (manual or rule) is not "assigned"; only rows with source 'rule' can be removed.
+ */
+export function computePendingRuleTagChanges(
+  rules: EvalRule[],
+  hosts: HostData[],
+  tagNameById: Map<string, string>,
+  matchedByRule: Map<string, Set<string>>
+): RuleTagChange[] {
+  const desired = desiredRuleTags(rules, hosts, matchedByRule);
+  const ruleById = new Map(rules.map((r) => [String(r.id), r]));
+  const out: RuleTagChange[] = [];
+  for (const host of hosts) {
+    const stored = host.tags ?? [];
+    const storedIds = new Set(stored.map((t) => String(t.id)));
+    for (const t of stored) {
+      if (t.source !== 'rule') continue;
+      if (desired.has(`${host.id}|${t.id}`)) continue;
+      const rule = t.ruleId ? ruleById.get(String(t.ruleId)) : undefined;
+      out.push({
+        hostId: String(host.id), hostname: host.hostname, tagId: String(t.id), tagName: t.name ?? tagNameById.get(String(t.id)) ?? String(t.id),
+        ruleId: t.ruleId ? String(t.ruleId) : null, ruleName: rule?.name ?? null, change: 'remove'
+      });
+    }
+    for (const rule of rules) {
+      const key = `${host.id}|${rule.tag_id}`;
+      if (desired.get(key) !== rule.id || storedIds.has(String(rule.tag_id))) continue;
+      out.push({
+        hostId: String(host.id), hostname: host.hostname, tagId: String(rule.tag_id), tagName: tagNameById.get(String(rule.tag_id)) ?? String(rule.tag_id),
+        ruleId: String(rule.id), ruleName: rule.name ?? null, change: 'assign'
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Dry run: the rule-driven tag changes a reconciliation would make right now for the enabled hosts in scope (all, or
+ * `hostIds`), evaluated on `db` (e.g. inside the caller's transaction, so uncommitted writes are seen). No writes.
+ */
+export async function pendingRuleTagChanges(db: Pick<PoolClient, 'query'>, opts: { hostIds?: string[] } = {}): Promise<RuleTagChange[]> {
+  if (opts.hostIds && opts.hostIds.length === 0) return [];
+  const state = await loadEvaluationState(db, opts.hostIds ? [...new Set(opts.hostIds.map(String))] : undefined);
+  if (state.hosts.length === 0) return [];
+  const { matchedByRule } = evaluateState(state);
+  return computePendingRuleTagChanges(state.rules, state.hosts, state.tagNameById, matchedByRule);
+}
+
+const changeKey = (c: RuleTagChange) => `${c.hostId}|${c.tagId}|${c.change}`;
+
+/** Changes in `after` that were not already pending in `before` (i.e. caused by what happened in between). */
+export function newRuleTagChanges(before: RuleTagChange[], after: RuleTagChange[]): RuleTagChange[] {
+  const seen = new Set(before.map(changeKey));
+  return after.filter((c) => !seen.has(changeKey(c)));
+}
+
+/** 403 body: a non-admin's write would make a tag rule assign / remove a credential-scoped tag. */
+export function ruleDrivenScopeChangeBody(c: RuleTagChange): { error: string; message: string; hostname: string; tag: string; rule: string | null } {
+  const rule = c.ruleName ? `tag rule "${c.ruleName}"` : 'a tag rule';
+  return {
+    error: CREDENTIAL_SCOPE_CHANGE_FORBIDDEN.error,
+    message:
+      `The change would make ${rule} ${c.change === 'assign' ? 'assign' : 'remove'} tag "${c.tagName}" ` +
+      `${c.change === 'assign' ? 'to' : 'from'} host "${c.hostname}", which an SSH credential is scoped to. ` +
+      'Only admins can make changes that move a host into or out of a credential scope.',
+    hostname: c.hostname,
+    tag: c.tagName,
+    rule: c.ruleName
+  };
+}
+
+/**
+ * Guard for non-admin writes: call before the write (inside the transaction) and call the returned check after it.
+ * The check answers the 403 body when the write causes a NEW rule-driven assignment or removal of a tag an SSH
+ * credential is scoped to (pending changes that existed before the write are not the caller's doing), else null.
+ * `afterHostIds` overrides the host scope of the second evaluation (e.g. a host created by the write).
+ */
+export async function ruleTagScopeGuard(
+  db: Pick<PoolClient, 'query'>,
+  opts: { hostIds?: string[] } = {}
+): Promise<(after?: { hostIds?: string[] }) => Promise<ReturnType<typeof ruleDrivenScopeChangeBody> | null>> {
+  const before = await pendingRuleTagChanges(db, opts);
+  return async (after) => {
+    const fresh = newRuleTagChanges(before, await pendingRuleTagChanges(db, after ?? opts));
+    if (fresh.length === 0) return null;
+    const scoped = await credentialScopedIds('TAG', fresh.map((c) => c.tagId), db);
+    const hit = fresh.find((c) => scoped.has(c.tagId));
+    return hit ? ruleDrivenScopeChangeBody(hit) : null;
+  };
+}
+
 export async function evaluateRule(ruleId: string): Promise<{ matched: number; total: number; enabled: boolean }> {
   const { rows: rules } = await pool.query(`SELECT id, enabled FROM tag_rules WHERE id = $1`, [ruleId]);
   if (!rules[0]) throw new Error('Tag rule not found');
@@ -944,6 +1129,7 @@ export async function evaluateAllRules(): Promise<{ rulesEvaluated: number; tota
   return { rulesEvaluated: result.rulesEvaluated, totalMatches };
 }
 
+/** Re-evaluate one host (a disabled host is not evaluated: its tags stay as they are until it is enabled). */
 export async function evaluateHostAgainstRules(hostId: string): Promise<{ rulesMatched: number; tagsAssigned: string[] }> {
   const { rows } = await pool.query(`SELECT id FROM hosts WHERE id = $1`, [hostId]);
   if (!rows[0]) throw new Error('Host not found');

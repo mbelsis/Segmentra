@@ -1,4 +1,4 @@
-// Audit round 6 (authentication / admin): login throttling counted before bcrypt and per username, collapsed
+// Audit round 6 (authentication / admin): login throttling counted before bcrypt and per (username, IP) (round 7), collapsed
 // LOGIN_FAILED audit rows, auth/admin audit events with source IP, user delete refused for users with history,
 // bootstrap recovery while no active local admin exists, one password policy and bcrypt cost, safe usernames,
 // short directory sessions and the TRUST_PROXY=true warning.
@@ -111,20 +111,26 @@ test('a parallel burst of wrong logins from one IP runs at most IP_MAX_ATTEMPTS 
   assert.equal(counts[429], 30 - IP_MAX_ATTEMPTS);
 });
 
-test('per-username backoff: a burst against one account from many IPs runs at most USER_FREE_FAILURES checks', async (t) => {
+// Round 7: the strict per-username backoff is keyed by (username, client IP) so that wrong passwords from an
+// attacker's address cannot lock the real user out (the old cross-address backoff was a lockout DoS). The
+// cross-address limit is a separate, much higher sliding-window limit, tested in audit-r7-auth-integrations.
+test('per-(username, IP) backoff: a burst against one account from one IP runs at most USER_FREE_FAILURES checks; other addresses are not delayed', async (t) => {
   resetLoginThrottleForTests();
   const hash = await hashPassword('right-password-1');
   stubPool(t, (sql) => {
     if (sql.includes('password_hash IS NOT NULL') && sql.includes('u.username=$1')) return { rows: [{ id: VICTIM_ID, username: 'victim', password_hash: hash, is_active: true, token_version: 0 }] };
+    if (sql.includes('FROM user_roles')) return { rows: [{ name: 'viewer' }] };
     return undefined;
   });
-  const results = await Promise.all(Array.from({ length: 20 }, (_, i) => doLogin(i % 2 ? 'victim' : 'VICTIM ', 'wrong-password', `10.8.0.${i + 1}`)));
+  const results = await Promise.all(Array.from({ length: 8 }, (_, i) => doLogin(i % 2 ? 'victim' : 'VICTIM ', 'wrong-password', '10.8.0.1')));
   const non429 = results.filter((r) => r.statusCode !== 429).length;
   assert.equal(non429, USER_FREE_FAILURES);
   const limited = results.find((r) => r.statusCode === 429);
   assert.ok(Number(limited.headers['retry-after']) >= 1);
-  // even the right password waits while the username is backed off (counted before bcrypt)
-  assert.equal((await doLogin('victim', 'right-password-1', '10.8.1.1')).statusCode, 429);
+  // even the right password waits while the username is backed off from this address (counted before bcrypt)
+  assert.equal((await doLogin('victim', 'right-password-1', '10.8.0.1')).statusCode, 429);
+  // ... but the real user at another address is not locked out
+  assert.equal((await doLogin('victim', 'right-password-1', '10.8.1.1')).statusCode, 200);
 });
 
 test("a successful login for one user does not reset the IP's failures against other users", async (t) => {
@@ -203,14 +209,15 @@ test('rate-limited logins are audited as LOGIN_RATE_LIMITED (collapsed)', async 
   assert.equal(limited.length, 1);
   assert.equal(limited[0].args[5].scope, 'ip');
 
-  // a backed-off username attacked from many addresses: one row (per username, not per address)
+  // a username backed off from one address: one LOGIN_RATE_LIMITED row with scope username_ip
   resetLoginThrottleForTests();
   calls.length = 0;
-  for (let i = 0; i < USER_FREE_FAILURES + 10; i++) await doLogin('target', 'pw', `203.0.114.${i + 1}`);
-  const perUser = auditRows(calls, 'LOGIN_RATE_LIMITED');
-  assert.equal(perUser.length, 1);
-  assert.equal(perUser[0].args[5].scope, 'username');
-  assert.equal(auditRows(calls, 'LOGIN_FAILED').length, USER_FREE_FAILURES, 'one row per address (5 addresses)');
+  for (let i = 0; i < USER_FREE_FAILURES + 3; i++) await doLogin('target', 'pw', '203.0.114.1');
+  const perPair = auditRows(calls, 'LOGIN_RATE_LIMITED');
+  assert.equal(perPair.length, 1);
+  assert.equal(perPair[0].args[5].scope, 'username_ip');
+  assert.equal(auditRows(calls, 'LOGIN_FAILED').length, 1, 'failures from one address are collapsed into one row');
+  // (the cross-address per-username limit and its collapsed row are tested in audit-r7-auth-integrations)
 });
 
 test('logout and change-password are audited; change-password refuses the same password and throttles wrong current passwords', async (t) => {

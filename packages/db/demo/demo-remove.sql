@@ -9,6 +9,11 @@ DELETE FROM execution_runs    WHERE id::text LIKE '66666666-0000-4000-8000-%';
 DELETE FROM deployment_hosts  WHERE deployment_id::text LIKE '55555555-0000-4000-8000-%';
 DELETE FROM deployment_artifacts WHERE deployment_id::text LIKE '55555555-0000-4000-8000-%';
 DELETE FROM deployments       WHERE id::text LIKE '55555555-0000-4000-8000-%';
+-- Deployments made later (in the UI) of a demo policy version cannot outlive it: remove them too
+-- (their hosts, artifacts and runs cascade). Other deployments keep their history, minus the
+-- rows of demo hosts, which would otherwise block deleting those hosts.
+DELETE FROM deployments       WHERE policy_version_id::text LIKE '33333333-0000-4000-8000-%';
+DELETE FROM deployment_hosts  WHERE host_id::text LIKE '11111111-0000-4000-8000-%';
 DELETE FROM policy_rules      WHERE policy_version_id::text LIKE '33333333-0000-4000-8000-%';
 DELETE FROM policy_versions   WHERE id::text LIKE '33333333-0000-4000-8000-%';
 DELETE FROM policy_set_hosts  WHERE policy_set_id::text LIKE '22222222-0000-4000-8000-%';
@@ -26,7 +31,29 @@ DELETE FROM tags t
    AND NOT EXISTS (SELECT 1 FROM host_tags ht WHERE ht.tag_id = t.id)
    AND NOT EXISTS (SELECT 1 FROM iot_asset_tags it WHERE it.tag_id = t.id)
    AND NOT EXISTS (SELECT 1 FROM policy_sets ps WHERE ps.scope_tag_id = t.id);
-DELETE FROM user_roles WHERE user_id IN (SELECT id FROM users WHERE id::text LIKE 'aaaaaaaa-0000-4000-8000-%');
-DELETE FROM users             WHERE id::text LIKE 'aaaaaaaa-0000-4000-8000-%';
+-- Demo users. References to users (created_by, approved_by, audit actor, ...) are ON DELETE SET
+-- NULL, so a demo user who also acted outside the demo rows is still deleted (those records lose
+-- the attribution). Should a reference ever block the delete, the account is disabled instead
+-- (no roles, unusable password, sessions revoked) so the well-known password stops working.
+DO $$
+DECLARE
+  u record;
+BEGIN
+  FOR u IN SELECT id, username FROM users WHERE id::text LIKE 'aaaaaaaa-0000-4000-8000-%' LOOP
+    BEGIN
+      DELETE FROM user_roles WHERE user_id = u.id;
+      DELETE FROM users WHERE id = u.id;
+    EXCEPTION WHEN foreign_key_violation THEN
+      -- The block's own changes are rolled back; disable the account instead.
+      DELETE FROM user_roles WHERE user_id = u.id;
+      UPDATE users
+         SET is_active = false,
+             password_hash = '$2b$12$8MskDED.L7BiTpDploxGrufMArm/uC23AKnDO6D/ofRTAC4.vj3KC',
+             token_version = token_version + 1
+       WHERE id = u.id;
+      RAISE NOTICE 'Demo user % is still referenced by other records; disabled instead of deleted', u.username;
+    END;
+  END LOOP;
+END $$;
 
 COMMIT;

@@ -4,8 +4,9 @@ import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { countRuleReferences } from '../lib/rule-references.js';
+import { approvedRuleReferences, mergeReferences, policySetList, type ApprovedReferences } from '../lib/approved-references.js';
 import { normalizeMac } from '../services/iot-discovery.js';
-import { isAllAddressesCidr, isStrictIpOrCidr, normalizeIotAddress } from '../services/ip-utils.js';
+import { IOT_ADDRESS_TOO_BROAD_MESSAGE, isIotAddressTooBroad, isStrictIpOrCidr, normalizeIotAddress } from '../services/ip-utils.js';
 import { auditIpFromRequest } from '../services/audit.js';
 
 type Db = { query: (sql: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
@@ -109,8 +110,29 @@ export const iotIpAddress = z
   .string()
   .trim()
   .refine((v) => v === '' || isStrictIpOrCidr(v), { message: 'must be an IP address or CIDR (e.g. 192.168.10.5 or 192.168.10.0/24)' })
-  .refine((v) => v === '' || !isAllAddressesCidr(v), { message: 'must not cover every address (/0)' })
+  .refine((v) => v === '' || !isIotAddressTooBroad(normalizeIotAddress(v)), { message: IOT_ADDRESS_TOO_BROAD_MESSAGE })
   .transform((v) => (v === '' ? '' : normalizeIotAddress(v)!));
+
+const isAdmin = (req: any) => Boolean(req.auth?.roles?.includes('admin'));
+
+/**
+ * Rules of approved / pending versions whose addresses come from this asset's address: the asset itself (IOT_ASSET),
+ * FORWARD rules on one of its tags (TAG sets include the IoT assets carrying the tag), and FORWARD rules on its VLAN
+ * when that VLAN has no subnet (the VLAN then resolves to its members' addresses).
+ */
+export async function iotAddressReferences(db: Db, assetId: string): Promise<ApprovedReferences> {
+  const { rows: tagRows } = await db.query(`SELECT tag_id::text AS id FROM iot_asset_tags WHERE asset_id = $1`, [assetId]);
+  const { rows: vlanRows } = await db.query(
+    `SELECT v.id::text AS id FROM iot_assets ia JOIN vlans v ON v.id = ia.vlan_id
+      WHERE ia.id = $1 AND (v.subnet IS NULL OR btrim(v.subnet) = '')`,
+    [assetId]
+  );
+  return mergeReferences(
+    await approvedRuleReferences(db, 'IOT_ASSET', [assetId]),
+    await approvedRuleReferences(db, 'TAG', tagRows.map((r: any) => r.id), { forwardOnly: true }),
+    await approvedRuleReferences(db, 'VLAN', vlanRows.map((r: any) => r.id), { forwardOnly: true })
+  );
+}
 
 /** MAC address: stored as lowercase colon form (aa:bb:cc:dd:ee:ff) whatever separator was typed; '' = none. */
 export const iotMacAddress = z
@@ -191,8 +213,27 @@ iotAssetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => 
 // Update IoT asset
 iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = iotAssetSchema.partial().safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
+
+  // The address of an asset that approved / pending rules resolve (directly, through its tags or its subnet-less
+  // VLAN) decides what those rules allow: changing it widens what the approver reviewed. Admin-only.
+  if (b.ipAddress !== undefined && !isAdmin(req)) {
+    // A missing asset is answered by the UPDATE (404).
+    const { rows: cur } = await pool.query(`SELECT ip_address FROM iot_assets WHERE id = $1`, [req.params.id]);
+    // COALESCE below: '' is stored as '' (no address); compare normalized forms so a resent legacy value is no change.
+    const before = cur[0]?.ip_address ? (normalizeIotAddress(cur[0].ip_address) ?? String(cur[0].ip_address).trim()) : '';
+    if (cur[0] && b.ipAddress !== before) {
+      const refs = await iotAddressReferences(pool, req.params.id);
+      if (refs.rules > 0) {
+        return res.status(403).json({
+          error: 'iot_address_in_approved_policy',
+          message: `${refs.rules} rule(s) of approved or pending policy versions (policy set(s) ${policySetList(refs.policySets)}) apply to this IoT asset's address. Only admins can change it.`,
+          policySets: refs.policySets
+        });
+      }
+    }
+  }
 
   const { rows } = await pool.query(
     `UPDATE iot_assets
@@ -372,10 +413,27 @@ iotAssetsRouter.get('/gateways/:hostId', requireRole('viewer', 'operator', 'appr
 });
 
 // === Tags ===
+
+/**
+ * A tag that FORWARD rules of approved / pending versions use as source or destination resolves to the hosts AND IoT
+ * assets carrying it: adding or removing it on an asset changes what those rules allow. Admin-only. Returns the 403 body.
+ */
+async function iotTagChangeForbidden(req: any, tagId: string): Promise<{ error: string; message: string; policySets: string[] } | null> {
+  if (isAdmin(req)) return null;
+  const refs = await approvedRuleReferences(pool, 'TAG', [tagId], { forwardOnly: true });
+  if (refs.rules === 0) return null;
+  return {
+    error: 'iot_tag_in_approved_policy',
+    message: `This tag is used by ${refs.rules} FORWARD rule(s) of approved or pending policy versions (policy set(s) ${policySetList(refs.policySets)}), which apply to the IoT assets carrying it. Only admins can add it to or remove it from an IoT asset.`,
+    policySets: refs.policySets
+  };
+}
 iotAssetsRouter.post('/:id/tags', requireRole('operator', 'admin'), async (req, res) => {
   const bodySchema = z.object({ tagId: z.string().uuid() });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
+  const blocked = await iotTagChangeForbidden(req, parsed.data.tagId);
+  if (blocked) return res.status(403).json(blocked);
 
   const r = await pool.query(
     `INSERT INTO iot_asset_tags (asset_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
@@ -386,6 +444,8 @@ iotAssetsRouter.post('/:id/tags', requireRole('operator', 'admin'), async (req, 
 });
 
 iotAssetsRouter.delete('/:id/tags/:tagId', requireRole('operator', 'admin'), async (req, res) => {
+  const blocked = await iotTagChangeForbidden(req, req.params.tagId);
+  if (blocked) return res.status(403).json(blocked);
   const r = await pool.query(
     `DELETE FROM iot_asset_tags WHERE asset_id = $1 AND tag_id = $2`,
     [req.params.id, req.params.tagId]

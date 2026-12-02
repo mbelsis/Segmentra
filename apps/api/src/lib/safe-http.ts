@@ -36,6 +36,7 @@ const BLOCKED_CIDRS = [
   '0.0.0.0/8',
   '169.254.0.0/16',
   '100.100.100.200/32', // Alibaba Cloud metadata
+  '168.63.129.16/32', // Azure WireServer (host agent / metadata channel of every Azure VM)
   '::1/128',
   '::/128',
   'fe80::/10',

@@ -46,8 +46,27 @@ export const SIEM_TRUNCATION_MARKER = '...(truncated)';
 const SD_VALUE_MAX = 200;
 const SD_META_MAX_KEYS = 10;
 
+function sdParamName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 32) || 'param';
+}
+
+/**
+ * SD-PARAM names Segmentra sets itself. A metadata key that maps to one of them (or to a name already used) is
+ * renamed with the prefix "meta_" (and a numeric suffix if still taken): RFC 5424 does not forbid repeated names
+ * and many parsers keep the last value, so metadata { action: "x" } must never override the audit action.
+ */
+export const SIEM_RESERVED_SD_PARAMS = ['action', 'actor', 'entityType', 'entityId', 'eventId', 'sourceIp', 'truncated'] as const;
+
+function uniqueSdParamName(key: string, used: Set<string>): string {
+  let name = sdParamName(key);
+  if (!used.has(name)) return name;
+  name = sdParamName(`meta_${key}`);
+  for (let i = 2; used.has(name); i++) name = `${sdParamName(`meta_${key}`).slice(0, 28)}_${i}`;
+  return name;
+}
+
 function sdParam(name: string, value: string, maxLen = SD_VALUE_MAX): string {
-  const safeName = name.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 32) || 'param';
+  const safeName = sdParamName(name);
   // Neutralise, then truncate (with a marker), then escape, so we never cut an escape sequence in half.
   let v = neutralizeControlChars(value);
   if (v.length > maxLen) v = v.slice(0, maxLen - SIEM_TRUNCATION_MARKER.length) + SIEM_TRUNCATION_MARKER;
@@ -81,9 +100,12 @@ export function buildSyslogMessage(event: SiemAuditEvent, config: Partial<Syslog
     // secret-like keys (password, token, apiKey, ...) are masked as defense in depth: audit
     // metadata must never carry secrets, but it is written by many call sites.
     const allEntries = Object.entries(maskConfigSecrets(event.metadata));
+    const used = new Set<string>(SIEM_RESERVED_SD_PARAMS);
     for (const [k, v] of allEntries.slice(0, SD_META_MAX_KEYS)) {
       const val = v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v);
-      sdParams.push(sdParam(k, val));
+      const name = uniqueSdParamName(k, used);
+      used.add(name);
+      sdParams.push(sdParam(name, val));
     }
     if (allEntries.length > SD_META_MAX_KEYS) {
       // Say what was left out so the receiver knows the metadata is incomplete (the full event is in /api/audit).

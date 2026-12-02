@@ -3,7 +3,9 @@
 # Segmentra launcher (Linux / macOS)
 # Usage: ./start.sh [dev|prod]
 #   dev  - Development mode (default)
-#   prod - Production mode
+#   prod - Local production-like run: NODE_ENV=production for the API, which listens on
+#          127.0.0.1 only (HOST) over plain HTTP; the UI is still the Vite dev server.
+#          NOT a production install: use ./install.sh --production (docker compose) for that.
 #
 # Environment variable overrides:
 #   SEGMENTRA_DATABASE_URL  - Custom PostgreSQL connection URL
@@ -124,6 +126,11 @@ if [[ -z "${SEGMENTRA_KEK_B64:-}" ]]; then
 fi
 if [[ "$MODE" == "prod" ]]; then
   export NODE_ENV=production
+  # With NODE_ENV=production the API would listen on all interfaces over plain HTTP. This mode is a
+  # local run next to the Vite dev server, so keep it on loopback (set HOST to override).
+  export HOST="${HOST:-127.0.0.1}"
+  # Vite's proxy would otherwise target "localhost", which may resolve to ::1 only.
+  export SEGMENTRA_API_URL="${SEGMENTRA_API_URL:-http://127.0.0.1:${PORT:-8080}}"
   if [[ -z "${JWT_SECRET:-}" ]]; then
     echo "[segmentra] ERROR: JWT_SECRET must be set in prod mode (>= 32 chars, e.g. openssl rand -hex 32)."
     exit 1
@@ -180,9 +187,19 @@ echo "[segmentra] Build complete - OK"
 echo ""
 
 # ── Log files ──────────────────────────────────────────
-API_LOG="/tmp/segmentra-api.log"
-UI_LOG="/tmp/segmentra-ui.log"
-PID_FILE="/tmp/segmentra.pids"
+# A private per-user directory (mode 0700), not fixed names in the shared /tmp that another local
+# user could pre-create as symlinks to files of ours.
+RUN_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+RUN_DIR="${RUN_DIR%/}/segmentra-$(id -u)"
+mkdir -m 700 "$RUN_DIR" 2>/dev/null || true
+if [[ -L "$RUN_DIR" || ! -d "$RUN_DIR" || ! -O "$RUN_DIR" ]]; then
+  echo "[segmentra] ERROR: $RUN_DIR exists but is not a directory owned by you (or is a symlink). Remove it and try again."
+  exit 1
+fi
+chmod 700 "$RUN_DIR"
+API_LOG="$RUN_DIR/api.log"
+UI_LOG="$RUN_DIR/ui.log"
+PID_FILE="$RUN_DIR/segmentra.pids"
 
 # ── Launch API in background ───────────────────────────
 echo "[segmentra] Launching API..."
@@ -227,6 +244,11 @@ echo "[segmentra] Services:"
 echo "[segmentra]   API: http://localhost:$PORT/api/health"
 echo "[segmentra]   UI:  http://localhost:5173"
 echo ""
+if [[ "$MODE" == "prod" ]]; then
+  echo "[segmentra] NOTE: prod mode is a local test run (API on 127.0.0.1, plain HTTP, Vite dev UI)."
+  echo "[segmentra]   For a production install use ./install.sh --production (docker compose), see docs/installation.md."
+  echo ""
+fi
 echo "[segmentra] ========================================"
 echo "[segmentra] Default Login Credentials"
 echo "[segmentra] ========================================"

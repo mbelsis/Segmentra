@@ -42,7 +42,14 @@ const envSchema = z.object({
   // Lifetime of sessions of directory (LDAP) users in minutes. Directory group membership and account state
   // are only checked at login, so this bounds how long a user removed in the directory keeps access.
   // Local users keep 12 hours.
-  SEGMENTRA_LDAP_TOKEN_TTL_MINUTES: z.coerce.number().int().min(5).max(720).default(60)
+  SEGMENTRA_LDAP_TOKEN_TTL_MINUTES: z.coerce.number().int().min(5).max(720).default(60),
+  // Failed logins for one username, summed over ALL source addresses, within a sliding 15-minute window
+  // before further attempts for that username are refused (against distributed guessing). Kept well above
+  // the per-address backoff so a single attacker cannot lock an account out by trickling wrong passwords.
+  SEGMENTRA_LOGIN_USER_MAX_FAILURES: z.coerce.number().int().min(10).max(100_000).default(50),
+  // How far back (minutes) the SIEM forwarder catches up on audit events it could not deliver while the
+  // collector was unreachable. Older undelivered events are reported once as SIEM_FORWARDING_GAP.
+  SEGMENTRA_SIEM_CATCHUP_MINUTES: z.coerce.number().int().min(5).max(43_200).default(1440)
 });
 
 export const env = envSchema.parse(process.env);

@@ -246,6 +246,34 @@ function dedupeAddrs(addrs: Addr[]): Addr[] {
   return addrs.filter((a) => (seen.has(a.text) ? false : (seen.add(a.text), true)));
 }
 
+/** Network (as bigint) and prefix length of a normalized address. */
+function addrNet(a: Addr): { net: bigint; prefix: number } {
+  const [ip, p] = a.text.split('/');
+  const max = a.family === 4 ? 32 : 128;
+  return { net: a.family === 4 ? BigInt(ipv4ToInt(ip)) : ipv6ToBigInt(ip), prefix: p === undefined ? max : Number(p) };
+}
+
+/** True when `inner` lies entirely inside `outer` (same family). */
+function addrContains(outer: Addr, inner: Addr): boolean {
+  if (outer.family !== inner.family) return false;
+  const o = addrNet(outer);
+  const i = addrNet(inner);
+  if (o.prefix > i.prefix) return false;
+  const bits = BigInt(outer.family === 4 ? 32 : 128);
+  const hostBits = bits - BigInt(o.prefix);
+  return i.net >> hostBits === o.net >> hostBits;
+}
+
+/**
+ * Drop every address that is fully covered by another address of the same list (e.g. 10.1.0.0/16 next to 10.0.0.0/8).
+ * Older nft versions refuse overlapping intervals in an anonymous set (`{ 10.0.0.0/8, 10.1.0.0/16 }`), and for iptables
+ * the covered entry is only a redundant rule. The matched traffic is unchanged; the remaining order is the input order.
+ */
+function collapseCovered(addrs: Addr[]): Addr[] {
+  const list = dedupeAddrs(addrs);
+  return list.filter((a, i) => !list.some((b, j) => j !== i && addrContains(b, a) && (addrNet(b).prefix < addrNet(a).prefix || j < i)));
+}
+
 const PORTS_RE = /^\d{1,5}(-\d{1,5})?(\s*,\s*\d{1,5}(-\d{1,5})?)*$/;
 
 /** Validate a port spec and return merged, sorted [low, high] ranges. */
@@ -470,8 +498,9 @@ function resolveAddressSpec(
     if (s.v6.length > 0) targets.push({ family: 6, nftAddr: `@${name}_v6`, iptAddrs: s.v6 });
     return targets;
   }
-  const list = parseAddrList(cidrValue, what);
-  if (list === null) return [{ family: null, nftAddr: null, iptAddrs: [] }];
+  const parsed = parseAddrList(cidrValue, what);
+  if (parsed === null) return [{ family: null, nftAddr: null, iptAddrs: [] }];
+  const list = collapseCovered(parsed);
   const targets: RuleTarget[] = [];
   for (const fam of [4, 6] as Family[]) {
     const items = list.filter((a) => a.family === fam).map((a) => a.text);
@@ -568,11 +597,32 @@ function swarmAllows(sw: SwarmProfile): SwarmAllow[] {
   return allows;
 }
 
+/**
+ * Ports a Swarm node opens TO its peers. Every node (also a worker) connects to the managers on 2377/tcp, and the peer
+ * list does not say which peers are managers, so 2377 is allowed towards all peers on every node. Labels differ from the
+ * inbound ones (swarm_out_*).
+ */
+function swarmOutAllows(sw: SwarmProfile): SwarmAllow[] {
+  const allows: SwarmAllow[] = [
+    { label: 'swarm_out_manager', proto: 'tcp', port: 2377 },
+    { label: 'swarm_out_gossip_tcp', proto: 'tcp', port: 7946 },
+    { label: 'swarm_out_gossip_udp', proto: 'udp', port: 7946 },
+    { label: 'swarm_out_vxlan', proto: 'udp', port: 4789 }
+  ];
+  if (sw.encryptedOverlay) allows.push({ label: 'swarm_out_overlay_esp', proto: 'esp' });
+  return allows;
+}
+
+/** ICMPv6 MLD types (query, report, done, MLDv2 report), numeric: every nft / ip6tables version knows them by number. */
+const IPV6_MLD_TYPES = [130, 131, 132, 143];
+/** Destinations of the host's own DHCPv6 client requests (All_DHCP_Relay_Agents_and_Servers, link-local servers). */
+const DHCPV6_SERVER_DESTS = ['ff02::1:2', 'fe80::/10'];
+
 /** Peer addresses of one family (validated, deduplicated). */
 function swarmPeers(sw: SwarmProfile | null | undefined, fam: Family): string[] {
   if (!sw) return [];
   if (sw.role !== 'manager' && sw.role !== 'worker') throw new CompileError(`Invalid Swarm role "${String(sw.role)}"`);
-  return sortedAddrs(dedupeAddrs(sw.peerCidrs.map((p) => parseAddr(p, 'Swarm peer address'))))
+  return sortedAddrs(collapseCovered(sw.peerCidrs.map((p) => parseAddr(p, 'Swarm peer address'))))
     .filter((a) => a.family === fam)
     .map((a) => a.text);
 }
@@ -739,6 +789,9 @@ function compileNft(input: CompileInput, logOnly: boolean): string {
   inputRules.push(
     `icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert } accept comment "ipv6_nd"`
   );
+  // MLD (query 130, report 131, done 132, MLDv2 report 143): switches with MLD snooping stop forwarding the
+  // solicited-node multicast groups (and so neighbor solicitations) to a host that does not take part in MLD.
+  inputRules.push(`icmpv6 type { ${IPV6_MLD_TYPES.join(', ')} } accept comment "ipv6_mld"`);
   // DHCPv6 replies (server link-local:547 -> client link-local:546) answer a multicast Solicit, so conntrack sees them
   // as NEW: without this a host addressed by stateful DHCPv6 loses its IPv6 lease (every distro firewall allows it).
   inputRules.push(`ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept comment "dhcpv6_client"`);
@@ -747,6 +800,14 @@ function compileNft(input: CompileInput, logOnly: boolean): string {
   // In log-only mode it also keeps replies from being logged as outbound flows to ephemeral ports.
   outputRules.push('oif "lo" accept');
   outputRules.push('ct state established,related accept');
+  // The host's own IPv6 control traffic: conntrack never sees ND / MLD / router solicitations as replies, so an
+  // OUT DENY covering them would silently break IPv6 once the neighbor caches age out. Never logged.
+  outputRules.push(
+    `icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert } accept comment "ipv6_nd"`
+  );
+  outputRules.push(`icmpv6 type { ${IPV6_MLD_TYPES.join(', ')} } accept comment "ipv6_mld"`);
+  // DHCPv6 client requests (client:546 -> All_DHCP_Relay_Agents_and_Servers ff02::1:2 or a link-local server:547).
+  outputRules.push(`ip6 daddr { ${DHCPV6_SERVER_DESTS.join(', ')} } udp sport 546 udp dport 547 accept comment "dhcpv6_client"`);
   for (const cidr of mgmt.v4) baselineAccept(`ip saddr ${cidr} tcp dport ${mgmt.port}`, 'mgmt_ssh', 'comment "mgmt_ssh"');
   for (const cidr of mgmt.v6) baselineAccept(`ip6 saddr ${cidr} tcp dport ${mgmt.port}`, 'mgmt_ssh', 'comment "mgmt_ssh"');
   if (mgmt.fallbackV4 && mgmt.fallbackV6) {
@@ -757,15 +818,24 @@ function compileNft(input: CompileInput, logOnly: boolean): string {
     baselineAccept(`meta nfproto ipv6 tcp dport ${mgmt.port}`, 'mgmt_ssh_fallback', 'comment "mgmt_ssh_fallback"');
   }
 
-  // --- Docker Swarm cluster ports from the other nodes (always, ahead of policy rules) ---
+  // --- Docker Swarm cluster ports from and to the other nodes (always, ahead of policy rules) ---
   if (input.swarm) {
     for (const fam of [4, 6] as Family[]) {
       const peers = swarmPeers(input.swarm, fam);
       if (peers.length === 0) continue;
-      const addr = `${fam === 6 ? 'ip6' : 'ip'} saddr ${peers.length === 1 ? peers[0] : `{ ${peers.join(', ')} }`}`;
+      const peerSet = peers.length === 1 ? peers[0] : `{ ${peers.join(', ')} }`;
+      const addr = `${fam === 6 ? 'ip6' : 'ip'} saddr ${peerSet}`;
       for (const a of swarmAllows(input.swarm)) {
         const proto = a.proto === 'esp' ? 'meta l4proto esp' : `${a.proto} dport ${a.port}`;
         baselineAccept(`${addr} ${proto}`, a.label, `comment "${a.label}"`);
+      }
+      // The same cluster ports TO the peers, so an OUT/BOTH DENY cannot cut the node off its swarm.
+      const daddr = `${fam === 6 ? 'ip6' : 'ip'} daddr ${peerSet}`;
+      for (const a of swarmOutAllows(input.swarm)) {
+        const proto = a.proto === 'esp' ? 'meta l4proto esp' : `${a.proto} dport ${a.port}`;
+        const match = `${daddr} ${proto}`;
+        if (logOnly) outputRules.push(...nftLogOnlyRules(match, `FW-AUDIT: ALLOW: ${a.label}`, `comment "${a.label}"`));
+        else outputRules.push(`${match} accept comment "${a.label}"`);
       }
     }
   }
@@ -1049,8 +1119,22 @@ function compileIptablesFamily(input: CompileInput, logOnly: boolean, fam: Famil
     for (const t of ['neighbour-solicitation', 'neighbour-advertisement', 'router-solicitation', 'router-advertisement']) {
       push(`-A ${IN} -p ipv6-icmp -m icmp6 --icmpv6-type ${t} ${iptComment('ipv6_nd')} -j ${ALLOW}`);
     }
+    // MLD (see compileNft).
+    for (const t of IPV6_MLD_TYPES) {
+      push(`-A ${IN} -p ipv6-icmp -m icmp6 --icmpv6-type ${t} ${iptComment('ipv6_mld')} -j ${ALLOW}`);
+    }
     // DHCPv6 replies to the client (see compileNft).
     push(`-A ${IN} -s fe80::/10 -p udp -m udp --sport 547 --dport 546 ${iptComment('dhcpv6_client')} -j ${ALLOW}`);
+    // The host's own ND / MLD / DHCPv6 client traffic ahead of any OUT rule (see compileNft). Never logged.
+    for (const t of ['neighbour-solicitation', 'neighbour-advertisement', 'router-solicitation', 'router-advertisement']) {
+      push(`-A ${OUT} -p ipv6-icmp -m icmp6 --icmpv6-type ${t} ${iptComment('ipv6_nd')} -j ${ALLOW}`);
+    }
+    for (const t of IPV6_MLD_TYPES) {
+      push(`-A ${OUT} -p ipv6-icmp -m icmp6 --icmpv6-type ${t} ${iptComment('ipv6_mld')} -j ${ALLOW}`);
+    }
+    for (const d of DHCPV6_SERVER_DESTS) {
+      push(`-A ${OUT} -d ${d} -p udp -m udp --sport 546 --dport 547 ${iptComment('dhcpv6_client')} -j ${ALLOW}`);
+    }
   }
   for (const cidr of fam === 4 ? mgmt.v4 : mgmt.v6) {
     baselineAccept(`-p tcp -s ${cidr} --dport ${mgmt.port}`, 'mgmt_ssh');
@@ -1059,11 +1143,16 @@ function compileIptablesFamily(input: CompileInput, logOnly: boolean, fam: Famil
     baselineAccept(`-p tcp --dport ${mgmt.port}`, 'mgmt_ssh_fallback');
   }
 
-  // Docker Swarm cluster ports from the other nodes (always, ahead of policy rules).
+  // Docker Swarm cluster ports from and to the other nodes (always, ahead of policy rules).
   if (input.swarm) {
     for (const peer of swarmPeers(input.swarm, fam)) {
       for (const a of swarmAllows(input.swarm)) {
         baselineAccept(a.proto === 'esp' ? `-p esp -s ${peer}` : `-p ${a.proto} -s ${peer} --dport ${a.port}`, a.label);
+      }
+      for (const a of swarmOutAllows(input.swarm)) {
+        const match = a.proto === 'esp' ? `-p esp -d ${peer}` : `-p ${a.proto} -d ${peer} --dport ${a.port}`;
+        if (logOnly) push(`-A ${OUT} ${match} ${iptComment(a.label)} ${iptLogOnlyTail(`ALLOW: ${a.label}`)}`);
+        push(`-A ${OUT} ${match} ${iptComment(a.label)} -j ${ALLOW}`);
       }
     }
   }
@@ -1244,6 +1333,16 @@ function compileFirewalld(input: CompileInput): string {
   // DHCPv6 replies from a link-local server (the policy's DROP target is evaluated before the zone's dhcpv6-client
   // service). A rich rule takes one port element, so the server source port is not matched (as in that service).
   emit('segmentra-in', 6, 'fe80::/10', null, 'udp', [[546, 546]], 'ALLOW');
+  // The host's own IPv6 control traffic, ahead of every OUT rule (see compileNft). firewalld's built-in
+  // allow-host-ipv6 policy only covers ANY -> HOST, nothing covers the output path. ND by icmp-type (the names
+  // allow-host-ipv6 itself uses); MLDv2 reports by their destination ff02::16 and MLD done / router solicitations by
+  // ff02::2 (MLD icmp-type names are missing in older firewalld releases, and an unknown name fails --check-config);
+  // DHCPv6 client requests to the servers' multicast group / link-local servers.
+  for (const name of ['neighbour-solicitation', 'neighbour-advertisement', 'router-solicitation', 'router-advertisement']) {
+    rules['segmentra-out'].push(`<rule family="ipv6" priority="${priority++}"><icmp-type name="${name}"/><accept/></rule>`);
+  }
+  for (const dest of ['ff02::16', 'ff02::2']) emit('segmentra-out', 6, null, dest, 'ipv6-icmp', null, 'ALLOW');
+  for (const dest of DHCPV6_SERVER_DESTS) emit('segmentra-out', 6, null, dest, 'udp', [[547, 547]], 'ALLOW');
   for (const r of sortRules(input.rules)) {
     validateRuleEnums(r);
     const ports = rulePorts(r);

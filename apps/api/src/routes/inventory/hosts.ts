@@ -16,7 +16,7 @@ import {
   type MaterializedSshCredential
 } from '../../services/ssh-credentials.js';
 import { SecretDecryptError } from '../../services/crypto.js';
-import { evaluateHostAgainstRules } from '../../services/tag-rule-engine.js';
+import { evaluateHostAgainstRules, ruleTagScopeGuard } from '../../services/tag-rule-engine.js';
 import { triggerTemplateAutoApply } from '../../services/template-engine.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
 
@@ -96,6 +96,28 @@ async function hostnameTaken(db: Queryable, hostname: string, exceptId: string |
   return !!rows[0];
 }
 const HOSTNAME_EXISTS = { error: 'hostname_exists', message: 'A host with this hostname already exists (hostnames are compared ignoring case).' } as const;
+
+/**
+ * Another host that already uses this management address (compared as addresses, so 10.0.0.5 and 10.0.0.5/32 or two
+ * spellings of one IPv6 address are the same). Two rows for one machine would take separate host locks and overwrite
+ * each other's rulesets. Returns its hostname, or null.
+ */
+export async function mgmtIpTakenBy(db: Queryable, mgmtIp: string, exceptHostId: string | null): Promise<string | null> {
+  const { rows } = await db.query(
+    `SELECT hostname FROM hosts
+      WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) AND ($2::uuid IS NULL OR id <> $2::uuid)
+      ORDER BY hostname LIMIT 1`,
+    [mgmtIp, exceptHostId]
+  );
+  return rows[0]?.hostname ?? null;
+}
+export function mgmtIpTakenBody(hostname: string) {
+  return {
+    error: 'mgmt_ip_taken',
+    message: `Host "${hostname}" already uses this management IP. Each machine must appear only once in the inventory (two entries would overwrite each other's rules).`,
+    hostname
+  };
+}
 
 export const SWARM_FORBIDDEN = {
   error: 'forbidden',
@@ -355,6 +377,15 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json(HOSTNAME_EXISTS);
     }
+    if (b.mgmtIp) {
+      const takenBy = await mgmtIpTakenBy(client, b.mgmtIp, null);
+      if (takenBy) {
+        await client.query('ROLLBACK');
+        return res.status(409).json(mgmtIpTakenBody(takenBy));
+      }
+    }
+    // Non-admins: the new host's attributes / manual tags must not make a tag rule assign a credential-scoped tag.
+    const ruleGuard = isAdmin(req) ? null : await ruleTagScopeGuard(client, { hostIds: [] });
 
     const { rows } = await client.query(
       `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, environment, os_family, firewall_backend, vlan_id, enabled, ssh_credential_id,
@@ -387,6 +418,14 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
           `INSERT INTO host_tags (host_id, tag_id, source) VALUES ($1, $2, 'manual') ON CONFLICT DO NOTHING`,
           [host.id, tagId]
         );
+      }
+    }
+
+    if (ruleGuard) {
+      const blocked = await ruleGuard({ hostIds: [host.id] });
+      if (blocked) {
+        await client.query('ROLLBACK');
+        return res.status(403).json(blocked);
       }
     }
 
@@ -577,6 +616,16 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json(HOSTNAME_EXISTS);
     }
+    if (newMgmtIp !== null) {
+      const takenBy = await mgmtIpTakenBy(client, newMgmtIp, req.params.id);
+      if (takenBy) {
+        await client.query('ROLLBACK');
+        return res.status(409).json(mgmtIpTakenBody(takenBy));
+      }
+    }
+    // Non-admins: attributes, manual tags or enabling the host must not make a tag rule assign or remove a tag an
+    // SSH credential is scoped to (rule-driven tags pick credentials like manual ones).
+    const ruleGuard = isAdmin(req) ? null : await ruleTagScopeGuard(client, { hostIds: [req.params.id] });
 
     const { rows } = await client.query(
       `UPDATE hosts
@@ -636,6 +685,14 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
           `INSERT INTO host_tags (host_id, tag_id, source) VALUES ($1, $2, 'manual') ON CONFLICT (host_id, tag_id) DO NOTHING`,
           [req.params.id, tagId]
         );
+      }
+    }
+
+    if (ruleGuard) {
+      const blocked = await ruleGuard();
+      if (blocked) {
+        await client.query('ROLLBACK');
+        return res.status(403).json(blocked);
       }
     }
 
@@ -837,17 +894,34 @@ hostsRouter.post('/bulk/assign-vlan', requireRole('operator', 'admin'), async (r
     if (scoped.size > 0) return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
   }
 
-  const { rowCount } = await pool.query(
-    `UPDATE hosts SET vlan_id = $1, updated_at = now() WHERE id = ANY($2::uuid[])`,
-    [parsed.data.vlanId, parsed.data.hostIds]
-  );
-
-  await auditHost(pool, req, 'HOST_BULK_ASSIGN_VLAN', null, {
-    count: rowCount,
-    vlanId: parsed.data.vlanId,
-    hostIds: parsed.data.hostIds,
-    previousVlanIds: Object.fromEntries(changing.map((h: any) => [h.id, h.vlan_id ?? null]))
-  });
+  let rowCount: number | null = 0;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Non-admins: a tag rule on vlan_id / vlan_tag must not move the hosts into or out of a credential-scoped tag.
+    const ruleGuard = isAdmin(req) ? null : await ruleTagScopeGuard(client, { hostIds: parsed.data.hostIds });
+    ({ rowCount } = await client.query(
+      `UPDATE hosts SET vlan_id = $1, updated_at = now() WHERE id = ANY($2::uuid[])`,
+      [parsed.data.vlanId, parsed.data.hostIds]
+    ));
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(blocked);
+    }
+    await auditHost(client, req, 'HOST_BULK_ASSIGN_VLAN', null, {
+      count: rowCount,
+      vlanId: parsed.data.vlanId,
+      hostIds: parsed.data.hostIds,
+      previousVlanIds: Object.fromEntries(changing.map((h: any) => [h.id, h.vlan_id ?? null]))
+    });
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
   if (rowCount) reevaluateAllTags('bulk VLAN assignment');
 
   res.json({ ok: true, updated: rowCount });
@@ -866,6 +940,8 @@ hostsRouter.post('/bulk/assign-tag', requireRole('operator', 'admin'), async (re
   let added = 0;
   try {
     await client.query('BEGIN');
+    // Non-admins: a tag rule on has_tag must not turn this (unscoped) tag into a credential-scoped one.
+    const ruleGuard = isAdmin(req) ? null : await ruleTagScopeGuard(client, { hostIds: parsed.data.hostIds });
     const addedHostIds: string[] = [];
     for (const hostId of parsed.data.hostIds) {
       // Adding a tag by hand that a rule had assigned makes it a manual tag (it stays when the rule stops matching).
@@ -878,6 +954,11 @@ hostsRouter.post('/bulk/assign-tag', requireRole('operator', 'admin'), async (re
         added++;
         addedHostIds.push(hostId);
       }
+    }
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(blocked);
     }
     await auditHost(client, req, 'HOST_BULK_ASSIGN_TAG', null, { count: added, tagId: parsed.data.tagId, hostIds: addedHostIds });
     await client.query('COMMIT');
@@ -1109,6 +1190,16 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
             continue;
           }
         }
+        if (setIp) {
+          const takenBy = await mgmtIpTakenBy(client, mgmtIp!, existingHost?.id ?? null);
+          if (takenBy) {
+            await client.query('RELEASE SAVEPOINT import_row');
+            fail(mgmtIpTakenBody(takenBy).message);
+            continue;
+          }
+        }
+        // Non-admins: the row must not make a tag rule assign / remove a credential-scoped tag.
+        const ruleGuard = adminImport ? null : await ruleTagScopeGuard(client, { hostIds: existingHost ? [existingHost.id] : [] });
         const hostRes = await client.query(
           `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, firewall_backend, vlan_id, enabled)
            VALUES ($1, $2, $3, $4, $5, $6)
@@ -1137,6 +1228,14 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
               [hostId, tagId]
             );
           }
+        }
+
+        const blocked = ruleGuard ? await ruleGuard({ hostIds: [hostId] }) : null;
+        if (blocked) {
+          await client.query('ROLLBACK TO SAVEPOINT import_row');
+          await client.query('RELEASE SAVEPOINT import_row');
+          fail(blocked.message);
+          continue;
         }
 
         await client.query('RELEASE SAVEPOINT import_row');
@@ -1187,12 +1286,30 @@ hostsRouter.post('/bulk/set-enabled', requireRole('operator', 'admin'), async (r
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
-  const { rows } = await pool.query(
-    `UPDATE hosts SET enabled = $1, updated_at = now() WHERE id = ANY($2::uuid[]) RETURNING id`,
-    [parsed.data.enabled, parsed.data.hostIds]
-  );
-
-  await auditHost(pool, req, 'HOST_BULK_SET_ENABLED', null, { count: rows.length, enabled: parsed.data.enabled, hostIds: rows.map((r: any) => r.id) });
+  let rows: any[] = [];
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Non-admins: enabling hosts lets tag rules evaluate them (disabled hosts, e.g. from discovery, are skipped); that
+    // must not assign a tag an SSH credential is scoped to.
+    const ruleGuard = isAdmin(req) ? null : await ruleTagScopeGuard(client, { hostIds: parsed.data.hostIds });
+    ({ rows } = await client.query(
+      `UPDATE hosts SET enabled = $1, updated_at = now() WHERE id = ANY($2::uuid[]) RETURNING id`,
+      [parsed.data.enabled, parsed.data.hostIds]
+    ));
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(blocked);
+    }
+    await auditHost(client, req, 'HOST_BULK_SET_ENABLED', null, { count: rows.length, enabled: parsed.data.enabled, hostIds: rows.map((r: any) => r.id) });
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
   // Disabled hosts are skipped by full tag-rule runs: re-evaluate so their rule tags do not go stale for 5 minutes.
   if (rows.length) reevaluateAllTags('enable/disable');
 
@@ -1206,7 +1323,9 @@ hostsRouter.post('/bulk/set-enabled', requireRole('operator', 'admin'), async (r
 // backend are removed (a scoped backup is taken first, see removeSegmentraPolicy); the configured backend cannot be
 // removed here (use a policy expiry with REMOVE for that).
 const removeBackendRulesSchema = z.object({ backend: z.enum(['nftables', 'iptables', 'firewalld', 'ufw']) });
-hostsRouter.post('/:id/firewall/remove-backend-rules', requireRole('operator', 'admin'), async (req, res) => {
+// Admin only: it takes Segmentra's enforcement off the host, and the only guard (the backend differs from the configured
+// one) is a value operators can change with PUT /hosts/:id.
+hostsRouter.post('/:id/firewall/remove-backend-rules', requireRole('admin'), async (req, res) => {
   const parsed = removeBackendRulesSchema.safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: parsed.error.message });
   const { backend } = parsed.data;

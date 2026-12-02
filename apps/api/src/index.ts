@@ -170,19 +170,23 @@ void callHook(() => import('./services/crypto.js'), 'verifyKekAtStartup').catch(
   console.error('[Secrets] KEK check failed:', e);
 });
 
+const recoveryStep = async (label: string, fn: () => Promise<unknown>) => {
+  try {
+    await fn();
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error(`[Recovery] ${label} failed:`, e);
+  }
+};
+
 /**
  * Restart recovery, run by the primary instance only (at startup, before the HTTP server accepts requests, so a new
- * deployment or a status read cannot race it; or when this process takes over from a dead primary).
+ * deployment or a status read cannot race it; or when this process takes over from a dead primary). Database-only
+ * steps (plus stopping a leftover playbook in the runner); anything that connects to hosts over SSH runs afterwards in
+ * the background (runBackgroundRecovery), so a slow or unreachable host never delays startup.
  */
 async function runPrimaryRecovery(): Promise<void> {
-  const step = async (label: string, fn: () => Promise<unknown>) => {
-    try {
-      await fn();
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error(`[Recovery] ${label} failed:`, e);
-    }
-  };
+  const step = recoveryStep;
   // Decrypted keys / passwords a crashed process left on the bundles volume or in temp dirs.
   await step('secret sweep', async () => {
     const { sweepStaleSecrets } = await import('./routes/deployments.js');
@@ -195,13 +199,6 @@ async function runPrimaryRecovery(): Promise<void> {
     const { recoverInterruptedDeployments } = await import('./routes/deployments.js');
     await recoverInterruptedDeployments();
   });
-  // Expiry actions claimed but never finished (REMOVE/REVERT resumed, outcome + audit + notification recorded).
-  await step('expiry recovery', async () => {
-    const { recoverInterruptedExpiries } = await import('./services/deployment-expiry.js');
-    const n = await recoverInterruptedExpiries();
-    // eslint-disable-next-line no-console
-    if (n > 0) console.log(`[Policy Expiry] Finished ${n} expiry action(s) interrupted by an API restart`);
-  });
   await step('learning-session restore leases', () => callHook(() => import('./services/audit-scheduler.js'), 'clearStaleAuditRestoreLeases'));
   await step('discovery runs', async () => {
     const { failStaleDiscoveryRuns } = await import('./services/discovery.js');
@@ -209,6 +206,24 @@ async function runPrimaryRecovery(): Promise<void> {
     // eslint-disable-next-line no-console
     if (n > 0) console.log(`[Discovery] Marked ${n} interrupted run(s) as FAILED`);
   });
+}
+
+/**
+ * Recovery that talks to hosts over SSH, started in the background once the server listens (and on takeover): expiry
+ * actions claimed but never finished (REMOVE/REVERT resumed host by host, outcome + audit + notification recorded).
+ * recoverInterruptedExpiries holds the expiry job's re-entrancy guard, so the 1-minute expiry tick does not run alongside.
+ */
+function runBackgroundRecovery(): void {
+  void (async () => {
+    // The first expiry tick runs a minute after startPrimaryTasks(), long after this import resolved and the recovery took
+    // the guard; a tick that is already running is waited for (see recoverInterruptedExpiries).
+    const { recoverInterruptedExpiries } = await import('./services/deployment-expiry.js');
+    await recoveryStep('expiry recovery', async () => {
+      const n = await recoverInterruptedExpiries();
+      // eslint-disable-next-line no-console
+      if (n > 0) console.log(`[Policy Expiry] Finished ${n} expiry action(s) interrupted by an API restart`);
+    });
+  })();
 }
 
 /** Interval jobs of the primary instance (stopped when this process loses the primary lock or shuts down). */
@@ -404,6 +419,7 @@ async function main(): Promise<void> {
     onAcquired: async () => {
       if (!listening || shuttingDown) return;
       await runPrimaryRecovery();
+      runBackgroundRecovery();
       startPrimaryTasks();
     },
     onLost: stopPrimaryTasks
@@ -427,7 +443,10 @@ async function main(): Promise<void> {
   listening = true;
   // eslint-disable-next-line no-console
   console.log(`Segmentra API listening on ${hosts.map((h) => (h ? (h.includes(':') ? `[${h}]` : h) : '*')).join(', ')}:${env.PORT}`);
-  if (primary) startPrimaryTasks();
+  if (primary) {
+    runBackgroundRecovery();
+    startPrimaryTasks();
+  }
 }
 
 void main().catch((e) => {

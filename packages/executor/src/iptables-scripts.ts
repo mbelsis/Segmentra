@@ -18,6 +18,15 @@
 import { shq } from './ssh-options.js';
 import { PERSIST_COMMON_SH } from './persist-scripts.js';
 
+/**
+ * Shell condition (no root needed): true when the host has an IPv6 address on an interface other than loopback
+ * (/proc/net/if_inet6 lists one line per address, the interface name last). False when IPv6 is disabled in the kernel
+ * (no such file) or on every interface. Same text in infra/ansible-runner/playbooks/apply-firewall.yml.
+ */
+export const HOST_HAS_IPV6_SH = `awk '$6 != "lo" { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null`;
+/** Error of an iptables host without ip6tables-restore that has IPv6 (the deployment fails instead of leaving it open). */
+export const IP6TABLES_RESTORE_MISSING_MSG = 'ip6tables-restore not found: IPv6 would stay unfiltered';
+
 /** Root-owned copies of the last pre-chain-design ("legacy") policy files, used to identify legacy rules. */
 export const LEGACY_POLICY_FILE = '/etc/segmentra.legacy.policy';
 export const LEGACY_POLICY_FILE6 = '/etc/segmentra.legacy.policy6';
@@ -32,7 +41,7 @@ export const LEGACY_POLICY_FILE6 = '/etc/segmentra.legacy.policy6';
  *   sh -c "$SCRIPT" segmentra-iptables persist|unpersist|check <iptables|ip6tables>
  *
  * apply:       one `iptables-restore --noflush` transaction fills SEGMENTRA-IN/OUT
- *              and inserts the INPUT/OUTPUT jumps at position 1 if missing; when the
+ *              and inserts the INPUT/OUTPUT jumps at position 1 if missing or not first; when the
  *              fragment declares SEGMENTRA-FWD it is filled in the same transaction and
  *              the FORWARD jump inserted at position 1; otherwise an existing FORWARD jump
  *              and SEGMENTRA-FWD chain are removed (forwarding no longer filtered).
@@ -106,6 +115,13 @@ trap 'rm -rf "$tmpd"' EXIT
 had_jump=0
 if $ipt -C INPUT -j $IN 2>/dev/null; then had_jump=1; fi
 
+# jump_first <chain> <target>: the plain jump <chain> -> <target> is the FIRST rule of <chain> (-S prints the policy of a
+# built-in chain, or -N for a user chain, on its first line). Other tools (Docker, fail2ban, admins) insert at the top
+# of INPUT/OUTPUT/FORWARD too, so "present" is not enough: a rule above our jump would decide before Segmentra.
+jump_first() {
+  [ "$($ipt -S $1 2>/dev/null | sed -n 2p)" = "-A $1 -j $2" ]
+}
+
 dedupe_jumps() {
   for pair in INPUT:$IN OUTPUT:$OUT FORWARD:$FWD $DU:$FWD; do
     ch=\${pair%%:*}; tg=\${pair#*:}
@@ -135,7 +151,8 @@ drop_fwd() {
 ensure_du_jump() {
   if [ "$1" = 1 ]; then
     if ! $ipt -S $DU >/dev/null 2>&1; then $ipt -N $DU || return 1; fi
-    if ! $ipt -C $DU -j $FWD 2>/dev/null; then $ipt -I $DU 1 -j $FWD || return 1; fi
+    # Inserted at position 1 when missing or not first; dedupe_jumps then removes the lower copy (no window without it).
+    if ! jump_first $DU $FWD; then $ipt -I $DU 1 -j $FWD || return 1; fi
   elif $ipt -S $DU >/dev/null 2>&1; then
     while $ipt -C $DU -j $FWD 2>/dev/null; do $ipt -D $DU -j $FWD || return 1; done
   fi
@@ -154,9 +171,12 @@ apply_chains() {
   if [ "$want_fwd" = 1 ] && grep -q 'segmentra:published_default' "$pol"; then want_du=1; fi
   {
     sed '/^COMMIT[[:space:]]*$/d' "$pol"
-    if ! $ipt -C INPUT -j $IN 2>/dev/null; then echo "-I INPUT 1 -j $IN"; fi
-    if ! $ipt -C OUTPUT -j $OUT 2>/dev/null; then echo "-I OUTPUT 1 -j $OUT"; fi
-    if [ "$want_fwd" = 1 ] && ! $ipt -C FORWARD -j $FWD 2>/dev/null; then echo "-I FORWARD 1 -j $FWD"; fi
+    # A jump that is missing OR no longer the first rule (another tool inserted above it) is (re-)inserted at
+    # position 1 in the same transaction; dedupe_jumps below then deletes the old, lower copy. The chain is never
+    # without the jump.
+    if ! jump_first INPUT $IN; then echo "-I INPUT 1 -j $IN"; fi
+    if ! jump_first OUTPUT $OUT; then echo "-I OUTPUT 1 -j $OUT"; fi
+    if [ "$want_fwd" = 1 ] && ! jump_first FORWARD $FWD; then echo "-I FORWARD 1 -j $FWD"; fi
     echo COMMIT
   } > "$tmpd/apply"
   # Chains are filled and the jumps inserted in ONE atomic transaction.
@@ -394,9 +414,10 @@ restore_scoped() {
     {
       echo '*filter'
       cat "$tmpd/frag"
-      if [ "$ji" = 1 ] && ! $ipt -C INPUT -j $IN 2>/dev/null; then echo "-I INPUT 1 -j $IN"; fi
-      if [ "$jo" = 1 ] && ! $ipt -C OUTPUT -j $OUT 2>/dev/null; then echo "-I OUTPUT 1 -j $OUT"; fi
-      if [ "$jf" = 1 ] && ! $ipt -C FORWARD -j $FWD 2>/dev/null; then echo "-I FORWARD 1 -j $FWD"; fi
+      # Missing or not first: (re-)inserted at position 1, dedupe_jumps removes the lower copy (see apply_chains).
+      if [ "$ji" = 1 ] && ! jump_first INPUT $IN; then echo "-I INPUT 1 -j $IN"; fi
+      if [ "$jo" = 1 ] && ! jump_first OUTPUT $OUT; then echo "-I OUTPUT 1 -j $OUT"; fi
+      if [ "$jf" = 1 ] && ! jump_first FORWARD $FWD; then echo "-I FORWARD 1 -j $FWD"; fi
       echo COMMIT
     } > "$tmpd/apply"
     if ! $restore --noflush < "$tmpd/apply"; then echo "segmentra-iptables: $restore failed; nothing was changed" >&2; exit 4; fi

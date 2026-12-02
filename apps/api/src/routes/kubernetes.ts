@@ -111,6 +111,18 @@ function checkCredentials(authType: string, credentials: string, caCert?: string
   return null;
 }
 
+/** Scheme, lower-case host, explicit port and path without trailing slash, for comparing API server URLs. */
+export function normalizeClusterUrl(raw: string): string {
+  const v = raw.trim();
+  try {
+    const u = new URL(v);
+    const port = u.port || (u.protocol === 'https:' ? '443' : u.protocol === 'http:' ? '80' : '');
+    return `${u.protocol}//${u.hostname.toLowerCase().replace(/\.$/, '')}:${port}${u.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return v.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
 function checkServerUrl(url: string): { error: string; message: string } | null {
   try {
     validateClusterUrl(url);
@@ -224,6 +236,25 @@ kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => 
   if (hasCreds && authType !== 'kubeconfig' && (apiServerUrl ?? c.api_server_url)) {
     const urlProblem = checkServerUrl(apiServerUrl ?? c.api_server_url);
     if (urlProblem) return res.status(400).json(urlProblem);
+  }
+
+  // Stored credentials never follow a new destination: a bearer token (token / service_account) or the cloud login
+  // (eks / gke / aks, which mints a fresh token for whatever URL is stored) is sent to api_server_url. Changing that
+  // URL, or turning TLS verification off, needs the credentials in the same request (like integrations'
+  // secrets_required_for_new_destination). kubeconfig clusters cannot change the URL without a new kubeconfig
+  // (above), and turning TLS verification off would send its token / client certificate unverified too.
+  if (c.credentials_secret_id && b.credentials === undefined) {
+    const urlChanged = authType !== 'kubeconfig' && apiServerUrl !== undefined && apiServerUrl.trim() !== ''
+      && normalizeClusterUrl(apiServerUrl) !== normalizeClusterUrl(String(c.api_server_url ?? ''));
+    const tlsTurnedOff = b.tlsSkipVerify === true && !c.tls_skip_verify;
+    if (urlChanged || tlsTurnedOff) {
+      return res.status(400).json({
+        error: 'credentials_required_for_new_destination',
+        message: urlChanged
+          ? `The API server URL changed (${c.api_server_url} -> ${apiServerUrl!.trim()}): send the credentials again in the same request. Stored credentials are never sent to a new destination.`
+          : 'Turning TLS verification off sends the stored credentials to an unverified server: send the credentials again in the same request.',
+      });
+    }
   }
 
   // Replace / remove the encrypted secrets (updated in place so references stay valid).
@@ -658,6 +689,49 @@ export function normalizeNetworkPolicySpec(spec: any): any {
   return out;
 }
 
+// ---- Second gate for cluster-wide impact (operator vs admin) --------------------------------------------------------
+// Operators generate and apply Segmentra-managed policies into ordinary namespaces. Admin only: the system namespaces
+// (kube-system, kube-public, kube-node-lease, plus SEGMENTRA_K8S_PROTECTED_NAMESPACES, comma-separated), a
+// namespace-wide deny-all (allowDenyAll, or applying a manifest without ingress rules), and overwriting a same-named
+// NetworkPolicy that Segmentra does not manage.
+export const DEFAULT_PROTECTED_NAMESPACES = ['kube-system', 'kube-public', 'kube-node-lease'] as const;
+
+export function protectedNamespaces(raw = process.env.SEGMENTRA_K8S_PROTECTED_NAMESPACES): Set<string> {
+  const extra = String(raw ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return new Set<string>([...DEFAULT_PROTECTED_NAMESPACES, ...extra]);
+}
+
+const isAdmin = (req: any) => Array.isArray(req.auth?.roles) && req.auth.roles.includes('admin');
+
+function protectedNamespaceRefusal(req: any, namespace: string): { error: string; message: string } | null {
+  if (isAdmin(req) || !protectedNamespaces().has(String(namespace).toLowerCase())) return null;
+  return {
+    error: 'protected_namespace_requires_admin',
+    message: `Namespace ${namespace} is a protected system namespace; only an admin can generate or apply NetworkPolicies there.`,
+  };
+}
+
+/**
+ * A same-named live NetworkPolicy that Segmentra does not manage: refused (409) without overwrite, and with overwrite
+ * only an admin may replace it (403). null = go ahead.
+ */
+export function overwriteRefusal(existing: any, overwrite: boolean, req: any, namespace: string, name: string): { status: number; body: { error: string; message: string } } | null {
+  if (!existing || isManagedBySegmentra(existing)) return null;
+  if (!overwrite) {
+    return { status: 409, body: {
+      error: 'not_managed_by_segmentra',
+      message: `NetworkPolicy ${namespace}/${name} already exists and was not created by Segmentra; refusing to overwrite it. Remove it, pick another name, or apply with overwrite (admin only).`,
+    } };
+  }
+  if (!isAdmin(req)) {
+    return { status: 403, body: {
+      error: 'overwrite_requires_admin',
+      message: `NetworkPolicy ${namespace}/${name} was not created by Segmentra; only an admin can overwrite it.`,
+    } };
+  }
+  return null;
+}
+
 // Deploy policy to cluster
 kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'admin'), async (req, res) => {
   const bodySchema = z.object({
@@ -671,6 +745,11 @@ kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'ad
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
+  const nsRefusal = protectedNamespaceRefusal(req, b.namespace);
+  if (nsRefusal) return res.status(403).json(nsRefusal);
+  if (b.allowDenyAll && !isAdmin(req)) {
+    return res.status(403).json({ error: 'deny_all_requires_admin', message: 'allowDenyAll generates a namespace-wide deny-all policy; only an admin can request it.' });
+  }
 
   const clusterRes = await pool.query(`SELECT id, cni FROM k8s_clusters WHERE id = $1`, [req.params.id]);
   if (!clusterRes.rows[0]) return res.status(404).json({ error: 'not_found' });
@@ -904,6 +983,15 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
   if (!cluster.enabled) return res.status(409).json({ error: 'cluster_disabled', message: 'This cluster is disabled' });
   const first = await loadPolicyRow(req.params.id, req.params.npId);
   if (!first) return res.status(404).json({ error: 'policy_not_found' });
+  const nsRefusal = protectedNamespaceRefusal(req, first.row.namespace);
+  if (nsRefusal) return res.status(403).json(nsRefusal);
+  {
+    const m = typeof first.row.manifest === 'string' ? JSON.parse(first.row.manifest) : first.row.manifest;
+    const ingress = m?.spec?.ingress;
+    if ((!Array.isArray(ingress) || ingress.length === 0) && !isAdmin(req)) {
+      return res.status(403).json({ error: 'deny_all_requires_admin', message: 'This manifest has no ingress rules: it denies all inbound traffic to every pod in the namespace. Only an admin can apply it.' });
+    }
+  }
 
   // One apply or remove of this namespace/name at a time (G-08): a remove of an older record that read the live
   // object before this apply replaced it could otherwise delete the freshly applied policy.
@@ -965,12 +1053,8 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
     try {
       conn = await connect(cluster, req.auth!.username);
       existing = await getNetworkPolicy(conn, row.namespace, row.policy_name);
-      if (existing && !isManagedBySegmentra(existing) && !overwrite) {
-        return res.status(409).json({
-          error: 'not_managed_by_segmentra',
-          message: `NetworkPolicy ${row.namespace}/${row.policy_name} already exists and was not created by Segmentra; refusing to overwrite it. Remove it, pick another name, or apply with overwrite.`,
-        });
-      }
+      const refusal = overwriteRefusal(existing, overwrite, req, row.namespace, row.policy_name);
+      if (refusal) return res.status(refusal.status).json(refusal.body);
       await applyNetworkPolicy(conn, manifest, { dryRun });
       if (dryRun) return res.json({ ok: true, dryRun: true, replaces: !!existing, message: existing ? 'Valid; would update the existing policy' : 'Valid; would create the policy' });
       return await markApplied(existing, false);

@@ -9,6 +9,9 @@ import {
   evaluateRule,
   previewCriteria,
   removeRuleAssignedTags,
+  ruleTagScopeGuard,
+  TAG_RULE_FIELDS,
+  TAG_RULE_OPERATORS,
   validateCriteria,
 } from '../../services/tag-rule-engine.js';
 import { CREDENTIAL_SCOPE_CHANGE_FORBIDDEN, credentialScopedIds } from '../../services/ssh-credentials.js';
@@ -65,8 +68,8 @@ tagRulesRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admin'
 
 const criteriaSchema = z.object({
   conditions: z.array(z.object({
-    field: z.enum(['hostname', 'mgmt_ip', 'vlan_id', 'vlan_tag', 'os_family', 'environment', 'firewall_backend', 'tag']),
-    operator: z.enum(['equals', 'not_equals', 'matches', 'contains', 'in_cidr', 'has_tag']),
+    field: z.enum(TAG_RULE_FIELDS),
+    operator: z.enum(TAG_RULE_OPERATORS),
     value: z.string().max(500),
   })).max(50),
   logic: z.enum(['AND', 'OR']).default('AND'),
@@ -119,17 +122,34 @@ tagRulesRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   const userRes = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [req.auth!.username]);
   const userId = userRes.rows[0]?.id ?? null;
 
-  const { rows } = await pool.query(
-    `INSERT INTO tag_rules (name, description, tag_id, enabled, priority, criteria, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-    [b.name, b.description ?? null, b.tagId, b.enabled, b.priority, JSON.stringify(b.criteria), userId]
-  );
-
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ($1, 'TAG_RULE_CREATE', 'tag_rule', $2, $3)`,
-    [userId, rows[0].id, JSON.stringify({ name: b.name, tagId: b.tagId })]
-  );
+  let rows: any[];
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Non-admins: the tag this rule assigns may feed another rule (has_tag) that assigns a credential-scoped tag.
+    const ruleGuard = isAdmin(req) || !b.enabled ? null : await ruleTagScopeGuard(client);
+    ({ rows } = await client.query(
+      `INSERT INTO tag_rules (name, description, tag_id, enabled, priority, criteria, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [b.name, b.description ?? null, b.tagId, b.enabled, b.priority, JSON.stringify(b.criteria), userId]
+    ));
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(blocked);
+    }
+    await client.query(
+      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, 'TAG_RULE_CREATE', 'tag_rule', $2, $3)`,
+      [userId, rows[0].id, JSON.stringify({ name: b.name, tagId: b.tagId })]
+    );
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 
   // Apply the new rule right away (same as updates) instead of waiting for the 5-minute job.
   const reevaluationError = b.enabled ? await reconcileNow('rule create') : null;
@@ -164,6 +184,8 @@ tagRulesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =>
       await client.query('ROLLBACK');
       return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
     }
+    // Non-admins: no chained rule (has_tag) may start or stop assigning a credential-scoped tag because of this edit.
+    const ruleGuard = isAdmin(req) ? null : await ruleTagScopeGuard(client);
 
     const { rows } = await client.query(
       `UPDATE tag_rules
@@ -195,6 +217,11 @@ tagRulesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =>
     if (tagChanged || disabled || b.criteria) {
       removedTags = await removeRuleAssignedTags(req.params.id, client);
     }
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(blocked);
+    }
 
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
@@ -219,12 +246,14 @@ tagRulesRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res)
   let removedTags = 0;
   try {
     await client.query('BEGIN');
+    let ruleGuard: Awaited<ReturnType<typeof ruleTagScopeGuard>> | null = null;
     if (!isAdmin(req)) {
       const { rows: target } = await client.query(`SELECT tag_id FROM tag_rules WHERE id = $1 FOR UPDATE`, [req.params.id]);
       if (target[0] && (await credentialScopedIds('TAG', [target[0].tag_id], client)).size > 0) {
         await client.query('ROLLBACK');
         return res.status(403).json(CREDENTIAL_SCOPE_CHANGE_FORBIDDEN);
       }
+      ruleGuard = await ruleTagScopeGuard(client);
     }
     // Remove auto-assigned tags from this rule first (FK is ON DELETE SET NULL, which would
     // otherwise orphan them as un-owned "rule" tags).
@@ -233,6 +262,11 @@ tagRulesRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res)
     if (!rowCount) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
+    }
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) {
+      await client.query('ROLLBACK');
+      return res.status(403).json(blocked);
     }
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)

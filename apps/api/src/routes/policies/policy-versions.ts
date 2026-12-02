@@ -9,6 +9,7 @@ import { isPolicyVersionHighRisk } from '../../services/high-risk.js';
 import { RULE_ORDER_SQL, lockPolicySetNextVersionNumber, recordPolicyVersionEditor, versionContentHash } from '../../lib/policy-editors.js';
 import { unresolvedRuleReferences } from '../../lib/rule-references.js';
 import { auditRequest } from '../../services/audit.js';
+import { pendingRevertsToVersion } from '../../services/deployment-expiry.js';
 import { notifyPolicyVersionEvent } from '../../services/notifications.js';
 import {
   interfaceNamesSchema,
@@ -662,6 +663,20 @@ policyVersionsRouter.delete('/policy-versions/:versionId', requireRole('operator
 
 // Archive a policy version (APPROVED, DEPLOYED, or PENDING_APPROVAL)
 policyVersionsRouter.post('/policy-versions/:versionId/archive', requireRole('operator', 'admin'), async (req, res) => {
+  // A temporary deployment with expiry action REVERT would put this version back on some hosts when it expires; an
+  // archived version cannot be deployed, so the revert would be skipped and the expired policy would stay.
+  const cur = await pool.query(`SELECT status FROM policy_versions WHERE id = $1`, [req.params.versionId]);
+  if (cur.rows[0] && ['APPROVED', 'DEPLOYED'].includes(cur.rows[0].status)) {
+    const pending = await pendingRevertsToVersion(req.params.versionId);
+    if (pending.length > 0) {
+      const list = pending.map((d) => `${d.id} (expires ${new Date(d.expires_at).toISOString()})`).join(', ');
+      return res.status(409).json({
+        error: 'version_needed_for_revert',
+        message: `This version cannot be archived: when deployment ${list} expires, its REVERT action puts this version back on some of its hosts. Archive it after that expiry, or change the plan for that deployment first.`,
+        deploymentIds: pending.map((d) => d.id)
+      });
+    }
+  }
   // The prior status comes from the row locked in the CTE (RETURNING alone would only ever say ARCHIVED).
   const { rows } = await pool.query(
     `WITH prev AS (SELECT id, status FROM policy_versions WHERE id = $1 FOR UPDATE)

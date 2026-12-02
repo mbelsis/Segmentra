@@ -387,6 +387,7 @@ export function DeploymentDetailPage() {
               REVERT_STARTED: 'Revert started',
               NO_PREVIOUS_VERSION: 'No previous version to revert to',
               REVERT_NOT_DEPLOYABLE: 'Previous version not deployable',
+              REVERT_VERSION_CHANGED: 'Previous version changed since its approval',
               REVERT_NOT_STARTED: 'Revert created but not started',
               NO_HOSTS: 'No hosts to act on',
               ERROR: 'Automatic action failed',
@@ -398,15 +399,27 @@ export function DeploymentDetailPage() {
                   <strong>{resultLabels[o.result] ?? o.result}</strong>
                   {o.processedAt && <span style={{ color: '#78644e' }}> — {new Date(o.processedAt).toLocaleString()}</span>}
                   {o.message && <div style={{ marginTop: 4, color: '#5c4633' }}>{o.message}</div>}
-                  {o.revertDeploymentId && (
-                    <div style={{ marginTop: 4 }}>
-                      Revert deployment:{' '}
-                      <a href={`/deployment/${o.revertDeploymentId}`} onClick={(e) => { e.preventDefault(); navigate(`/deployment/${o.revertDeploymentId}`); }}>
-                        <code>{String(o.revertDeploymentId).slice(0, 8)}</code>
-                      </a>
-                      {o.revertToVersionNumber != null && <span> (v{o.revertToVersionNumber})</span>}
-                    </div>
-                  )}
+                  {(() => {
+                    // One revert deployment per previous version: hosts can go back to different versions.
+                    const ids: string[] = Array.isArray(o.revertDeploymentIds) && o.revertDeploymentIds.length > 0
+                      ? o.revertDeploymentIds.map(String)
+                      : o.revertDeploymentId ? [String(o.revertDeploymentId)] : [];
+                    if (ids.length === 0) return null;
+                    return (
+                      <div style={{ marginTop: 4 }}>
+                        {ids.length > 1 ? 'Revert deployments:' : 'Revert deployment:'}{' '}
+                        {ids.map((id, i) => (
+                          <span key={id}>
+                            {i > 0 && ', '}
+                            <a href={`/deployment/${id}`} onClick={(e) => { e.preventDefault(); navigate(`/deployment/${id}`); }}>
+                              <code>{id.slice(0, 8)}</code>
+                            </a>
+                          </span>
+                        ))}
+                        {ids.length === 1 && o.revertToVersionNumber != null && <span> (v{o.revertToVersionNumber})</span>}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             );

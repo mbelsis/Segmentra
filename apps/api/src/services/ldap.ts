@@ -18,6 +18,10 @@ type LdapSettingsRow = {
   group_filter: string | null;
 };
 
+/** TCP/TLS connect timeout and per-operation timeout of the directory connection. */
+export const LDAP_CONNECT_TIMEOUT_MS = 10_000;
+export const LDAP_OPERATION_TIMEOUT_MS = 15_000;
+
 /** Escape special characters for LDAP filter injection prevention */
 function escapeLdapFilter(value: string): string {
   return value
@@ -94,7 +98,8 @@ export async function ldapLogin(params: { username: string; password: string }) 
     console.warn('[LDAP] Connection is neither LDAPS nor StartTLS: bind passwords are sent in cleartext.');
   }
 
-  const client = new Client({ url: s.url, tlsOptions: isLdaps ? tlsOptions : undefined });
+  // Bounded: an unreachable or hanging directory must not hold the login request (and its throttling slot) forever.
+  const client = new Client({ url: s.url, tlsOptions: isLdaps ? tlsOptions : undefined, connectTimeout: LDAP_CONNECT_TIMEOUT_MS, timeout: LDAP_OPERATION_TIMEOUT_MS });
   try {
     if (!isLdaps && s.start_tls) {
       await client.startTLS(tlsOptions);

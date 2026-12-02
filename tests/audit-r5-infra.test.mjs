@@ -244,13 +244,21 @@ test('seed + demo loader against a throw-away PostgreSQL', { skip: noDocker, tim
     assert.match(r.stdout, /Initial admin bootstrap skipped/);
     assert.equal(psql(name, `SELECT count(*) FROM users WHERE username='admin'`).stdout.trim(), '0');
 
+    // demo SQL piped in by hand (skipping the loader's checks): the demo users exist but cannot log in
+    const activeDemoUsers = `SELECT count(*) FROM users WHERE id::text LIKE 'aaaaaaaa-0000-4000-8000-%' AND is_active`;
+    assert.equal(psql(name, read('packages/db/demo/demo-data.sql')).status, 0);
+    assert.equal(psql(name, `SELECT count(*) FROM users WHERE id::text LIKE 'aaaaaaaa-0000-4000-8000-%'`).stdout.trim(), '3');
+    assert.equal(psql(name, activeDemoUsers).stdout.trim(), '0');
+
     // demo loader: the DB has a non-demo user -> refused without --force, loaded with it
     r = node('packages/db/scripts/load-demo.js', { NODE_ENV: 'development' });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /looks like a real installation/);
     r = node('packages/db/scripts/load-demo.js', { NODE_ENV: 'development' }, ['--force']);
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /Demo data loaded/);
+    assert.match(r.stdout, /Demo data (loaded|was already present)/);
+    // only the loader enables the demo users
+    assert.equal(psql(name, activeDemoUsers).stdout.trim(), '3');
     r = node('packages/db/scripts/load-demo.js', { NODE_ENV: 'development' }, ['--remove']);
     assert.equal(r.status, 0, r.stderr);
   } finally {

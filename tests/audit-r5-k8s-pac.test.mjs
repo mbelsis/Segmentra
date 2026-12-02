@@ -56,7 +56,7 @@ async function generate(rules, body = {}) {
     return { rows: [] };
   }, async (seen) => {
     const res = mockRes();
-    await handler({ params: { id: CLUSTER }, body: { policyVersionId: PV, namespace: 'apps', policyName: 'segmentra-main', ...body }, auth: { username: 'op' } }, res);
+    await handler({ params: { id: CLUSTER }, body: { policyVersionId: PV, namespace: 'apps', policyName: 'segmentra-main', ...body }, auth: { username: 'op', roles: body.allowDenyAll ? ['admin'] : ['operator'] } }, res); // round 7: allowDenyAll is admin only
     const insert = seen.find((q) => /INSERT INTO k8s_network_policies/.test(q.sql));
     return { res, manifest: insert ? JSON.parse(insert.params[4]) : null };
   });

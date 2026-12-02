@@ -272,7 +272,7 @@ async function main() {
     check('the webhook says so', hooks.length === 1 && hooks[0].data.result === 'NO_PREVIOUS_VERSION');
   }
 
-  section('5. REVERT when the previous version was archived');
+  section('5. The version a pending REVERT puts back cannot be archived');
   {
     const ps = await policySet(['a']);
     const v1 = await version(ps, PORT_V1);
@@ -280,11 +280,15 @@ async function main() {
     await deploy(v1, ['a']);
     await sleep(1100);
     const dep = await deployAndExpire(v2, ['a'], 'REVERT');
-    await api('POST', `/policy-versions/${v1.id}/archive`, { token: op, body: {} });
+    const archive = await raw('POST', `/policy-versions/${v1.id}/archive`, { token: op, body: {} });
+    check('archiving v1 is refused with 409 version_needed_for_revert, naming the deployment',
+      archive.status === 409 && archive.json?.error === 'version_needed_for_revert' && (archive.json?.deploymentIds ?? []).includes(dep.id),
+      `${archive.status} ${archive.text.slice(0, 200)}`);
     const d = await waitExpired(dep.id);
-    check('the outcome is REVERT_NOT_DEPLOYABLE: an archived version is never redeployed', outcomeOf(d).result === 'REVERT_NOT_DEPLOYABLE', JSON.stringify(outcomeOf(d)).slice(0, 200));
-    check('the expired policy stays enforced', traffic('a') === OPEN_V2, traffic('a'));
-    check('no revert deployment was created', !outcomeOf(d).revertDeploymentId);
+    const o = outcomeOf(d);
+    check('the outcome is REVERT_STARTED: v1 was kept, so the revert can put it back', o.result === 'REVERT_STARTED', JSON.stringify(o).slice(0, 200));
+    const rev = await finished(o.revertDeploymentId);
+    check('v1 is back on a: real traffic', rev.status === 'SUCCEEDED' && traffic('a') === OPEN_V1, `${rev.status} ${traffic('a')}`);
   }
 
   section('6. REMOVE when one host cannot be reached');

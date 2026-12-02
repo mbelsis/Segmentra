@@ -28,7 +28,7 @@ function explainReadiness(result: any): { items: Item[]; raw: string[] } {
     } else if (/nf_tables kernel module not loaded/.test(w)) {
       items.push({ level: 'info', title: 'nf_tables module not loaded yet', text: 'Usually harmless: the module is loaded the first time nftables is used.' });
     } else if (/ip6tables-restore is not available/.test(w)) {
-      items.push({ level: 'warn', title: 'No IPv6 rules', text: 'ip6tables-restore is not installed, so IPv6 rules will not be applied on this server.' });
+      items.push({ level: 'warn', title: 'No IPv6 rules', text: 'ip6tables-restore is not installed. This server has no IPv6 address, so only IPv4 rules are applied. (On a server with IPv6 addresses this blocks the deployment, because IPv6 would stay unfiltered.)' });
     } else if (/systemd-run nor nohup/.test(w)) {
       items.push({ level: 'warn', title: 'No automatic lockout protection', text: 'Neither systemd-run nor nohup is available, so Segmentra cannot schedule the automatic revert that restores access if a deployment locks it out.' });
     } else {

@@ -15,6 +15,8 @@ import {
   scopedRestoreSnippet
 } from './firewall-backup.js';
 import {
+  HOST_HAS_IPV6_SH,
+  IP6TABLES_RESTORE_MISSING_MSG,
   LEGACY_POLICY_FILE,
   LEGACY_POLICY_FILE6,
   preserveLegacyPolicyScript,
@@ -169,20 +171,27 @@ function buildRestoreScript(backend: 'nft' | 'iptables' | 'firewalld' | 'ufw', p
 
 type BackupPaths = { backupFile: string; backupFile6: string };
 
+/** Exit status of iptablesApplyScript when ip6tables-restore is missing on a host with IPv6. */
+export const IP6TABLES_MISSING_EXIT = 6;
+
 /**
  * Root shell script applying /etc/segmentra.policy (+ /etc/segmentra.policy6) with the chain-scoped
  * iptables design. Uses the host script copy installed in step 3 (keeps the command short enough
- * to be wrapped in a remote `timeout`, see remoteTimeoutWrap).
+ * to be wrapped in a remote `timeout`, see remoteTimeoutWrap). Without ip6tables-restore the IPv6 part
+ * cannot be enforced: on a host with IPv6 that fails the apply (exit IP6TABLES_MISSING_EXIT, the caller rolls
+ * back the IPv4 part), on a host without IPv6 it is only a warning.
  */
-function iptablesApplyScript(): string {
+export function iptablesApplyScript(): string {
   const ipt = (args: string[]) => `/bin/sh ${shq(HOST_IPTABLES_SCRIPT)} ${args.map((a) => shq(a)).join(' ')}`;
   return [
     'set -e',
+    'PATH="$PATH:/usr/sbin:/sbin"; export PATH',
     ipt(['apply', 'iptables', '/etc/segmentra.policy', LEGACY_POLICY_FILE]),
     'if [ -f /etc/segmentra.policy6 ]; then',
     '  if command -v ip6tables-restore >/dev/null 2>&1; then',
     `    ${ipt(['apply', 'ip6tables', '/etc/segmentra.policy6', LEGACY_POLICY_FILE6])}`,
-    '  else echo "warning: ip6tables-restore not found; IPv6 rules not applied" >&2; fi',
+    `  elif ${HOST_HAS_IPV6_SH}; then echo ${shq(`Error: ${IP6TABLES_RESTORE_MISSING_MSG}`)} >&2; exit ${IP6TABLES_MISSING_EXIT}`,
+    '  else echo "warning: ip6tables-restore not found; the host has no IPv6 address, IPv6 rules not applied" >&2; fi',
     'fi'
   ].join('\n');
 }
@@ -236,35 +245,68 @@ export function remoteTimeoutWrap(script: string, seconds: number): string {
 
 const ACTIVE_SERVICE_STATES = 'active|activating|deactivating|reloading|refreshing';
 
+/** Exit status of revertCancelScript when the revert is neither scheduled nor fired and no cancel of ours ran (lost). */
+export const REVERT_CANCEL_GONE_EXIT = 10;
+
+/** Marker the cancel writes BEFORE it stops the timer / watchdog, so a retry can tell "already cancelled" from "lost". */
+export function revertCancelledFile(marker: string): string {
+  return `${marker}.cancelled`;
+}
+
 /**
- * Root script cancelling the scheduled revert (`token` = "systemd:<unit>" or "pid:<n>").
- * Exit 0 = cancelled before it fired; 9 = it already fired or is firing (marker present, the
- * transient .service is active, or the watchdog is gone); anything else = cancel failed.
+ * Root script cancelling the scheduled revert (`token` = "systemd:<unit>" or "pid:<n>"). Idempotent: running it
+ * again after an earlier run whose result was lost (SSH session dropped) gives the same answer.
+ * Exit 0 = cancelled before it fired (now, or by an earlier run: the cancelled marker exists and the revert is
+ * neither scheduled nor fired); 9 = it already fired or is firing (the revert's own marker is present, or the
+ * transient .service is active); 10 (REVERT_CANCEL_GONE_EXIT, watchdog only) = the watchdog is gone without having fired
+ * and no cancel of ours ran (e.g. lost in a reboot); anything else = cancel failed.
  * A running restore is never stopped half-way (that could leave a partial ruleset); the caller
  * waits for it to finish instead (see awaitRevertSettled).
  */
 export function revertCancelScript(token: string, marker: string): string {
+  const m = shq(marker);
+  const cancelled = shq(revertCancelledFile(marker));
   if (token.startsWith('systemd:')) {
     const unit = token.slice('systemd:'.length);
+    const svc = shq(`${unit}.service`);
+    const tmr = shq(`${unit}.timer`);
     return [
-      `if [ -e ${shq(marker)} ]; then exit 9; fi`,
+      `if [ -e ${m} ]; then exit 9; fi`,
+      // An earlier cancel got as far as stopping the timer (its result may have been lost with the SSH session):
+      // timer gone, no revert marker, nothing running = cancelled.
+      `if [ -e ${cancelled} ]; then`,
+      `  case "$(systemctl is-active ${svc} 2>/dev/null)" in ${ACTIVE_SERVICE_STATES}) exit 9 ;; esac`,
+      `  if ! systemctl is-active --quiet ${tmr} 2>/dev/null; then`,
+      `    if [ -e ${m} ]; then exit 9; fi`,
+      `    systemctl reset-failed ${tmr} ${svc} >/dev/null 2>&1`,
+      `    rm -f ${shq(revertScriptFile(marker))}; exit 0`,
+      '  fi',
+      'fi',
+      `touch ${cancelled} || exit 1`,
       // A failed stop (unit already elapsed and unloaded) is only fatal when the revert did not run.
-      `if ! systemctl stop ${shq(`${unit}.timer`)}; then if [ -e ${shq(marker)} ]; then exit 9; fi; exit 1; fi`,
+      `if ! systemctl stop ${tmr}; then if [ -e ${m} ]; then exit 9; fi; exit 1; fi`,
       // Stopping the timer does not stop a .service the timer already started.
-      `case "$(systemctl is-active ${shq(`${unit}.service`)} 2>/dev/null)" in ${ACTIVE_SERVICE_STATES}) exit 9 ;; esac`,
-      `if [ -e ${shq(marker)} ]; then exit 9; fi`,
-      `systemctl reset-failed ${shq(`${unit}.timer`)} ${shq(`${unit}.service`)} >/dev/null 2>&1`,
+      `case "$(systemctl is-active ${svc} 2>/dev/null)" in ${ACTIVE_SERVICE_STATES}) exit 9 ;; esac`,
+      `if [ -e ${m} ]; then exit 9; fi`,
+      `systemctl reset-failed ${tmr} ${svc} >/dev/null 2>&1`,
       `rm -f ${shq(revertScriptFile(marker))}`,
       'exit 0'
     ].join('\n');
   }
   return [
     `pid=${token.slice(4)}`,
-    `if [ -e ${shq(marker)} ] || ! kill -0 "$pid" 2>/dev/null; then exit 9; fi`,
+    `if [ -e ${m} ]; then exit 9; fi`,
+    'if ! kill -0 "$pid" 2>/dev/null; then',
+    // The watchdog is gone and the revert's marker is absent: it never fired. Cancelled by an earlier run of this
+    // script (marker written before the kill), or lost (reboot) - then nothing protects the host any more.
+    `  if [ -e ${cancelled} ]; then rm -f ${shq(revertScriptFile(marker))}; exit 0; fi`,
+    `  exit ${REVERT_CANCEL_GONE_EXIT}`,
+    'fi',
+    `touch ${cancelled} || exit 1`,
     'kill "$pid" 2>/dev/null',
     'sleep 1',
     'if kill -0 "$pid" 2>/dev/null; then exit 1; fi',
-    `if [ -e ${shq(marker)} ]; then exit 9; fi`,
+    `if [ -e ${m} ]; then exit 9; fi`,
     `rm -f ${shq(revertScriptFile(marker))}`,
     'exit 0'
   ].join('\n');
@@ -429,6 +471,24 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
       return fail(1, `Error: ${requiredTool} is not installed on the host, but the policy targets ${host.backend}`);
     }
 
+    // Step 2a: iptables + IPv6 policy without ip6tables-restore: the IPv6 part cannot be enforced. On a host with IPv6
+    // that would leave IPv6 unfiltered while the deployment reports success, so refuse before anything changes.
+    const hasV6 = ext === 'iptables' && !!host.ip6PolicyFilePath && fs.existsSync(host.ip6PolicyFilePath);
+    if (hasV6) {
+      const v6 = await run(
+        `PATH="$PATH:/usr/sbin:/sbin"; if command -v ip6tables-restore >/dev/null 2>&1; then echo present; elif ${HOST_HAS_IPV6_SH}; then echo missing; else echo no-ipv6; fi`
+      );
+      const v6State = v6.stdout.trim().split('\n').pop()?.trim();
+      if (v6.exitCode !== 0 || !v6State) {
+        add(v6);
+        return fail(v6.exitCode, 'Error: could not check for ip6tables-restore');
+      }
+      if (v6State === 'missing') {
+        return fail(1, `Error: ${IP6TABLES_RESTORE_MISSING_MSG} (the host has IPv6 addresses; install ip6tables, or disable IPv6 on the host); nothing was changed`);
+      }
+      if (v6State === 'no-ipv6') stdout += 'Warning: ip6tables-restore not found; the host has no IPv6 address, IPv6 rules are not applied\n';
+    }
+
     // Step 2b: Refuse while another backend's Segmentra rules are still active (the inventory backend was changed):
     // the old default-deny would stay enforced next to the new policy. Nothing on the host has changed yet.
     if (ext === 'nft' || ext === 'iptables') {
@@ -480,7 +540,6 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     add(scpResult);
     if (scpResult.exitCode !== 0) return fail(scpResult.exitCode, 'Error: policy upload failed', { backupPath });
 
-    const hasV6 = ext === 'iptables' && !!host.ip6PolicyFilePath && fs.existsSync(host.ip6PolicyFilePath);
     if (hasV6) {
       const scp6 = await scpUpload(host, host.ip6PolicyFilePath!, remoteUpload6, opts);
       add(scp6);
@@ -580,7 +639,9 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
         outcome = `immediate rollback FAILED; ${describeRevertState(revertState, backupPath)}`;
       }
       const rbPersist = parsePersistenceOutput(rb.stdout);
-      return fail(applyResult.exitCode, `Firewall apply failed${applyResult.exitCode === 124 ? ' (timed out)' : ''}; ${outcome}`, {
+      const why = applyResult.exitCode === 124 ? ' (timed out)'
+        : ext === 'iptables' && applyResult.exitCode === IP6TABLES_MISSING_EXIT ? ` (${IP6TABLES_RESTORE_MISSING_MSG})` : '';
+      return fail(applyResult.exitCode, `Firewall apply failed${why}; ${outcome}`, {
         backupPath,
         // Only when the previous state is known to be back: restored right away, or by the revert that finished.
         rolledBack: rb.exitCode === 0 || revertState === 'done',
@@ -613,8 +674,10 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     }
 
     // Step 9: Cancel the revert (verifying it has not fired yet)
+    // Retried when the result is unclear (e.g. the SSH session dropped): the cancel script is idempotent, a retry after a
+    // cancel that went through but whose answer was lost reports 0 again (see revertCancelScript).
     let cancelResult = await sudo(cancelScript);
-    for (let attempt = 2; attempt <= 3 && cancelResult.exitCode !== 0 && cancelResult.exitCode !== 9; attempt++) {
+    for (let attempt = 2; attempt <= 3 && ![0, 9, REVERT_CANCEL_GONE_EXIT].includes(cancelResult.exitCode); attempt++) {
       stderr += `Cancel attempt ${attempt - 1} failed: ${cancelResult.stderr.trim()}\n`;
       await new Promise((r) => setTimeout(r, 1000));
       cancelResult = await sudo(cancelScript);
@@ -622,15 +685,20 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     add(cancelResult);
     if (cancelResult.exitCode === 9) {
       const state = await settleRevert();
+      // Only claim that the revert fired when its own state says so.
       const msg9 = state === 'done' ? revertFiredMsg
         : state === 'failed' ? `The automatic revert already fired and the deployment is NOT active; ${describeRevertState(state, backupPath)}`
-        : `${revertFiredMsg}; ${describeRevertState(state, backupPath)}`;
+        : `The automatic revert could not be cancelled because it started firing; ${describeRevertState(state, backupPath)}`;
       return fail(9, msg9, { backupPath, rolledBack: state === 'done' });
     }
     if (cancelResult.exitCode !== 0) {
-      stderr += `Could not cancel the automatic revert (${token}); waiting for it to restore ${backupPath}\n`;
+      const lost = cancelResult.exitCode === REVERT_CANCEL_GONE_EXIT;
+      if (!lost) stderr += `Could not cancel the automatic revert (${token}); waiting for it to restore ${backupPath}\n`;
       const state = await settleRevert();
-      return fail(cancelResult.exitCode, `Could not cancel the automatic revert (${token}); ${describeRevertState(state, backupPath)}`, {
+      const msg = lost
+        ? `The automatic revert (${token}) was lost before it could be cancelled (it never fired, e.g. the host rebooted); ${describeRevertState(state, backupPath)}; the new policy may be active but is not persisted - check the host and deploy again`
+        : `Could not cancel the automatic revert (${token}); ${describeRevertState(state, backupPath)}`;
+      return fail(cancelResult.exitCode, msg, {
         backupPath,
         rolledBack: state === 'done'
       });

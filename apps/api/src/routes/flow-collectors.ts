@@ -7,14 +7,35 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 export const flowCollectorsRouter = Router();
 flowCollectorsRouter.use(requireAuth);
 
+/**
+ * The free-form `config` of a collector may hold credentials or internal endpoints: only admins (who can edit it)
+ * see the values. Other roles get the keys with every value replaced by "********" (nested objects keep their keys).
+ */
+export function maskCollectorConfig(config: unknown): unknown {
+  if (Array.isArray(config)) return config.map(maskCollectorConfig);
+  if (config && typeof config === 'object') {
+    return Object.fromEntries(Object.entries(config as Record<string, unknown>).map(([k, v]) => [k, maskCollectorConfig(v)]));
+  }
+  return config === null || config === undefined ? config : '********';
+}
+
+function collectorForRole(row: any, req: any): any {
+  if (!row || (Array.isArray(req.auth?.roles) && req.auth.roles.includes('admin'))) return row;
+  let config = row.config;
+  if (typeof config === 'string') {
+    try { config = JSON.parse(config); } catch { config = {}; }
+  }
+  return { ...row, config: maskCollectorConfig(config ?? {}) };
+}
+
 // List flow collectors
-flowCollectorsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
+flowCollectorsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
   const { rows } = await pool.query(
     `SELECT fc.*,
        (SELECT COUNT(*)::int FROM iot_observed_flows iof WHERE iof.collector_id = fc.id) as flow_count
      FROM flow_collectors fc ORDER BY fc.name ASC`
   );
-  res.json({ collectors: rows });
+  res.json({ collectors: rows.map((r) => collectorForRole(r, req)) });
 });
 
 // Get single collector
@@ -27,7 +48,7 @@ flowCollectorsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', '
     [req.params.id]
   );
 
-  res.json({ collector: rows[0], recentFlows });
+  res.json({ collector: collectorForRole(rows[0], req), recentFlows });
 });
 
 const collectorSchema = z.object({

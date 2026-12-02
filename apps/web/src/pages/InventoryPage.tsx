@@ -145,6 +145,12 @@ export function InventoryPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterEnabled]);
 
+  // A bulk selection only ever covers hosts on screen: changing the search, a filter, the page or the
+  // page size clears it, so a bulk delete/disable/VLAN change never hits hosts the user can't see.
+  useEffect(() => {
+    setSelectedHostIds(new Set());
+  }, [currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterEnabled]);
+
   async function loadData() {
     try {
       const [tagsRes, vlansRes] = await Promise.all([
@@ -379,8 +385,15 @@ export function InventoryPage() {
       const hostsRes = await api.hosts(params);
       // Ignore out-of-order responses from superseded requests
       if (requestId !== hostsRequestId.current) return;
-      setHosts(hostsRes.hosts || []);
+      const loaded: any[] = hostsRes.hosts || [];
+      setHosts(loaded);
       setPagination(hostsRes.pagination || null);
+      // Drop selected hosts that are no longer listed (deleted, or edited out of the current filter).
+      const loadedIds = new Set(loaded.map((h) => h.id));
+      setSelectedHostIds((prev) => {
+        const kept = [...prev].filter((id) => loadedIds.has(id));
+        return kept.length === prev.size ? prev : new Set(kept);
+      });
     } catch (e: any) {
       if (requestId !== hostsRequestId.current) return;
       setError(String(e?.message ?? e));
@@ -424,7 +437,17 @@ export function InventoryPage() {
       if (editingHost) {
         // Only send changed fields. Explicit null clears a nullable field; omitted keeps it.
         const orig = editingHostOriginal || {};
-        const payload: any = { tagIds: hostTagIds };
+        const payload: any = {};
+        // tagIds replaces the host's whole set of MANUAL tags (rule-assigned tags are left alone by the
+        // API), so send it only when the user changed the manual tags. Otherwise a tag added elsewhere
+        // since this list was loaded would be removed by an unrelated edit.
+        const origTags: Array<{ id: string; source?: string }> = orig.tags || [];
+        const origRuleTagIds = new Set(origTags.filter((t) => t.source === 'rule').map((t) => String(t.id)));
+        const origManualTagIds = new Set(origTags.filter((t) => t.source !== 'rule').map((t) => String(t.id)));
+        const newManualTagIds = new Set(hostTagIds.filter((id) => !origRuleTagIds.has(id)));
+        const manualTagsChanged =
+          newManualTagIds.size !== origManualTagIds.size || [...newManualTagIds].some((id) => !origManualTagIds.has(id));
+        if (manualTagsChanged) payload.tagIds = [...newManualTagIds];
         if (hostname.trim() !== (orig.hostname ?? '')) payload.hostname = hostname.trim();
         const newIp = mgmtIp.trim();
         if (newIp !== (orig.mgmt_ip ?? '')) payload.mgmtIp = newIp === '' ? null : newIp;
@@ -517,9 +540,18 @@ export function InventoryPage() {
     }
   }
 
+  /** Hostnames of the selected hosts for a confirmation dialog: the first 10, then "and N more". */
+  function selectedHostList(): string {
+    const names = hosts.filter((h) => selectedHostIds.has(h.id)).map((h) => String(h.hostname));
+    const missing = selectedHostIds.size - names.length;
+    const shown = names.slice(0, 10).map((n) => `  - ${n}`);
+    const more = names.length - shown.length + Math.max(0, missing);
+    return shown.join('\n') + (more > 0 ? `\n  ... and ${more} more` : '');
+  }
+
   async function handleBulkDelete() {
     if (selectedHostIds.size === 0) return;
-    if (!confirm(`Are you sure you want to delete ${selectedHostIds.size} host(s)?`)) return;
+    if (!confirm(`Delete ${selectedHostIds.size} host(s)?\n\n${selectedHostList()}`)) return;
     try {
       await api.bulkDeleteHosts(Array.from(selectedHostIds));
       setSelectedHostIds(new Set());
@@ -531,6 +563,9 @@ export function InventoryPage() {
 
   async function handleBulkAssignVlan() {
     if (selectedHostIds.size === 0) return;
+    const vlan = vlans.find((v) => v.id === bulkVlanId);
+    const what = vlan ? `Assign VLAN ${vlan.name} (VLAN ${vlan.vlan_tag}) to` : 'Remove the VLAN from';
+    if (!confirm(`${what} ${selectedHostIds.size} host(s)?\n\n${selectedHostList()}`)) return;
     try {
       await api.bulkAssignVlan(Array.from(selectedHostIds), bulkVlanId || null);
       setBulkVlanId('');
@@ -555,6 +590,7 @@ export function InventoryPage() {
 
   async function handleBulkSetEnabled(enabled: boolean) {
     if (selectedHostIds.size === 0) return;
+    if (!enabled && !confirm(`Disable ${selectedHostIds.size} host(s)?\n\n${selectedHostList()}`)) return;
     try {
       await api.bulkSetEnabled(Array.from(selectedHostIds), enabled);
       setSelectedHostIds(new Set());

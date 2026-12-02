@@ -272,7 +272,7 @@ npm run db:demo                 # load the sample dataset
 npm run db:demo -- --remove     # delete it again
 ```
 
-It uses the local development database, including the password from `.env` if there is one. What the dataset contains and when the loader refuses to run is in [Demo data](demo-data.md).
+It uses the local development database, including the password from `.env` if there is one. Only load it through `npm run db:demo`: the loader is what enables the demo users (the SQL file alone creates them disabled). What the dataset contains and when the loader refuses to run is in [Demo data](demo-data.md).
 
 ### Step 9 (Optional): Start Ansible Runner
 
@@ -396,14 +396,9 @@ Open **http://localhost** (port 80) and log in as `admin` with the `SEGMENTRA_AD
 
 The nginx container proxies `/api/*` requests to the backend automatically.
 
-### Step 4 (Optional): Import Demo Data
+### Demo data
 
-```bash
-docker compose exec -T segmentra-db psql -U segmentra -d segmentra < packages/db/demo/demo-data.sql
-docker compose exec -T segmentra-db psql -U segmentra -d segmentra < packages/db/demo/demo-remove.sql   # to remove it
-```
-
-The dataset includes demo users with a well-known password, so only load it into an installation you use for evaluation. See [Demo data](demo-data.md).
+Do not load the demo dataset into a production installation. It is for development and evaluation installs only and is loaded with `npm run db:demo` (see the development steps above and [Demo data](demo-data.md)); that loader refuses `NODE_ENV=production`, a database that is not on localhost and a database that already has real users or hosts. To evaluate Segmentra with sample data, use a development install (`./install.sh --development`).
 
 ### Building the Docker Images
 
@@ -528,6 +523,9 @@ docker compose up -d        # production: the API re-runs migrations + seed on s
 | `SEGMENTRA_DB_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_NAME` | No | — | Docker only: the entrypoint builds a URL-encoded `DATABASE_URL` from them when `DATABASE_URL` is unset (set by `docker-compose.yml`) |
 | `HOST` | No | loopback outside production | Listen address of the API. Default: `127.0.0.1` and `::1` outside production; all interfaces with `NODE_ENV=production` or inside a container |
 | `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` | No | `60` | Session lifetime of LDAP users (5–720); local users keep 12 hours |
+| `SEGMENTRA_LOGIN_USER_MAX_FAILURES` | No | `50` | Login attempts allowed per username across all client addresses in a sliding 15 minutes (10–100000), against guessing spread over many addresses. The stricter backoff after 5 failures applies per username **and** address, so nobody elsewhere can lock a user out |
+| `SEGMENTRA_SIEM_CATCHUP_MINUTES` | No | `1440` | How far back (minutes, 5–43200) the SIEM catch-up sweep sends events that were not forwarded yet. Older unsent events are reported once as a `SIEM_FORWARDING_GAP` audit event |
+| `SEGMENTRA_K8S_PROTECTED_NAMESPACES` | No | (empty) | Comma-separated Kubernetes namespaces that, like `kube-system`, `kube-public` and `kube-node-lease`, only admins may generate or apply NetworkPolicies into |
 | `SEGMENTRA_DB_POOL_MAX` | No | `20` | Maximum connections of the API's query pool |
 | `SEGMENTRA_DB_CONNECTION_TIMEOUT_MS` | No | `30000` | How long a request waits for a pool connection |
 | `SEGMENTRA_HOST_LOCK_TIMEOUT_MS` | No | `1800000` | How long an operation waits for a host that another deployment or session holds |

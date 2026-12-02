@@ -304,11 +304,13 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
   await api('POST', `/k8s/workloads/${wlNoLabels.id}/map-tag`, { token: op, body: { tagId: tagEmpty.id } });
 
   async function generateAndApply(versionId, namespace, policyName, extra = {}) {
-    const r = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: op, expect: 201, body: { policyVersionId: versionId, namespace, policyName, ...extra } });
+    // Round 7: a namespace-wide deny-all (allowDenyAll, or applying a manifest without ingress rules) is admin only.
+    const who = extra.allowDenyAll ? admin : op;
+    const r = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: who, expect: 201, body: { policyVersionId: versionId, namespace, policyName, ...extra } });
     const dir = mkdtempSync(join(tmpdir(), 'segmentra-k8s-'));
     const file = join(dir, `${policyName}.json`);
     writeFileSync(file, JSON.stringify(r.networkPolicy.manifest, null, 2));
-    const ap = await api('POST', `/k8s/clusters/${cluster.id}/network-policies/${r.networkPolicy.id}/apply`, { token: op, body: {} });
+    const ap = await api('POST', `/k8s/clusters/${cluster.id}/network-policies/${r.networkPolicy.id}/apply`, { token: who, body: {} });
     check(`API apply ${namespace}/${policyName}`, ap.ok === true && ap.networkPolicy.status === 'APPLIED');
     return { ...r, file };
   }
@@ -445,8 +447,8 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
 
   // A same-named policy that was not created by Segmentra must never be overwritten or deleted by default.
   await run('kubectl', ['--context', ctx, 'apply', '-f', '-'], { input: `apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata: { name: handmade, namespace: ${NS} }\nspec:\n  podSelector: { matchLabels: { app: nothing } }\n  policyTypes: [Ingress]\n` });
-  const hm = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: op, expect: 201, body: { policyVersionId: vNone.id, namespace: NS, policyName: 'handmade', allowDenyAll: true } });
-  const hmApply = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${hm.networkPolicy.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
+  const hm = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: admin, expect: 201, body: { policyVersionId: vNone.id, namespace: NS, policyName: 'handmade', allowDenyAll: true } });
+  const hmApply = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${hm.networkPolicy.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: '{}' });
   check('refuses to overwrite a policy not created by Segmentra (409)', hmApply.status === 409);
   const hmRemove = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${hm.networkPolicy.id}/remove`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
   check('refuses to delete a policy not created by Segmentra (409)', hmRemove.status === 409);
@@ -455,18 +457,18 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
   await kubectl('delete', 'networkpolicy', 'handmade', '-n', NS);
 
   // RBAC: a read-only token can check but cannot apply; the row records the failure.
-  const roRow = (await api('POST', `/k8s/clusters/${roCluster.id}/deploy-policy`, { token: op, expect: 201, body: { policyVersionId: vNone.id, namespace: NS_NONE, policyName: 'ro-test', allowDenyAll: true } })).networkPolicy;
-  const roApply = await fetch(`${apiBase}/k8s/clusters/${roCluster.id}/network-policies/${roRow.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
+  const roRow = (await api('POST', `/k8s/clusters/${roCluster.id}/deploy-policy`, { token: admin, expect: 201, body: { policyVersionId: vNone.id, namespace: NS_NONE, policyName: 'ro-test', allowDenyAll: true } })).networkPolicy;
+  const roApply = await fetch(`${apiBase}/k8s/clusters/${roCluster.id}/network-policies/${roRow.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: '{}' });
   const roBody = await roApply.json();
   check('read-only service account cannot apply (forbidden is reported)', roApply.status === 502 && /forbidden|403/i.test(roBody.message ?? ''), roBody.message?.slice(0, 80));
   const roList = (await api('GET', `/k8s/clusters/${roCluster.id}/network-policies`, { token: op })).networkPolicies;
   check('failed apply is recorded on the policy (FAILED + error)', roList[0]?.status === 'FAILED' && !!roList[0]?.last_error);
-  const missingNs = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: op, expect: 201, body: { policyVersionId: vNone.id, namespace: 'does-not-exist', policyName: 'x', allowDenyAll: true } });
-  const mnsApply = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${missingNs.networkPolicy.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
+  const missingNs = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: admin, expect: 201, body: { policyVersionId: vNone.id, namespace: 'does-not-exist', policyName: 'x', allowDenyAll: true } });
+  const mnsApply = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${missingNs.networkPolicy.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: '{}' });
   check('applying into a missing namespace gives a clear 404', mnsApply.status === 404 && /namespace/i.test((await mnsApply.json()).message ?? ''));
   const noCreds = await api('POST', '/k8s/clusters', { token: admin, body: { name: `nocreds-${suffix}`, apiServerUrl: serverUrl } });
-  const ncRow = (await api('POST', `/k8s/clusters/${noCreds.cluster.id}/deploy-policy`, { token: op, expect: 201, body: { policyVersionId: vNone.id, namespace: NS, policyName: 'nc', allowDenyAll: true } })).networkPolicy;
-  const ncApply = await fetch(`${apiBase}/k8s/clusters/${noCreds.cluster.id}/network-policies/${ncRow.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
+  const ncRow = (await api('POST', `/k8s/clusters/${noCreds.cluster.id}/deploy-policy`, { token: admin, expect: 201, body: { policyVersionId: vNone.id, namespace: NS, policyName: 'nc', allowDenyAll: true } })).networkPolicy;
+  const ncApply = await fetch(`${apiBase}/k8s/clusters/${noCreds.cluster.id}/network-policies/${ncRow.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: '{}' });
   check('cluster without stored credentials cannot be applied to (409)', ncApply.status === 409);
 
   console.log('\nRemove through the API => open again:');

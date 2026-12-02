@@ -38,7 +38,8 @@ import {
   validateRuleSemantics,
 } from '../lib/rule-validation.js';
 import { isPolicyVersionHighRisk } from './high-risk.js';
-import { isAllAddressesCidr, isUsableHostAddress, isValidCidr, normalizeIotAddress } from './ip-utils.js';
+import { IOT_ADDRESS_TOO_BROAD_MESSAGE, isAllAddressesCidr, isIotAddressTooBroad, isUsableHostAddress, isValidCidr, normalizeIotAddress, parseCidr } from './ip-utils.js';
+import { TAG_RULE_FIELDS, TAG_RULE_OPERATORS, validateCriteria, type TagRuleCriteria } from './tag-rule-engine.js';
 
 export const BACKUP_API_VERSION = 'segmentra.io/v1';
 export const BACKUP_KIND = 'Backup';
@@ -290,6 +291,7 @@ export function validateBackupContent(doc: BackupDocument): BackupProblem[] {
     if (vlanTags.has(v.vlanTag)) out.push({ path: `${base}.vlanTag`, message: `VLAN ${v.vlanTag} appears more than once` });
     vlanTags.add(v.vlanTag);
     if (v.subnet && !(v.subnet.includes('/') && isValidCidr(v.subnet))) out.push({ path: `${base}.subnet`, message: 'subnet must be a CIDR like 10.0.10.0/24' });
+    else if (v.subnet && isAllAddressesCidr(v.subnet)) out.push({ path: `${base}.subnet`, message: 'subnet cannot be 0.0.0.0/0 or ::/0 (every address)' });
   });
   d.tags.forEach((t, i) => {
     if (!t.name.trim()) out.push({ path: `data.tags.${i}.name`, message: 'tag name must not be blank' });
@@ -314,11 +316,33 @@ export function validateBackupContent(doc: BackupDocument): BackupProblem[] {
     if (h.interfaces.filter((x) => x.isPrimary).length > 1) out.push({ path: `${base}.interfaces`, message: 'a host can have only one primary interface' });
   });
   for (const n of lowerDupes(d.hosts.map((h) => h.hostname))) out.push({ path: 'data.hosts', message: `hostname "${n}" appears more than once (compared case-insensitively)` });
+  // One machine, one inventory entry: two hosts with the same management address would overwrite each other's rules.
+  const byAddress = new Map<string, string[]>();
+  for (const h of d.hosts) {
+    const p = h.mgmtIp ? parseCidr(h.mgmtIp) : null;
+    if (!p) continue;
+    const key = `${p.family}:${p.network}`;
+    byAddress.set(key, [...(byAddress.get(key) ?? []), h.hostname]);
+  }
+  for (const names of byAddress.values()) {
+    if (names.length > 1) out.push({ path: 'data.hosts', message: `hosts ${names.map((n) => `"${n}"`).join(', ')} have the same management IP` });
+  }
+  d.tagRules.forEach((r, i) => {
+    const base = `data.tagRules.${i}.criteria`;
+    r.criteria.conditions.forEach((c, j) => {
+      if (!(TAG_RULE_FIELDS as readonly string[]).includes(c.field)) out.push({ path: `${base}.conditions.${j}.field`, message: `must be one of ${TAG_RULE_FIELDS.join(', ')}` });
+      if (!(TAG_RULE_OPERATORS as readonly string[]).includes(c.operator)) out.push({ path: `${base}.conditions.${j}.operator`, message: `must be one of ${TAG_RULE_OPERATORS.join(', ')}` });
+      if (c.value.length > 500) out.push({ path: `${base}.conditions.${j}.value`, message: 'must be at most 500 characters' });
+    });
+    if (r.criteria.conditions.length > 50) out.push({ path: `${base}.conditions`, message: 'at most 50 conditions per rule' });
+    // The same checks as POST /api/tag-rules (regex safety, in_cidr values).
+    for (const message of validateCriteria(r.criteria as TagRuleCriteria)) out.push({ path: base, message });
+  });
   d.iotAssets.forEach((a, i) => {
     if (!a.ipAddress) return;
     const norm = normalizeIotAddress(a.ipAddress);
     if (!norm) out.push({ path: `data.iotAssets.${i}.ipAddress`, message: 'ipAddress must be an IP address or CIDR' });
-    else if (isAllAddressesCidr(norm)) out.push({ path: `data.iotAssets.${i}.ipAddress`, message: 'ipAddress must not cover every address (/0)' });
+    else if (isIotAddressTooBroad(norm)) out.push({ path: `data.iotAssets.${i}.ipAddress`, message: `ipAddress ${IOT_ADDRESS_TOO_BROAD_MESSAGE}` });
   });
   d.policyTemplates.forEach((t, i) => {
     zodProblems(strictScopeSchema.safeParse(t.interfaceScope), `data.policyTemplates.${i}.interfaceScope`, out);
@@ -895,6 +919,17 @@ export async function importBackup(
         count(counts, 'hosts', 'skipped');
         continue;
       }
+      if (h.mgmtIp) {
+        const { rows: taken } = await client.query(
+          `SELECT hostname FROM hosts WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) LIMIT 1`,
+          [h.mgmtIp]
+        );
+        if (taken[0]) {
+          throw new BackupImportConflictError(
+            `${where}: management IP ${h.mgmtIp} is already used by host "${taken[0].hostname}" (mgmt_ip_taken); each machine can appear only once in the inventory`
+          );
+        }
+      }
       const { rows } = await client.query(
         `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, environment, os_family, firewall_backend, vlan_id, enabled,
                             swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, docker_published_ports)
@@ -1120,9 +1155,11 @@ export async function importBackup(
           await client.query(`UPDATE policy_versions SET is_high_risk = $2 WHERE id = $1`, [versionId, highRisk]);
           if (highRisk) warnings.push(`${vWhere}: classified as high risk from its rules`);
         }
-        // The importer brought this content in: for separation of duties they count as an editor of versions
-        // that can still be submitted and approved.
-        if (imp.status === 'DRAFT' || imp.status === 'REJECTED') await recordPolicyVersionEditor(client, versionId, opts.actorUserId);
+        // The importer brought this content in: for separation of duties they count as an editor of every version that
+        // can still be submitted or approved, including the ones imported as PENDING_APPROVAL (they may not approve them).
+        if (imp.status === 'DRAFT' || imp.status === 'REJECTED' || imp.status === 'PENDING_APPROVAL') {
+          await recordPolicyVersionEditor(client, versionId, opts.actorUserId);
+        }
         counts.policyRules ??= { created: 0, skipped: 0 };
         counts.policyRules.created += inserted;
         counts.policyRules.skipped += v.rules.length - inserted;

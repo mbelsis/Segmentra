@@ -77,7 +77,6 @@ COPY --from=build /app/packages/executor/dist packages/executor/dist
 COPY --from=build /app/apps/api/dist apps/api/dist
 COPY packages/db/migrations packages/db/migrations
 COPY packages/db/scripts packages/db/scripts
-COPY demo-data demo-data
 COPY infra/app/docker-entrypoint.sh /usr/local/bin/segmentra-entrypoint
 
 # Run as the unprivileged "node" user (uid/gid 1000). The bundles mount point and the
