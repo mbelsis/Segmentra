@@ -99,23 +99,25 @@ async function hostnameTaken(db: Queryable, hostname: string, exceptId: string |
 const HOSTNAME_EXISTS = { error: 'hostname_exists', message: 'A host with this hostname already exists (hostnames are compared ignoring case).' } as const;
 
 /**
- * Another host that already uses this management address (compared as addresses, so 10.0.0.5 and 10.0.0.5/32 or two
- * spellings of one IPv6 address are the same). Two rows for one machine would take separate host locks and overwrite
- * each other's rulesets. Returns its hostname, or null.
+ * Another host with the same SSH target: management address and SSH port (addresses compared as addresses, so
+ * 10.0.0.5 and 10.0.0.5/32 or two spellings of one IPv6 address are the same). Two rows for one machine would take
+ * separate host locks and overwrite each other's rulesets. The same address with different SSH ports is allowed:
+ * machines behind one NAT gateway or bastion reached through port forwards. Returns its hostname, or null.
  */
-export async function mgmtIpTakenBy(db: Queryable, mgmtIp: string, exceptHostId: string | null): Promise<string | null> {
+export async function mgmtIpTakenBy(db: Queryable, mgmtIp: string, sshPort: number, exceptHostId: string | null): Promise<string | null> {
   const { rows } = await db.query(
     `SELECT hostname FROM hosts
-      WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) AND ($2::uuid IS NULL OR id <> $2::uuid)
+      WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) AND ssh_port = $2
+        AND ($3::uuid IS NULL OR id <> $3::uuid)
       ORDER BY hostname LIMIT 1`,
-    [mgmtIp, exceptHostId]
+    [mgmtIp, sshPort, exceptHostId]
   );
   return rows[0]?.hostname ?? null;
 }
 export function mgmtIpTakenBody(hostname: string) {
   return {
     error: 'mgmt_ip_taken',
-    message: `Host "${hostname}" already uses this management IP. Each machine must appear only once in the inventory (two entries would overwrite each other's rules).`,
+    message: `Host "${hostname}" already uses this management IP and SSH port. Each machine must appear only once in the inventory (two entries would overwrite each other's rules); machines behind one address need different SSH ports.`,
     hostname
   };
 }
@@ -379,7 +381,7 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
       return res.status(409).json(HOSTNAME_EXISTS);
     }
     if (b.mgmtIp) {
-      const takenBy = await mgmtIpTakenBy(client, b.mgmtIp, null);
+      const takenBy = await mgmtIpTakenBy(client, b.mgmtIp, b.sshPort ?? DEFAULT_SSH_PORT, null);
       if (takenBy) {
         await client.query('ROLLBACK');
         return res.status(409).json(mgmtIpTakenBody(takenBy));
@@ -617,8 +619,11 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json(HOSTNAME_EXISTS);
     }
-    if (newMgmtIp !== null) {
-      const takenBy = await mgmtIpTakenBy(client, newMgmtIp, req.params.id);
+    // The SSH target after this update: a new address, a new port, or both (checked when either changes).
+    const targetIp = clearMgmtIp ? null : (newMgmtIp ?? before?.mgmt_ip ?? null);
+    const targetPort = b.sshPort ?? Number(before?.ssh_port ?? DEFAULT_SSH_PORT);
+    if (targetIp !== null && (newMgmtIp !== null || b.sshPort !== undefined)) {
+      const takenBy = await mgmtIpTakenBy(client, targetIp, targetPort, req.params.id);
       if (takenBy) {
         await client.query('ROLLBACK');
         return res.status(409).json(mgmtIpTakenBody(takenBy));
@@ -1146,7 +1151,7 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
       await client.query('SAVEPOINT import_row');
       try {
         const existingRes = await client.query(
-          `SELECT id, hostname, vlan_id FROM hosts WHERE lower(hostname) = lower($1) FOR UPDATE`,
+          `SELECT id, hostname, vlan_id, host(mgmt_ip) AS mgmt_ip, ssh_port FROM hosts WHERE lower(hostname) = lower($1) FOR UPDATE`,
           [hostname]
         );
         const existingHost = existingRes.rows.find((h: any) => h.hostname === hostname) ?? null;
@@ -1191,8 +1196,11 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
             continue;
           }
         }
-        if (setIp) {
-          const takenBy = await mgmtIpTakenBy(client, mgmtIp!, existingHost?.id ?? null);
+        // The row's SSH target after the import (unset columns keep the existing host's value).
+        const targetIp = setIp ? mgmtIp : (existingHost?.mgmt_ip ?? null);
+        const targetPort = setPort || !existingHost ? sshPort : Number(existingHost.ssh_port ?? DEFAULT_SSH_PORT);
+        if ((setIp || setPort) && targetIp) {
+          const takenBy = await mgmtIpTakenBy(client, targetIp, targetPort, existingHost?.id ?? null);
           if (takenBy) {
             await client.query('RELEASE SAVEPOINT import_row');
             fail(mgmtIpTakenBody(takenBy).message);

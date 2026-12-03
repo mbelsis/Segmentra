@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
+import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
 
 const apiBase = process.env.SEGMENTRA_API ?? 'http://localhost:8080/api';
 const adminUser = process.env.SEGMENTRA_ADMIN_USER ?? 'admin';
@@ -53,6 +54,8 @@ async function main() {
   const viewer = await ensureUser(admin, 'pac-viewer', 'viewer');
 
   const tag = (await api('POST', '/tags', { token: op, body: { name: `pac-web-${suffix}` } })).tag;
+  await releaseTestMgmtIp({ apiBase, token: admin, ip: '192.0.2.11', sshPort: 22, prefix: 'pac-h1' });
+  await releaseTestMgmtIp({ apiBase, token: admin, ip: '192.0.2.12', sshPort: 22, prefix: 'pac-h2' });
   const h1 = (await api('POST', '/hosts', { token: admin, /* SSH target is admin-only */ body: { hostname: `pac-h1-${suffix}`, mgmtIp: '192.0.2.11', enabled: true } })).host;
   const h2 = (await api('POST', '/hosts', { token: admin, /* SSH target is admin-only */ body: { hostname: `pac-h2-${suffix}`, mgmtIp: '192.0.2.12', enabled: true } })).host;
   const name = `pac-policy-${suffix}`;
@@ -157,9 +160,20 @@ async function main() {
   check('an approver cannot import (403)', (await imp(doc(name), '', appr)).status === 403);
   check('no token is a 401', (await raw('POST', '/policy-sets/import', { body: doc(name) })).status === 401);
   const dupName = `pac-dup-${suffix}`;
-  for (let i = 0; i < 2; i += 1) await api('POST', '/policy-sets', { token: op, body: { name: dupName, scopeType: 'HOST_LIST', hostIds: [h1.id] } });
-  const dup = await imp(doc(dupName));
-  check('two policy sets with the same name make the import refuse (409)', dup.status === 409 && dup.json.error === 'ambiguous_policy_set');
+  await api('POST', '/policy-sets', { token: op, body: { name: dupName, scopeType: 'HOST_LIST', hostIds: [h1.id] } });
+  const sameName = await raw('POST', '/policy-sets', { token: op, body: { name: dupName.toUpperCase(), scopeType: 'HOST_LIST', hostIds: [h1.id] } });
+  check('a second policy set with the same name (any case) is refused (409 policy_set_name_taken)', sameName.status === 409 && sameName.json.error === 'policy_set_name_taken');
+  // Duplicates can only exist in databases from before names were unique (migration 046 then skips its index).
+  // Simulate one in the database when it can be reached and the index allows it; otherwise say why it is skipped.
+  const dbName = (spawnSync('docker', ['ps', '--format', '{{.Names}}'], { encoding: 'utf8' }).stdout.split('\n').find((n) => /segmentra.*db/i.test(n) && !/swarm/.test(n)) ?? '').trim();
+  const legacy = dbName && spawnSync('docker', ['exec', dbName, 'psql', '-U', 'segmentra', '-d', 'segmentra', '-v', 'ON_ERROR_STOP=1', '-tAc',
+    `INSERT INTO policy_sets SELECT (jsonb_populate_record(NULL::policy_sets, to_jsonb(p) || jsonb_build_object('id', gen_random_uuid()))).* FROM policy_sets p WHERE p.name = '${dupName}'`], { encoding: 'utf8' });
+  if (legacy && legacy.status === 0) {
+    const dup = await imp(doc(dupName));
+    check('legacy duplicate names make the import refuse (409 ambiguous_policy_set)', dup.status === 409 && dup.json.error === 'ambiguous_policy_set');
+  } else {
+    console.log(`  SKIP  legacy duplicate names make the import refuse (409)  (${dbName ? 'the unique name index uq_policy_sets_name_ci prevents duplicates' : 'database container not found'})`);
+  }
 
   console.log('\nFORWARD rules and interface scopes round-trip');
   const fwdName = `pac-fwd-${suffix}`;

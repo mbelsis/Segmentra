@@ -8,6 +8,7 @@
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
 
 const apiBase = process.env.SEGMENTRA_API ?? 'http://localhost:8080/api';
 const adminUser = process.env.SEGMENTRA_ADMIN_USER ?? 'admin';
@@ -39,6 +40,7 @@ async function main() {
 
   // ---- fixture: a host with an approved version carrying one rule, and a "successful" deployment of it ----
   const ip = `198.51.100.${1 + (parseInt(suffix.slice(-3), 36) % 250)}`;
+  await releaseTestMgmtIp({ apiBase, token: admin, ip: ip, sshPort: 22, prefix: 'rf-host' });
   const host = (await api('POST', '/hosts', { token: admin, /* SSH target is admin-only */ body: { hostname: `rf-host-${suffix}`, mgmtIp: ip, sshPort: 22, firewallBackend: 'iptables', enabled: true } })).host;
   const ps = (await api('POST', '/policy-sets', { token: op, body: { name: `rf-pol-${suffix}`, scopeType: 'HOST_LIST', hostIds: [host.id] } })).policySet;
   const v = (await api('POST', `/policy-sets/${ps.id}/versions`, { token: op, body: { changeSummary: 'review fixes', interfaceScopeType: 'ALL_INTERFACES' } })).version;

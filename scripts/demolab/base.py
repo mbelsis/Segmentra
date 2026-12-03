@@ -384,7 +384,7 @@ def clean_up_inventory(api):
         api.request("DELETE", f"/integrations/{integration['id']}", ok=(200, 204, 400, 404, 409))
     credential = find_credential(api, CREDENTIAL_NAME)
     if credential:
-        api.request("DELETE", f"/ssh-credentials/{credential['id']}", ok=(200, 204, 400, 404, 409))
+        api.request("DELETE", f"/ssh-credentials/{credential['id']}?force=true", ok=(200, 204, 400, 404, 409))
     for tag in api.get("/tags").get("tags", []):
         if tag["name"] == TAG_NAME and not any("host " in k for k in kept):
             api.request("DELETE", f"/tags/{tag['id']}", ok=(200, 204, 400, 404, 409))

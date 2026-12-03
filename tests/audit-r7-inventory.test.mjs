@@ -426,6 +426,50 @@ const takenDb = (extra) => (sql, params) => {
   return extra?.(sql, params);
 };
 
+/** Stub: "old-web" holds 10.0.0.5 on SSH port 22 only (the duplicate check is per address AND port). */
+const takenOn22 = (sql, params) => {
+  if (/host\(mgmt_ip\) = host\(\$1::inet\)/.test(sql)) return { rows: params[1] === 22 ? [{ hostname: 'old-web' }] : [] };
+  if (/FROM hosts WHERE id = \$1 FOR UPDATE/.test(sql) && /swarm_cluster/.test(sql)) {
+    return { rows: [{ id: HOST_ID, hostname: 'web1', vlan_id: null, mgmt_ip: '10.0.0.5', ssh_port: 2201 }] };
+  }
+  if (/FROM hosts WHERE lower\(hostname\)/.test(sql)) return { rows: [] };
+  if (/WHERE h\.id = \$1/.test(sql)) return { rows: [{ id: HOST_ID, hostname: 'web2', mgmt_ip: '10.0.0.5', ssh_port: 2202 }] };
+  if (/INSERT INTO hosts/.test(sql)) return { rows: [{ id: HOST_ID, hostname: 'web2' }] };
+  if (/UPDATE hosts/.test(sql)) return { rows: [{ id: HOST_ID, hostname: 'web1' }] };
+  return undefined;
+};
+
+test('8b: the same management IP with another SSH port is allowed (port forwards); moving onto a taken port is refused', async () => {
+  let calls = stubPool(takenOn22);
+  let r = await call('/api', hostsRouter, 'POST', '/', { hostname: 'web2', mgmtIp: '10.0.0.5', sshPort: 2202 }, 'admin');
+  assert.notEqual(r.status, 409, JSON.stringify(r.body));
+  assert.ok(calls.some((c) => /INSERT INTO hosts/.test(c.sql)), 'the host is created');
+
+  calls = stubPool(takenOn22);
+  r = await call('/api', hostsRouter, 'POST', '/', { hostname: 'web2', mgmtIp: '10.0.0.5' }, 'admin');
+  assert.equal(r.status, 409, 'no sshPort means 22, which old-web uses');
+  assert.equal(r.body.error, 'mgmt_ip_taken');
+
+  // web1 is 10.0.0.5:2201; changing only its port to 22 lands on old-web's SSH target.
+  calls = stubPool(takenOn22);
+  r = await call('/api', hostsRouter, 'PUT', `/${HOST_ID}`, { sshPort: 22 }, 'admin');
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  const q = calls.find((c) => /host\(mgmt_ip\) = host\(\$1::inet\)/.test(c.sql));
+  assert.deepEqual(q.params, ['10.0.0.5', 22, HOST_ID], 'the current address with the new port');
+  assert.ok(!calls.some((c) => /UPDATE hosts/.test(c.sql)));
+
+  calls = stubPool(takenOn22);
+  r = await call('/api', hostsRouter, 'PUT', `/${HOST_ID}`, { sshPort: 2203 }, 'admin');
+  assert.notEqual(r.status, 409, JSON.stringify(r.body));
+
+  calls = stubPool(takenOn22);
+  r = await call('/api', hostsRouter, 'POST', '/bulk/import', { csvData: 'hostname,mgmt_ip,ssh_port\nweb2,10.0.0.5,2202\nweb3,10.0.0.5,22' }, 'admin');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.results[0].success, true, JSON.stringify(r.body.results[0]));
+  assert.equal(r.body.results[1].success, false);
+  assert.match(r.body.results[1].error, /already uses this management IP and SSH port/);
+});
+
 test('8: a management IP already used by another host is refused (create, update, CSV, backup)', async () => {
   let calls = stubPool(takenDb());
   let r = await call('/api', hostsRouter, 'POST', '/', { hostname: 'web2', mgmtIp: '10.0.0.5' }, 'admin');
@@ -439,7 +483,7 @@ test('8: a management IP already used by another host is refused (create, update
   assert.equal(r.status, 409);
   assert.equal(r.body.error, 'mgmt_ip_taken');
   const q = calls.find((c) => /host\(mgmt_ip\) = host\(\$1::inet\)/.test(c.sql));
-  assert.deepEqual(q.params, ['10.0.0.5', HOST_ID], 'the host itself does not count');
+  assert.deepEqual(q.params, ['10.0.0.5', 22, HOST_ID], 'same address and SSH port; the host itself does not count');
   assert.ok(!calls.some((c) => /UPDATE hosts/.test(c.sql)));
 
   calls = stubPool(takenDb());

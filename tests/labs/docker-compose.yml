@@ -34,3 +34,12 @@ services:
 
 volumes:
   lab_bundles:
+
+# A fixed /24 instead of Docker's automatic pick: on a machine with many Docker networks Docker hands out a whole /16,
+# e.g. 172.28.0.0/16, which then overlaps the labs' own 172.28.77-80.0/24 ("Pool overlaps with other one on this
+# address space"). Override with SEGMENTRA_LABS_NET when 172.28.83.0/24 is taken.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SEGMENTRA_LABS_NET:-172.28.83.0/24}

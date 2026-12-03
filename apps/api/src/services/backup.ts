@@ -921,12 +921,12 @@ export async function importBackup(
       }
       if (h.mgmtIp) {
         const { rows: taken } = await client.query(
-          `SELECT hostname FROM hosts WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) LIMIT 1`,
-          [h.mgmtIp]
+          `SELECT hostname FROM hosts WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) AND ssh_port = $2 LIMIT 1`,
+          [h.mgmtIp, h.sshPort ?? 22]
         );
         if (taken[0]) {
           throw new BackupImportConflictError(
-            `${where}: management IP ${h.mgmtIp} is already used by host "${taken[0].hostname}" (mgmt_ip_taken); each machine can appear only once in the inventory`
+            `${where}: management IP ${h.mgmtIp} and SSH port ${h.sshPort ?? 22} are already used by host "${taken[0].hostname}" (mgmt_ip_taken); each machine can appear only once in the inventory`
           );
         }
       }

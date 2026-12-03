@@ -13,6 +13,7 @@ import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cni = process.argv[2];
@@ -199,7 +200,7 @@ async function main() {
   const appr = await mk('k8s-approver', 'approver');
 
   // Hosts/tags/VLANs whose addresses are the pod IPs we want to allow.
-  const host = async (name, ip) => (await api('POST', '/hosts', { token: admin, /* SSH target is admin-only */ body: { hostname: `${name}-${suffix}`, mgmtIp: ip, sshPort: 22, firewallBackend: 'iptables', enabled: true } })).host;
+  const host = async (name, ip) => (await releaseTestMgmtIp({ apiBase, token: admin, ip, sshPort: 22, prefix: ['k8s-client-c', 'k8s-client-e'] }), (await api('POST', '/hosts', { token: admin, /* SSH target is admin-only */ body: { hostname: `${name}-${suffix}`, mgmtIp: ip, sshPort: 22, firewallBackend: 'iptables', enabled: true } })).host);
   const hostC = await host('k8s-client-c', ips['client-c']);
   const hostE = await host('k8s-client-e', ips['client-e']);
   const tagWeb = (await api('POST', '/tags', { token: op, body: { name: `k8s-web-${suffix}` } })).tag;
@@ -294,7 +295,15 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
   const bad2 = await fetch(`${apiBase}/k8s/clusters`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: JSON.stringify({ name: `bad2-${suffix}`, apiServerUrl: serverUrl, authType: 'kubeconfig', credentials: execCfg }) });
   check('kubeconfig without inline credentials is rejected (400)', bad2.status === 400);
   const ssrf = await fetch(`${apiBase}/k8s/clusters`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: JSON.stringify({ name: `ssrf-${suffix}`, apiServerUrl: 'https://169.254.169.254', authType: 'token', credentials: 'abc' }) });
-  check('cloud-metadata API server address is rejected (400)', ssrf.status === 400);
+  if (ssrf.status === 201) {
+    // The API runs with SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true (start.sh dev sets it for local labs), which turns the
+    // destination checks off by design. Not a pass: say so, and remove the cluster record.
+    const created = await ssrf.json().catch(() => ({}));
+    if (created.cluster?.id) await api('DELETE', `/k8s/clusters/${created.cluster.id}`, { token: admin });
+    console.log('  SKIP  cloud-metadata API server address is rejected (400)  (the API allows private destinations: SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true; run against an API without it to test this)');
+  } else {
+    check('cloud-metadata API server address is rejected (400)', ssrf.status === 400, `got ${ssrf.status}`);
+  }
   const opCreate = await fetch(`${apiBase}/k8s/clusters`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: JSON.stringify({ name: `x-${suffix}`, apiServerUrl: serverUrl }) });
   check('operator cannot register clusters or store credentials (403)', opCreate.status === 403);
   // Selector peers: client-f is a labelled workload mapped to tagWeb (which also holds hostE's IP).

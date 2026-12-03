@@ -515,7 +515,7 @@ def clean_up_inventory(api):
         kept.append(f"host {GATEWAY} (disabled)")
     credential = find_credential(api, CREDENTIAL_NAME)
     if credential:
-        api.request("DELETE", f"/ssh-credentials/{credential['id']}", ok=(200, 204, 400, 404, 409))
+        api.request("DELETE", f"/ssh-credentials/{credential['id']}?force=true", ok=(200, 204, 400, 404, 409))
     tag = find_tag(api, TAG_NAME)
     if tag and not any("host " in k for k in kept):
         api.request("DELETE", f"/tags/{tag['id']}", ok=(200, 204, 400, 404, 409))
