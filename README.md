@@ -4,6 +4,8 @@
 
 # Segmentra
 
+**Website:** [mbelsis.github.io/Segmentra](https://mbelsis.github.io/Segmentra/) · open source under the Apache License 2.0 · work in progress
+
 ***Segmentra*** is a centralised, agentless, local **firewall and microsegmentation management** tool for Linux servers. It lets security and infrastructure teams define **host firewall policies** (allow/deny), and deploy them at scale to nftables, iptables, firewalld, and UFW, via SSH or Ansible Playbook. It extends enforcement to **Kubernetes** clusters, **Docker Swarm** nodes and Docker-published ports, and **OT/IoT devices** through gateway firewalls.
 
 The platform enables:

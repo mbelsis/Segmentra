@@ -3,10 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Segmentra is an open-source, self-hosted microsegmentation tool for Linux: intent-based allow/deny policies compiled to nftables, iptables, firewalld and UFW, with approvals, versioning and audit trails.">
+<meta name="description" content="Segmentra is a free, open-source (Apache-2.0), self-hosted microsegmentation and host firewall management tool for Linux. Define zero-trust allow/deny policies once and deploy them to nftables, iptables, firewalld and UFW with approvals, versioning and audit trails.">
 <meta name="google-site-verification" content="sL1RMcd4UrejcrX6hLwi9cpLrPED_gfEwm2tQHsUc88" />
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<title>Segmentra</title>
+<title>Segmentra: Open-Source Microsegmentation for Linux (nftables, iptables, firewalld, UFW)</title>
+<link rel="canonical" href="https://mbelsis.github.io/Segmentra/">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="robots" content="index, follow">
+<meta name="theme-color" content="#2b2218">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Segmentra">
+<meta property="og:title" content="Segmentra: Open-Source Microsegmentation for Linux">
+<meta property="og:description" content="Zero-trust firewall policies for your Linux servers, deployed to nftables, iptables, firewalld and UFW with approvals, versions and an audit trail. Free and self-hosted.">
+<meta property="og:url" content="https://mbelsis.github.io/Segmentra/">
+<meta property="og:image" content="https://mbelsis.github.io/Segmentra/og-image.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Segmentra: open-source microsegmentation for Linux, with a diagram of allowed and blocked traffic between web, app and database servers">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Segmentra: Open-Source Microsegmentation for Linux">
+<meta name="twitter:description" content="Zero-trust firewall policies for your Linux servers: nftables, iptables, firewalld and UFW, with approvals and an audit trail.">
+<meta name="twitter:image" content="https://mbelsis.github.io/Segmentra/og-image.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Segmentra",
+  "description": "Segmentra is a free, open-source (Apache-2.0), self-hosted microsegmentation and host firewall management tool for Linux. Define zero-trust allow/deny policies once and deploy them to nftables, iptables, firewalld and UFW with approvals, versioning and audit trails.",
+  "url": "https://mbelsis.github.io/Segmentra/",
+  "image": "https://mbelsis.github.io/Segmentra/og-image.png",
+  "applicationCategory": "SecurityApplication",
+  "applicationSubCategory": "Network microsegmentation and host firewall management",
+  "operatingSystem": "Linux",
+  "softwareVersion": "1.0.0",
+  "license": "https://www.apache.org/licenses/LICENSE-2.0",
+  "isAccessibleForFree": true,
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "codeRepository": "https://github.com/mbelsis/Segmentra",
+  "downloadUrl": "https://github.com/mbelsis/Segmentra",
+  "featureList": ["Intent-based allow/deny policies", "nftables, iptables, firewalld and UFW backends", "Two-person approvals and versioning", "SSH and Ansible deployment with canary rollout", "Drift detection and firewall learning", "Kubernetes NetworkPolicy, Docker Swarm and IoT/OT gateways", "PCI DSS, ISO 27001, SOC 2 and HIPAA compliance reports"]
+}
+</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
 <style>
@@ -121,7 +158,7 @@ footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <div class="top" id="top">
       <div>
         <h1>Microsegmentation for your Linux fleet</h1>
-        <p class="lead">Write who may talk to whom once. Segmentra turns it into firewall rules on every server, with approvals, versions and a full audit trail. Free and open source.</p>
+        <p class="lead">Control east-west traffic and stop lateral movement. Write who may talk to whom once, and Segmentra turns it into host firewall rules on every server, with approvals, versions and a full audit trail. Free and open source.</p>
         <div class="cta">
           <a class="btn primary" href="https://github.com/mbelsis/Segmentra"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.6 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 0z"/></svg>View on GitHub</a>
           <a class="btn ghost" href="#production">Test it in production</a>
@@ -156,7 +193,7 @@ footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <section class="band" id="how">
   <div class="wrap">
     <h2>How it works</h2>
-    <p class="lead">One policy describes the traffic you want. Segmentra compiles it for each host's firewall and keeps checking that the host still matches.</p>
+    <p class="lead">Zero trust between servers, without new agents: one policy describes the traffic you want, Segmentra compiles it for each host's own firewall (nftables, iptables, firewalld or UFW) and keeps checking that the host still matches.</p>
     <div class="steps">
       <div class="step"><div class="dot"><b>1</b><hr></div><h3>Inventory</h3><p>Add servers by hand, CSV or SSH discovery. Group them with tags, VLANs and policy sets; tag rules keep groups up to date.</p></div>
       <div class="step"><div class="dot"><b>2</b><hr></div><h3>Write policy</h3><p>Allow or deny by host, tag, VLAN or CIDR, port and protocol. Start from templates, learn traffic first, or keep policies as code.</p></div>
@@ -170,6 +207,7 @@ footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <section class="band" id="features" style="padding-top:0">
   <div class="wrap">
     <h2>Features and capabilities</h2>
+    <p class="lead">Everything you need to manage host-based firewalls across a Linux fleet, from the first policy to audit evidence.</p>
     <div class="grid">
       <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Policies and approvals</h3><ul><li>Versioned policy sets: draft, approval, deployment, archive</li><li>Four roles: viewer, operator, approver, admin</li><li>High-risk rule detection and two-person approval</li><li>Temporary policies that notify, remove or revert when they expire</li></ul></div>
       <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Safe deployment</h3><ul><li>nftables, iptables, firewalld and UFW backends</li><li>SSH direct or Ansible executor, one host lock at a time</li><li>Readiness checks, canary and progressive rollout</li><li>Rules persist across reboots; lockout auto-revert</li></ul></div>
