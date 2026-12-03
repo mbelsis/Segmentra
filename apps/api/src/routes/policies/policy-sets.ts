@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
@@ -29,9 +30,9 @@ const createPolicySetSchema = z.object({
   name: z.string().trim().min(1).max(200),
   description: z.string().optional(),
   scopeType: z.enum(['TAG', 'VLAN', 'HOST_LIST']),
-  scopeTagId: z.string().uuid().optional().nullable(),
-  scopeVlanId: z.string().uuid().optional().nullable(),
-  hostIds: z.array(z.string().uuid()).optional()
+  scopeTagId: z.string().guid().optional().nullable(),
+  scopeVlanId: z.string().guid().optional().nullable(),
+  hostIds: z.array(z.string().guid()).optional()
 });
 
 // Write operations require operator/admin
@@ -85,7 +86,7 @@ policySetsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admi
 });
 
 policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = createPolicySetSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(createPolicySetSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 

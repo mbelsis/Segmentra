@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
@@ -57,7 +58,7 @@ const collectorSchema = z.object({
   type: z.enum(['netflow_v5', 'netflow_v9', 'sflow', 'ipfix', 'span_analyzer']).default('netflow_v5'),
   listenAddress: z.string().default('0.0.0.0'),
   listenPort: z.number().int().min(1).max(65535).default(2055),
-  config: z.record(z.any()).default({}),
+  config: z.record(z.string(), z.any()).default({}),
   enabled: z.boolean().default(false),
 });
 
@@ -88,7 +89,7 @@ flowCollectorsRouter.post('/', requireRole('admin'), async (req, res) => {
 
 // Update collector
 flowCollectorsRouter.put('/:id', requireRole('admin'), async (req, res) => {
-  const parsed = collectorSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(collectorSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
   const b = parsed.data;
 

@@ -101,7 +101,7 @@ async function loadGateway(id: string) {
 // Read the gateway's neighbour (ARP/NDP) table over SSH and describe what is on it. Read-only, no sudo, nothing is scanned.
 iotExtrasRouter.post('/discover', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = z.object({
-    gatewayId: z.string().uuid(),
+    gatewayId: z.string().guid(),
     // Opt-in active probe of a subnet behind the gateway: it sends traffic to the devices, so it needs an explicit acknowledgement
     sweepCidr: z.string().trim().max(32).optional(),
     confirmActiveProbe: z.boolean().optional(),
@@ -162,7 +162,7 @@ iotExtrasRouter.post('/discover', requireRole('operator', 'admin'), async (req, 
 });
 
 const importSchema = z.object({
-  gatewayId: z.string().uuid(),
+  gatewayId: z.string().guid(),
   devices: z.array(z.object({
     ip: z.string().trim().min(1).max(64),
     mac: z.string().trim().min(1).max(32),

@@ -591,7 +591,7 @@ export const LEARNING_MAX_HOSTS = (() => {
 })();
 
 const startAuditSchema = z.object({
-  hosts: z.array(z.string().uuid()).min(1).max(LEARNING_MAX_HOSTS, `at most ${LEARNING_MAX_HOSTS} hosts per learning start (SEGMENTRA_LEARNING_MAX_HOSTS)`),
+  hosts: z.array(z.string().guid()).min(1).max(LEARNING_MAX_HOSTS, `at most ${LEARNING_MAX_HOSTS} hosts per learning start (SEGMENTRA_LEARNING_MAX_HOSTS)`),
   durationMinutes: z.number().int().min(1).max(1440) // Max 24 hours
 });
 

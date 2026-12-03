@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
@@ -42,7 +43,7 @@ const enforcementPointSchema = z.object({
   vendor: z.string().optional(),
   model: z.string().optional(),
   mgmtIp: z.string().trim().refine((v) => isUsableHostAddress(v), { message: 'mgmtIp must be a valid IPv4 or IPv6 host address' }),
-  sshCredentialId: z.string().uuid().optional().nullable(),
+  sshCredentialId: z.string().guid().optional().nullable(),
   enabled: z.boolean().default(true),
 });
 
@@ -73,7 +74,7 @@ enforcementPointsRouter.post('/', requireRole('admin'), async (req, res) => {
 
 // Update enforcement point
 enforcementPointsRouter.put('/:id', requireRole('admin'), async (req, res) => {
-  const parsed = enforcementPointSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(enforcementPointSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
@@ -132,7 +133,7 @@ enforcementPointsRouter.post('/:id/deploy-acl', requireRole('operator', 'admin')
     });
   }
   const bodySchema = z.object({
-    policyVersionId: z.string().uuid(),
+    policyVersionId: z.string().guid(),
     aclName: z.string().min(1),
     aclConfig: z.string().min(1),
   });

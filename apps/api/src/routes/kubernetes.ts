@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
@@ -186,7 +187,7 @@ kubernetesRouter.post('/clusters', requireRole('admin'), async (req, res) => {
 // Update cluster
 kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => {
   if (badIds(res, req.params.id)) return;
-  const parsed = z.object({ ...clusterSchema.shape, cni: z.enum(CNIS), tlsSkipVerify: z.boolean() }).partial().safeParse(req.body);
+  const parsed = updateSchema(z.object({ ...clusterSchema.shape, cni: z.enum(CNIS), tlsSkipVerify: z.boolean() })).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
   const b = parsed.data;
 
@@ -456,7 +457,7 @@ kubernetesRouter.post('/clusters/:id/workloads', requireRole('operator', 'admin'
 // Map workload labels to tags
 kubernetesRouter.post('/workloads/:workloadId/map-tag', requireRole('operator', 'admin'), async (req, res) => {
   if (badIds(res, req.params.workloadId)) return;
-  const bodySchema = z.object({ tagId: z.string().uuid() });
+  const bodySchema = z.object({ tagId: z.string().guid() });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
@@ -735,7 +736,7 @@ export function overwriteRefusal(existing: any, overwrite: boolean, req: any, na
 // Deploy policy to cluster
 kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'admin'), async (req, res) => {
   const bodySchema = z.object({
-    policyVersionId: z.string().uuid(),
+    policyVersionId: z.string().guid(),
     namespace: z.string().min(1).max(63).regex(DNS1123_LABEL, 'namespace must be a DNS-1123 label (lower-case letters, digits and "-", starting and ending with a letter or digit, at most 63 characters)'),
     policyName: z.string().min(1).max(253).regex(DNS1123_SUBDOMAIN, 'policyName must be a DNS-1123 subdomain (lower-case letters, digits, "-" and ".", at most 253 characters)'),
     // Generate a namespace-wide deny-all ingress policy when no rule can be translated. Without it

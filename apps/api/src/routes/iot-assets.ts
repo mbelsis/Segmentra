@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
@@ -150,13 +151,13 @@ const iotAssetSchema = z.object({
   firmwareVersion: z.string().optional(),
   macAddress: iotMacAddress.optional(),
   ipAddress: iotIpAddress.optional(),
-  vlanId: z.string().uuid().optional().nullable(),
+  vlanId: z.string().guid().optional().nullable(),
   zone: z.string().optional(),
   criticality: z.enum(['critical', 'high', 'medium', 'low']).default('medium'),
-  fingerprint: z.record(z.any()).optional(),
+  fingerprint: z.record(z.string(), z.any()).optional(),
   discoveredBy: z.string().optional(),
   enabled: z.boolean().default(true),
-  gatewayIds: z.array(z.string().uuid()).optional(),
+  gatewayIds: z.array(z.string().guid()).optional(),
 });
 
 // Create IoT asset
@@ -212,7 +213,7 @@ iotAssetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => 
 
 // Update IoT asset
 iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = iotAssetSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(iotAssetSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
@@ -321,7 +322,7 @@ iotAssetsRouter.post('/bulk-import', requireRole('operator', 'admin'), async (re
 
 // Assign gateway(s) to an IoT asset
 iotAssetsRouter.post('/:id/gateways', requireRole('operator', 'admin'), async (req, res) => {
-  const bodySchema = z.object({ gatewayIds: z.array(z.string().uuid()).min(1) });
+  const bodySchema = z.object({ gatewayIds: z.array(z.string().guid()).min(1) });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
   const gw = await gatewayProblem(pool, parsed.data.gatewayIds);
@@ -429,7 +430,7 @@ async function iotTagChangeForbidden(req: any, tagId: string): Promise<{ error: 
   };
 }
 iotAssetsRouter.post('/:id/tags', requireRole('operator', 'admin'), async (req, res) => {
-  const bodySchema = z.object({ tagId: z.string().uuid() });
+  const bodySchema = z.object({ tagId: z.string().guid() });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
   const blocked = await iotTagChangeForbidden(req, parsed.data.tagId);

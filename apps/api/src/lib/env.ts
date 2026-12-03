@@ -10,12 +10,12 @@ const envSchema = z.object({
   JWT_SECRET: z.string().min(isProduction ? 32 : 16),
   SEGMENTRA_KEK_B64: z.string().optional().default('').superRefine((value, ctx) => {
     if (!value) {
-      if (isProduction) ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'SEGMENTRA_KEK_B64 is required in production' });
+      if (isProduction) ctx.addIssue({ code: 'custom', message: 'SEGMENTRA_KEK_B64 is required in production' });
       return;
     }
     const decoded = Buffer.from(value, 'base64');
     if (decoded.length !== 32 || decoded.toString('base64') !== value) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'SEGMENTRA_KEK_B64 must encode exactly 32 bytes in canonical base64' });
+      ctx.addIssue({ code: 'custom', message: 'SEGMENTRA_KEK_B64 must encode exactly 32 bytes in canonical base64' });
     }
   }),
   BUNDLES_DIR: z.string().optional().default('./data/bundles'),
@@ -29,7 +29,7 @@ const envSchema = z.object({
         const url = new URL(origin);
         if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin) throw new Error('invalid origin');
       } catch {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'CORS_ORIGIN must contain comma-separated HTTP(S) origins without paths or wildcards' });
+        ctx.addIssue({ code: 'custom', message: 'CORS_ORIGIN must contain comma-separated HTTP(S) origins without paths or wildcards' });
       }
     }
   }),

@@ -23,6 +23,12 @@ What changes for operators when upgrading. Read it before running `docker compos
 
 New environment variables: `SEGMENTRA_LOGIN_USER_MAX_FAILURES`, `SEGMENTRA_SIEM_CATCHUP_MINUTES`, `SEGMENTRA_K8S_PROTECTED_NAMESPACES` (see [installation](installation.md)).
 
+**Dependency upgrades.** `zod` 4.6 (high: memory exhaustion on oversized constrained collections), `node-pg-migrate` 9.0 (high: `glob`), `ldapts` 8.2 (moderate: `uuid`), `typescript-eslint` 8.74 (development only). No high or critical `npm audit` finding remains; two moderate ones stay in `glob` 13 / `minimatch` 10, which `node-pg-migrate` 9.0 pins and uses only to list the bundled migrations folder. What operators may notice:
+
+- API validation messages for malformed requests use Zod 4's wording (e.g. `Invalid input: expected number, received string`); error codes and the messages Segmentra writes itself are unchanged.
+- Ids are still accepted in any PostgreSQL uuid form; update requests still leave omitted fields unchanged (Zod 4 changed both by default; `apps/api/src/lib/zod-update.ts` and `tests/deps-zod4.test.mjs` keep the old behaviour).
+- Development installs need Node.js 20.11 or later (`node-pg-migrate` 9); the container image uses Node.js 22.
+
 ---
 
 ## Release with migrations 045–050
@@ -172,4 +178,4 @@ All optional. Defaults in brackets; details in the [configuration reference](ins
 
 ## Follow-up dependency upgrades
 
-`npm audit --omit=dev` reports 6 findings (3 high) on 2026-11-16; each needs a major upgrade that is not part of this release: `zod` 4, `node-pg-migrate` 9 (`glob`/`minimatch`, migration CLI only), `ldapts` 8.1+ (`uuid`), and `typescript-eslint` (`minimatch`, development only). `express` 5 is planned as well. See [security](security.md#remaining-gaps).
+Done in the round 7 release: `zod` 4, `node-pg-migrate` 9, `ldapts` 8 and `typescript-eslint` 8.74 (see above). Still planned: `express` 5, and `node-pg-migrate` once a release moves past `glob` 13. See [security](security.md#remaining-gaps).

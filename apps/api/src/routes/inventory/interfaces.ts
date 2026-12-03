@@ -2,6 +2,7 @@ import net from 'node:net';
 
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
@@ -34,7 +35,7 @@ const interfaceSchema = z.object({
     .optional()
     .nullable(),
   cidr: z.number().int().min(0).max(128).optional().nullable(),
-  vlanId: z.string().uuid().optional().nullable(),
+  vlanId: z.string().guid().optional().nullable(),
   isPrimary: z.boolean().optional(),
   enabled: z.boolean().optional()
 });
@@ -105,7 +106,7 @@ interfacesRouter.post('/hosts/:id/interfaces', requireRole('operator', 'admin'),
 });
 
 interfacesRouter.put('/interfaces/:interfaceId', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = interfaceSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(interfaceSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
   const client = await pool.connect();

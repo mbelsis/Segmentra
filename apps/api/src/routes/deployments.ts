@@ -609,12 +609,12 @@ export async function interruptActiveDeployments(): Promise<number> {
 }
 
 const createDeploymentSchema = z.object({
-  policyVersionId: z.string().uuid(),
+  policyVersionId: z.string().guid(),
   mode: z.enum(['CANARY', 'PROGRESSIVE', 'FULL']),
   targetQuery: z.object({
-    tags: z.array(z.string().uuid()).optional().default([]),
-    vlans: z.array(z.string().uuid()).optional().default([]),
-    hosts: z.array(z.string().uuid()).optional().default([])
+    tags: z.array(z.string().guid()).optional().default([]),
+    vlans: z.array(z.string().guid()).optional().default([]),
+    hosts: z.array(z.string().guid()).optional().default([])
   }),
   canarySize: z.number().int().min(1).optional(),
   batchSize: z.number().int().min(1).optional(),

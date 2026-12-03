@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
@@ -49,7 +50,7 @@ tagsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
 });
 
 tagsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = tagSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(tagSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   if (parsed.data.name && (await tagNameTaken(parsed.data.name, req.params.id))) return res.status(409).json(TAG_EXISTS);
 

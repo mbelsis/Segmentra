@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
@@ -72,7 +73,7 @@ const templateSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
   category: z.string().optional(),
-  targetTagId: z.string().uuid().optional().nullable(),
+  targetTagId: z.string().guid().optional().nullable(),
   autoApply: z.boolean().default(false),
   interfaceScopeType: interfaceScopeTypeSchema.default('ALL_INTERFACES'),
   interfaceScopeRoles: interfaceRolesSchema.optional(),
@@ -107,7 +108,7 @@ templatesRouter.post('/', requireRole('operator', 'admin'), async (req, res) => 
 
 // Update template
 templatesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = templateSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(templateSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
@@ -374,9 +375,9 @@ templatesRouter.post('/:id/instantiate', requireRole('operator', 'admin'), async
   const bodySchema = z.object({
     name: z.string().trim().min(1).max(200).optional(),
     scopeType: z.enum(['TAG', 'VLAN', 'HOST_LIST']).optional(),
-    scopeTagId: z.string().uuid().optional(),
-    scopeVlanId: z.string().uuid().optional(),
-    hostIds: z.array(z.string().uuid()).optional(),
+    scopeTagId: z.string().guid().optional(),
+    scopeVlanId: z.string().guid().optional(),
+    hostIds: z.array(z.string().guid()).optional(),
   });
   const parsed = bodySchema.safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });

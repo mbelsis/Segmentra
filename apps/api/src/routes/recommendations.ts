@@ -52,8 +52,8 @@ recommendationsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 
 // Generate recommendations from audit session
 recommendationsRouter.post('/generate', requireRole('operator', 'admin'), async (req, res) => {
   const bodySchema = z.object({
-    auditSessionId: z.string().uuid(),
-    hostId: z.string().uuid(),
+    auditSessionId: z.string().guid(),
+    hostId: z.string().guid(),
   });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
@@ -126,7 +126,7 @@ recommendationsRouter.post('/:id/apply', requireRole('operator', 'admin'), async
   const userId = userRes.rows[0]?.id ?? null;
 
   const bodySchema = z.object({
-    policySetId: z.string().uuid().optional(),
+    policySetId: z.string().guid().optional(),
   });
   const parsed = bodySchema.safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
