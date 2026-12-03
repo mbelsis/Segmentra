@@ -100,7 +100,7 @@ const baseCredentialSchema = z.object({
   name: nameSchema,
   username: usernameSchema,
   scopeType: scopeTypeSchema.default('GLOBAL'),
-  scopeId: z.string().uuid().optional().nullable(),
+  scopeId: z.string().guid().optional().nullable(),
   priority: z.number().int().min(-1000).max(1000).default(0),
   sudoMode: sudoModeSchema.default('NOPASSWD'),
   sudoPassword: z.string().min(1).max(1024).optional()
@@ -209,7 +209,7 @@ const updateSchema = z.object({
   username: usernameSchema.optional(),
   /** Changing the scope: send scopeType (+ scopeId for TAG/VLAN/HOST). scopeId alone keeps the type. */
   scopeType: scopeTypeSchema.optional(),
-  scopeId: z.string().uuid().optional().nullable(),
+  scopeId: z.string().guid().optional().nullable(),
   priority: z.number().int().min(-1000).max(1000).optional(),
   sudoMode: sudoModeSchema.optional(),
   /** New sudo password (SUDO_PASSWORD mode). Omit to keep the stored one. */
@@ -224,7 +224,7 @@ sshCredentialsRouter.put('/:id', async (req, res) => {
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
-  if (!z.string().uuid().safeParse(req.params.id).success) return res.status(404).json({ error: 'not_found' });
+  if (!z.string().guid().safeParse(req.params.id).success) return res.status(404).json({ error: 'not_found' });
   if (b.name && (await credentialNameTaken(b.name, req.params.id))) return res.status(409).json(CREDENTIAL_NAME_EXISTS);
 
   const { rows: existingRows } = await pool.query(`SELECT * FROM ssh_credentials WHERE id=$1`, [req.params.id]);
@@ -325,7 +325,7 @@ sshCredentialsRouter.put('/:id', async (req, res) => {
  * no other credential row shares are removed with it.
  */
 sshCredentialsRouter.delete('/:id', async (req, res) => {
-  if (!z.string().uuid().safeParse(req.params.id).success) return res.status(404).json({ error: 'not_found' });
+  if (!z.string().guid().safeParse(req.params.id).success) return res.status(404).json({ error: 'not_found' });
   const { rows: curRows } = await pool.query(`SELECT * FROM ssh_credentials WHERE id=$1`, [req.params.id]);
   const cur = curRows[0];
   if (!cur) return res.status(404).json({ error: 'not_found' });

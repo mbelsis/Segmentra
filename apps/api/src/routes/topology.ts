@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
@@ -69,7 +70,7 @@ topologyRouter.post('/views', requireRole('operator', 'admin'), async (req, res)
 
 // Update topology view
 topologyRouter.put('/views/:id', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = topologyViewSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(topologyViewSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
   const b = parsed.data;
 
@@ -131,18 +132,18 @@ const flowSchema = z
   .superRefine((b, ctx) => {
     const checkEndpoint = (type: string, value: string, field: 'sourceValue' | 'targetValue') => {
       if (type === 'CIDR') {
-        if (!isValidCidr(value)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: 'invalid_cidr' });
+        if (!isValidCidr(value)) ctx.addIssue({ code: 'custom', path: [field], message: 'invalid_cidr' });
       } else if (!uuidRe.test(value)) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: 'invalid_uuid' });
+        ctx.addIssue({ code: 'custom', path: [field], message: 'invalid_uuid' });
       }
     };
     checkEndpoint(b.sourceType, b.sourceValue, 'sourceValue');
     checkEndpoint(b.targetType, b.targetValue, 'targetValue');
     if (b.ports) {
       if (b.protocol !== 'tcp' && b.protocol !== 'udp') {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ports'], message: 'ports_require_tcp_or_udp' });
+        ctx.addIssue({ code: 'custom', path: ['ports'], message: 'ports_require_tcp_or_udp' });
       } else if (!isValidPortSpec(b.ports)) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ports'], message: 'invalid_ports' });
+        ctx.addIssue({ code: 'custom', path: ['ports'], message: 'invalid_ports' });
       }
     }
   });

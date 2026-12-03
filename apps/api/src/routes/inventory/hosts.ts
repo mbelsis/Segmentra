@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
@@ -320,11 +321,11 @@ const createHostSchema = z.object({
   environment: z.string().optional(),
   osFamily: z.string().optional(),
   firewallBackend: z.enum(['nftables', 'iptables', 'firewalld', 'ufw', 'auto']).optional(),
-  vlanId: z.string().uuid().nullable().optional(),
-  tagIds: z.array(z.string().uuid()).optional().default([]),
+  vlanId: z.string().guid().nullable().optional(),
+  tagIds: z.array(z.string().guid()).optional().default([]),
   enabled: z.boolean().optional(),
   /** Explicit SSH credential (admin only); null/omitted = automatic (by credential scope). */
-  sshCredentialId: z.string().uuid().nullable().optional(),
+  sshCredentialId: z.string().guid().nullable().optional(),
   /** Docker Swarm node: name of the swarm (groups its nodes); null/'' = not a Swarm node. */
   swarmCluster: z.string().trim().max(100).nullable().optional(),
   /** Role in the swarm (defaults to worker when swarmCluster is set). */
@@ -504,7 +505,7 @@ hostsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admin'), 
   res.json({ host: hostOut });
 });
 
-const updateHostSchema = createHostSchema.partial().extend({
+const updateHostSchema = updateSchema(createHostSchema).extend({
   // null clears the management IP (admin only, like any change of the SSH target); '' / omitted keep it.
   mgmtIp: z
     .string()
@@ -789,7 +790,7 @@ hostsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res) =>
 
 // Bulk operations
 const bulkOperationSchema = z.object({
-  hostIds: z.array(z.string().uuid()).min(1)
+  hostIds: z.array(z.string().guid()).min(1)
 });
 
 /**
@@ -880,7 +881,7 @@ hostsRouter.post('/bulk/delete', requireRole('operator', 'admin'), async (req, r
 
 hostsRouter.post('/bulk/assign-vlan', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = bulkOperationSchema.extend({
-    vlanId: z.string().uuid().nullable()
+    vlanId: z.string().guid().nullable()
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
@@ -929,7 +930,7 @@ hostsRouter.post('/bulk/assign-vlan', requireRole('operator', 'admin'), async (r
 
 hostsRouter.post('/bulk/assign-tag', requireRole('operator', 'admin'), async (req, res) => {
   const parsed = bulkOperationSchema.extend({
-    tagId: z.string().uuid()
+    tagId: z.string().guid()
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
   if (!isAdmin(req) && (await credentialScopedIds('TAG', [parsed.data.tagId])).size > 0) {

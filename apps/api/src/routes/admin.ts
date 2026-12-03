@@ -337,7 +337,7 @@ adminRouter.get('/ad-group-role-map', requireAuth, requireRole('admin'), async (
 });
 
 adminRouter.delete('/ad-group-role-map/:id', requireAuth, requireRole('admin'), async (req, res) => {
-  if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
+  if (!z.string().guid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
   const { rows } = await pool.query(
     `DELETE FROM ad_group_role_map m WHERE m.id=$1
      RETURNING m.id, m.ad_group_dn, (SELECT r.name FROM roles r WHERE r.id = m.role_id) AS role_name`,
@@ -406,7 +406,7 @@ adminRouter.get('/management-vlan-setting', requireAuth, requireRole('admin'), a
 });
 
 const managementVlanSettingSchema = z.object({
-  vlanId: z.string().uuid().nullable()
+  vlanId: z.string().guid().nullable()
 });
 
 adminRouter.put('/management-vlan-setting', requireAuth, requireRole('admin'), async (req, res) => {
@@ -442,7 +442,7 @@ adminRouter.put('/management-vlan-setting', requireAuth, requireRole('admin'), a
   );
   const vlanSummary = async (id: string | null | undefined) => {
     if (!id) return null;
-    if (!z.string().uuid().safeParse(id).success) return { id, missing: true };
+    if (!z.string().guid().safeParse(id).success) return { id, missing: true };
     const r = await pool.query(`SELECT id, vlan_tag, name, subnet FROM vlans WHERE id=$1`, [id]);
     return r.rows[0] ? { id, vlanTag: r.rows[0].vlan_tag, name: r.rows[0].name, subnet: r.rows[0].subnet } : { id, missing: true };
   };
@@ -660,7 +660,7 @@ adminRouter.post('/users/:id/reset-password', requireAuth, requireRole('admin'),
   const bodySchema = z.object({ newPassword: passwordSchema() });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: firstIssueMessage(parsed.error) });
-  if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
+  if (!z.string().guid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
 
   const target = await pool.query(
     'SELECT username, password_hash, (password_hash IS NULL AND directory_subject IS NOT NULL) AS is_directory FROM users WHERE id = $1',
@@ -723,7 +723,7 @@ async function userReferenceChecks(client: Queryable): Promise<{ ref: string; sq
 // NULL (or CASCADE for version editors), so deleting a user with history would erase who did, submitted,
 // approved or deployed what. Those users get 409 user_in_use: deactivate them instead.
 adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), async (req, res) => {
-  if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
+  if (!z.string().guid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
   // Prevent self-deletion
   if (req.auth!.userId === req.params.id) {
     return res.status(400).json({ error: 'cannot_delete_self', message: 'You cannot delete your own account.' });

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
@@ -78,17 +79,17 @@ const criteriaSchema = z.object({
 const tagRuleSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
-  tagId: z.string().uuid(),
+  tagId: z.string().guid(),
   enabled: z.boolean().default(true),
   priority: z.number().int().default(0),
   criteria: criteriaSchema,
 });
 
 // Preview body: same shape as create, but only `criteria` is needed (tagId/name optional).
-const previewSchema = tagRuleSchema.partial().extend({
+const previewSchema = updateSchema(tagRuleSchema).extend({
   criteria: criteriaSchema,
   // An unselected tag in the form arrives as '' — treat it as "no tag" (preview doesn't need one).
-  tagId: z.preprocess((v) => (v === '' || v === null ? undefined : v), z.string().uuid().optional())
+  tagId: z.preprocess((v) => (v === '' || v === null ? undefined : v), z.string().guid().optional())
 });
 
 /**
@@ -158,7 +159,7 @@ tagRulesRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
 
 // Update tag rule
 tagRulesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = tagRuleSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(tagRuleSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
   if (b.criteria) {

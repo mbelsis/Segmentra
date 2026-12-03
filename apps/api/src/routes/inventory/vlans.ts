@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
@@ -69,7 +70,7 @@ export const DISCOVERY_VLAN_SUBNET_ADMIN_ONLY = {
 } as const;
 
 vlansRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = vlanSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(vlanSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const admin = Boolean(req.auth?.roles?.includes('admin'));
   const client = await pool.connect();

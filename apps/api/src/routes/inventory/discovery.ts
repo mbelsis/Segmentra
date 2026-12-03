@@ -26,7 +26,7 @@ discoveryRouter.use(requireAuth);
 
 const READ_ROLES = ['viewer', 'operator', 'approver', 'admin'];
 
-const uuid = z.string().uuid();
+const uuid = z.string().guid();
 
 const targetSchema = z.object({
   sshCredentialId: uuid,

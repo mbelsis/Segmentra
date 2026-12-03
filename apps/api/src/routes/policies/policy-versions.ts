@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { ACTIVE_TEST_SESSION_STATUSES } from '../../services/host-lock.js';
@@ -220,7 +221,7 @@ policyVersionsRouter.get('/policy-versions/:versionId', requireRole('viewer', 'o
 });
 
 policyVersionsRouter.put('/policy-versions/:versionId', requireRole('operator', 'admin'), async (req, res) => {
-  const parsed = createVersionSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(createVersionSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
   const client = await pool.connect();

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
@@ -102,8 +103,8 @@ const integrationSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
   enabled: z.boolean().default(false),
-  config: z.record(z.any()).default({}),
-  credentialsSecretId: z.string().uuid().optional().nullable(),
+  config: z.record(z.string(), z.any()).default({}),
+  credentialsSecretId: z.string().guid().optional().nullable(),
 });
 
 // Create integration
@@ -146,7 +147,7 @@ integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
 
 // Update integration
 integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
-  const parsed = integrationSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(integrationSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 

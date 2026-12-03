@@ -117,8 +117,8 @@ policyTestingRouter.get('/sessions/:id/logs', requireRole('viewer', 'operator', 
 // backs up current rules, deploys the log-only policy, and waits for traffic.
 policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'), async (req, res) => {
   const bodySchema = z.object({
-    policyVersionId: z.string().uuid(),
-    hostId: z.string().uuid(),
+    policyVersionId: z.string().guid(),
+    hostId: z.string().guid(),
     durationMinutes: z.number().int().min(1).max(1440).default(30),
   });
   const parsed = bodySchema.safeParse(req.body);

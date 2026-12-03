@@ -42,7 +42,7 @@ const refObject = z
     value: z.string().trim().min(1).optional(), // CIDR
     name: z.string().trim().min(1).optional(), // TAG / VLAN / HOST / IOT_ASSET by name
     vlanTag: z.number().int().optional(), // VLAN by 802.1Q tag number (preferred over name: names are not unique)
-    id: z.string().uuid().optional(), // same-instance reference by id
+    id: z.string().guid().optional(), // same-instance reference by id
   })
   .strict();
 const refSchema = z.union([z.string().trim().min(1), refObject]);
@@ -247,8 +247,8 @@ function normalizeInterfaceScope(s: z.infer<typeof interfaceScopeSchema> | null 
 }
 
 /** zod issue path -> "spec.rules[2].source.name" */
-function pathOf(base: string, issuePath: Array<string | number>): string {
-  return issuePath.reduce<string>((acc, part) => (typeof part === 'number' ? `${acc}[${part}]` : acc ? `${acc}.${part}` : String(part)), base);
+function pathOf(base: string, issuePath: ReadonlyArray<PropertyKey>): string {
+  return issuePath.reduce<string>((acc, part) => (typeof part === 'number' ? `${acc}[${part}]` : acc ? `${acc}.${String(part)}` : String(part)), base);
 }
 
 /** Validate a parsed document and resolve every name to an id. Collects all problems. */

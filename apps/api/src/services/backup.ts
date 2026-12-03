@@ -167,7 +167,7 @@ const iotAssetSchema = z.object({
   vlanTag: z.number().int().nullable().optional(),
   zone: z.string().nullable().optional(),
   criticality: z.enum(['critical', 'high', 'medium', 'low']).default('medium'),
-  fingerprint: z.record(z.unknown()).default({}),
+  fingerprint: z.record(z.string(), z.unknown()).default({}),
   discoveredBy: z.string().nullable().optional(),
   enabled: z.boolean().default(true),
   gateways: z.array(z.string()).default([]),
@@ -191,7 +191,7 @@ export const backupDocumentSchema = z.object({
   kind: z.literal(BACKUP_KIND),
   exportedAt: z.string().optional(),
   exportedBy: z.string().nullable().optional(),
-  counts: z.record(z.number()).optional(),
+  counts: z.record(z.string(), z.number()).optional(),
   data: z.object({
     settings: z
       .object({
@@ -235,7 +235,7 @@ const strictRuleSchema = z.object({
 });
 const strictScopeSchema = z.object({ type: z.string(), roles: interfaceRolesSchema.nullable().optional(), names: interfaceNamesSchema.nullable().optional() });
 
-function zodProblems(result: z.SafeParseReturnType<unknown, unknown>, base: string, out: BackupProblem[]) {
+function zodProblems(result: z.ZodSafeParseResult<unknown>, base: string, out: BackupProblem[]) {
   if (result.success) return;
   for (const i of result.error.issues) out.push({ path: [base, ...i.path].join('.'), message: i.message });
 }

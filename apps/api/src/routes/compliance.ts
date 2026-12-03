@@ -220,7 +220,7 @@ complianceRouter.get('/hosts/:hostId', async (req, res) => {
  * Body: { hostIds: string[] }
  */
 complianceRouter.post('/hosts/bulk', async (req, res) => {
-  const parsed = z.object({ hostIds: z.array(z.string().uuid()).min(1).max(1000) }).safeParse(req.body);
+  const parsed = z.object({ hostIds: z.array(z.string().guid()).min(1).max(1000) }).safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   }
@@ -306,7 +306,7 @@ complianceRouter.get('/hosts/:hostId/live-rules', async (req, res) => {
  * logging on and log-only sessions produce lines. Inventory -> Peek at Logs.
  */
 complianceRouter.get('/hosts/:hostId/firewall-logs', async (req, res) => {
-  const parsedId = z.string().uuid().safeParse(req.params.hostId);
+  const parsedId = z.string().guid().safeParse(req.params.hostId);
   if (!parsedId.success) return res.status(400).json({ error: 'invalid_host_id' });
   const limit = z.coerce.number().int().min(1).max(1000).catch(200).parse(req.query.limit ?? 200);
   const hostRes = await pool.query(

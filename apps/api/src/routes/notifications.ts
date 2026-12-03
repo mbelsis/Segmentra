@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
@@ -71,7 +72,7 @@ notificationsRouter.get('/channels/:id', requireRole('admin'), async (req, res) 
 const channelSchema = z.object({
   name: z.string().min(1),
   type: z.enum(['slack', 'email', 'webhook']),
-  config: z.record(z.any()).default({}),
+  config: z.record(z.string(), z.any()).default({}),
   enabled: z.boolean().default(true),
 });
 
@@ -114,7 +115,7 @@ notificationsRouter.post('/channels', requireRole('admin'), async (req, res) => 
 
 // Update channel
 notificationsRouter.put('/channels/:id', requireRole('admin'), async (req, res) => {
-  const parsed = channelSchema.partial().safeParse(req.body);
+  const parsed = updateSchema(channelSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
@@ -196,7 +197,7 @@ const ruleSchema = z.object({
   // Field-equality filter on the event payload (see notificationFilterMatches in services/notifications.ts):
   // { "field": value | [value, ...] }, all keys must match.
   filter: z
-    .record(z.union([z.string(), z.number(), z.boolean(), z.array(z.union([z.string(), z.number(), z.boolean()])).min(1)]))
+    .record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.union([z.string(), z.number(), z.boolean()])).min(1)]))
     .optional()
     .nullable(),
 });
