@@ -116,6 +116,8 @@ Both installers check the prerequisites for the chosen mode first and report eve
 | Node.js 20+ and npm | Development | Offers to install with Homebrew, apt, dnf/yum or winget. If the distribution only has an older version, it asks separately before adding the third-party NodeSource repository (Node.js 22). |
 | `ssh`, `sshpass` | Development, optional | Offered on Linux; otherwise a warning. Password-based SSH credentials need `sshpass`. Production mode includes both in the API image. |
 
+> **macOS development: prefer key-based SSH credentials.** When the API runs natively on a Mac (`./start.sh dev`), password credentials can fail intermittently: `sshpass` on macOS sometimes never sends the password, and the host's sshd then shows `Permission denied` or `Failed none ... [preauth]`. This happens mostly with lab machines reached through Docker Desktop's published ports. Use SSH key credentials for local labs, or run the API in Docker (`docker compose up -d`). Production is not affected: the API image runs on Linux, where password credentials were tested end to end.
+
 Docker is never installed for you, because it needs admin rights, may need a reboot, and Docker Desktop has licence terms. If Docker can't be reached, you see Docker's own error message. On Windows the installer also finds Docker Desktop when `docker` isn't on `PATH`, waits if its engine is still starting, and stops if it is in Windows containers mode.
 
 Options for `install.sh` and `install.ps1`:

@@ -79,6 +79,8 @@ tests/swarm-lab/lab.sh down
 
 The integration test drives the real API and SSH executor and checks, among others: the allowed client reaches the published port on every node and a client the policy does not allow is blocked on every node; the overlay stays healthy without the policy mentioning any Swarm port; a port published later is blocked without a redeployment even after Docker reordered its `FORWARD` jumps; redeploying is idempotent; remove, backup and restore handle the `DOCKER-USER` jump and leave Docker's chain alone; the persistence rendering; and that each feature makes a difference (published ports reachable with enforcement off, overlay broken without the Swarm profile).
 
+The lab nodes only accept password logins. Against an API running natively on macOS, `sshpass` can intermittently fail to send the password through Docker Desktop's published ports, and the run then stops at the readiness check (see [installation](installation.md#prerequisite-checks)). Run it against the API in Docker, or use `npm run test:lab:swarm`, which covers the Swarm traffic checks.
+
 `npm run test:swarm-compile` unit-tests the generated rules for both backends.
 
 ## Not tested yet
