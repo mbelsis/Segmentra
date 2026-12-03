@@ -12,7 +12,7 @@ services:
       retries: 20
     networks:
       integration_net:
-        ipv4_address: 172.29.0.10
+        ipv4_address: ${SEGMENTRA_IT_NET:-172.29.0}.10
 
   api:
     build:
@@ -42,7 +42,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       integration_net:
-        ipv4_address: 172.29.0.20
+        ipv4_address: ${SEGMENTRA_IT_NET:-172.29.0}.20
 
   target-a:
     build:
@@ -57,7 +57,7 @@ services:
       - ./.runtime/keys:/runtime-keys:ro
     networks:
       integration_net:
-        ipv4_address: 172.29.0.31
+        ipv4_address: ${SEGMENTRA_IT_NET:-172.29.0}.31
 
   target-b:
     build:
@@ -72,7 +72,7 @@ services:
       - ./.runtime/keys:/runtime-keys:ro
     networks:
       integration_net:
-        ipv4_address: 172.29.0.32
+        ipv4_address: ${SEGMENTRA_IT_NET:-172.29.0}.32
 
   target-c:
     build:
@@ -87,7 +87,7 @@ services:
       - ./.runtime/keys:/runtime-keys:ro
     networks:
       integration_net:
-        ipv4_address: 172.29.0.33
+        ipv4_address: ${SEGMENTRA_IT_NET:-172.29.0}.33
 
   # Kernel nf_log messages from a container's network namespace are only emitted when this
   # sysctl is set on the host kernel (needed by target-d's rsyslog-based log collection).
@@ -114,7 +114,7 @@ services:
       - ./.runtime/keys:/runtime-keys:ro
     networks:
       integration_net:
-        ipv4_address: 172.29.0.34
+        ipv4_address: ${SEGMENTRA_IT_NET:-172.29.0}.34
 
   # A stand-in SIEM: receives syslog on 514 and writes it to /var/log/siem/{udp,tcp}.log as it arrived.
   siem-receiver:
@@ -123,7 +123,7 @@ services:
     entrypoint: /syslog-receiver.sh
     networks:
       integration_net:
-        ipv4_address: 172.29.0.40
+        ipv4_address: ${SEGMENTRA_IT_NET:-172.29.0}.40
 
   ansible-runner:
     build:
@@ -134,7 +134,7 @@ services:
       - integration_ansible_ssh:/runner/ssh
     networks:
       integration_net:
-        ipv4_address: 172.29.0.21
+        ipv4_address: ${SEGMENTRA_IT_NET:-172.29.0}.21
 
 volumes:
   integration_bundles:
@@ -145,4 +145,4 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.29.0.0/24
+        - subnet: ${SEGMENTRA_IT_NET:-172.29.0}.0/24
