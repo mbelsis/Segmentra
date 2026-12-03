@@ -2,9 +2,9 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
-## Release with migrations 051–052 (audit round 7)
+## Release with migrations 051–053 (audit round 7)
 
-**Migrations.** `051_scope_membership_times` records when a host joined a tag, a VLAN or a policy set's host list, and when a policy set's scope changed; all existing memberships count as old (`-infinity`), so nothing that deploys today starts needing an approval because of the upgrade. It also adds `deployment_hosts.may_be_applied`, filled from the messages of hosts whose outcome was unknown. `052_unique_mgmt_ip` adds a unique index on the management address; if several hosts share one it prints a `WARNING` listing them and skips the index (give each machine one host row, then run the migrations again).
+**Migrations.** `051_scope_membership_times` records when a host joined a tag, a VLAN or a policy set's host list, and when a policy set's scope changed; all existing memberships count as old (`-infinity`), so nothing that deploys today starts needing an approval because of the upgrade. It also adds `deployment_hosts.may_be_applied`, filled from the messages of hosts whose outcome was unknown. `052_unique_mgmt_ip` and `053_unique_mgmt_ip_port` make the SSH target unique: one host row per management address **and SSH port** (053 replaces 052's address-only index, so several machines behind one NAT gateway or bastion can be managed through different SSH ports). If several hosts share an address and port, the migration prints a `WARNING` listing them and skips the index (give each machine one host row, then run the migrations again); the API refuses new duplicates either way (`409 mgmt_ip_taken`).
 
 **Compiled rules change on every host** (hosts show drift until the next deployment): the output chain always accepts ICMPv6 neighbour discovery, MLD and DHCPv6 client traffic, the input chain also accepts MLD, Swarm nodes always allow the cluster ports **to** their peers, and a CIDR covered by another one in the same rule is dropped.
 

@@ -4,6 +4,7 @@
 // and without a gateway, hostile names) and checks that the reports reflect it. The tamper check edits a stored report through
 // `docker exec <db container> psql` and is skipped when that container cannot be found. Run it against a development stack.
 import { spawnSync } from 'node:child_process';
+import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
 
 const apiBase = process.env.SEGMENTRA_API ?? 'http://localhost:8080/api';
 const adminUser = process.env.SEGMENTRA_ADMIN_USER ?? 'admin';
@@ -40,6 +41,9 @@ async function main() {
   const metric = (r, id) => r.json.content.metrics.find((m) => m.id === id);
 
   console.log('Generate and read');
+  // Free the fixture addresses from earlier runs BEFORE the baseline, so the counts below change only by this run's fixture.
+  await releaseTestMgmtIp({ apiBase, token: admin, ip: '192.0.2.77', sshPort: 22, prefix: 'cr-unmanaged' });
+  await releaseTestMgmtIp({ apiBase, token: admin, ip: '192.0.2.78', sshPort: 22, prefix: 'cr-gw' });
   const base = await gen(op, { title: `baseline ${suffix}` });
   check('generating a report returns 201 with id, SHA-256 and a summary of four frameworks', base.status === 201 && /^[0-9a-f]{64}$/.test(base.json.sha256) && base.json.summary.frameworks.length === 4, `${base.status}`);
   const baseRead = await get(viewer, base.json.id);

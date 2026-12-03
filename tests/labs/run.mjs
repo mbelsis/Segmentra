@@ -79,7 +79,7 @@ async function verifyNothingLeft() {
   if (credentials.length) leftovers.push(`credentials: ${credentials.map((c) => c.name)}`);
   if (assets.length) leftovers.push(`IoT assets: ${assets.map((a) => a.name)}`);
   for (const name of lab.containers) {
-    if ((await run('docker', ['inspect', name], { allowFailure: true })).code === 0) leftovers.push(`container ${name}`);
+    if ((await run('docker', ['container', 'inspect', name], { allowFailure: true })).code === 0) leftovers.push(`container ${name}`);
   }
   for (const name of lab.networks) {
     if ((await run('docker', ['network', 'inspect', name], { allowFailure: true })).code === 0) leftovers.push(`network ${name}`);

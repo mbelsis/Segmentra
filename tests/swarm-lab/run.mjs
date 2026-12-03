@@ -12,6 +12,7 @@
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { SEGMENTRA_IPTABLES_SH } = await import(new URL('../../packages/executor/dist/iptables-scripts.js', import.meta.url).href);
@@ -52,6 +53,16 @@ const login = async (u, p) => (await api('POST', '/auth/login', { body: { userna
 async function ensureUser(admin, username, role) {
   const r = await fetchRetry(`${apiBase}/admin/users`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: JSON.stringify({ username, displayName: username, password: 'LabTest-pass-123!', roles: [role], isActive: true }) });
   if (![201, 409].includes(r.status)) throw new Error(`create user ${username}: ${r.status} ${await r.text()}`);
+  if (r.status === 409) {
+    // This test's own user already exists (an earlier run, possibly with another password): set the known one.
+    const users = await (await fetchRetry(`${apiBase}/admin/users`, { headers: { authorization: `Bearer ${admin}` } })).json();
+    const existing = (users.users ?? users).find((u) => u.username === username);
+    if (existing) {
+      const reset = await fetchRetry(`${apiBase}/admin/users/${existing.id}/reset-password`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: JSON.stringify({ newPassword: 'LabTest-pass-123!' }) });
+      // 400 when the password is already this one ("new must differ from the current one").
+      if (![200, 204, 400].includes(reset.status)) throw new Error(`reset password of ${username}: ${reset.status} ${await reset.text()}`);
+    }
+  }
   return login(username, 'LabTest-pass-123!');
 }
 
@@ -98,6 +109,7 @@ async function main() {
 
   try {
     for (const n of nodes) {
+      await releaseTestMgmtIp({ apiBase, token: admin, ip: '127.0.0.1', sshPort: n.port, prefix: `swarm-node${n.i}` });
       const h = (await api('POST', '/hosts', { token: admin, /* SSH target is admin-only */ body: {
         hostname: `swarm-node${n.i}-${suffix}`, mgmtIp: '127.0.0.1', sshPort: n.port, firewallBackend: 'iptables', enabled: true,
         swarmCluster: `lab-${suffix}`, swarmRole: n.i === 1 ? 'manager' : 'worker', swarmAddr: n.ip, dockerPublishedPorts: true
