@@ -16,6 +16,15 @@ const publicKeyPath = `${privateKeyPath}.pub`;
 const projectName = 'segmentra-it';
 const apiBase = 'http://127.0.0.1:18080/api';
 const keepStack = process.argv.includes('--keep');
+// First three octets of the stack's /24 (SEGMENTRA_IT_NET, default 172.29.0). Change it when another Docker
+// network already uses that range ("Pool overlaps with other one on this address space"). docker compose reads
+// the same variable from the environment it inherits.
+const NET = process.env.SEGMENTRA_IT_NET || '172.29.0';
+if (!/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){2}$/.test(NET)) {
+  throw new Error(`SEGMENTRA_IT_NET must be three octets such as 172.29.0, got "${NET}"`);
+}
+process.env.SEGMENTRA_IT_NET = NET;
+const NET_RE = NET.replace(/\./g, '\\.');
 
 const users = {
   admin: { username: 'admin', password: 'admin123' },
@@ -24,9 +33,9 @@ const users = {
 };
 
 const hosts = [
-  { name: 'target-a', ip: '172.29.0.31', service: 'target-a', allowFrom: '172.29.0.32/32' },
-  { name: 'target-b', ip: '172.29.0.32', service: 'target-b', allowFrom: '172.29.0.33/32' },
-  { name: 'target-c', ip: '172.29.0.33', service: 'target-c', allowFrom: null }
+  { name: 'target-a', ip: `${NET}.31`, service: 'target-a', allowFrom: `${NET}.32/32` },
+  { name: 'target-b', ip: `${NET}.32`, service: 'target-b', allowFrom: `${NET}.33/32` },
+  { name: 'target-c', ip: `${NET}.33`, service: 'target-c', allowFrom: null }
 ];
 
 function log(message) {
@@ -196,7 +205,7 @@ async function prepareUsersAndSettings() {
       vlanTag: 999,
       name: 'integration-mgmt',
       description: 'Integration management subnet',
-      subnet: '172.29.0.0/24'
+      subnet: `${NET}.0/24`
     }
   });
 
@@ -412,7 +421,7 @@ async function verifyIptablesState(policies) {
   log('Inspecting deployed iptables rules in each target');
   for (const policy of policies) {
     const { stdout } = await execInService(policy.hostService, 'iptables-save');
-    if (!/-A SEGMENTRA-IN\b[^\n]*-s 172\.29\.0\.0\/24\b[^\n]*-p tcp\b[^\n]*--dport 22\b[^\n]*-j RETURN/.test(stdout)) {
+    if (!new RegExp(String.raw`-A SEGMENTRA-IN\b[^\n]*-s ${NET_RE}\.0\/24\b[^\n]*-p tcp\b[^\n]*--dport 22\b[^\n]*-j RETURN`).test(stdout)) {
       throw new Error(`Missing management SSH baseline on ${policy.hostName}`);
     }
     if (countLines(stdout, '-A INPUT -j SEGMENTRA-IN') !== 1 || countLines(stdout, '-A OUTPUT -j SEGMENTRA-OUT') !== 1) {
@@ -481,11 +490,11 @@ async function assertPing(sourceService, destinationIp, shouldSucceed) {
 
 async function verifyPingMatrix() {
   log('Running live ping checks between the targets');
-  await assertPing('target-b', '172.29.0.31', true);
-  await assertPing('target-a', '172.29.0.32', false);
-  await assertPing('target-c', '172.29.0.32', true);
-  await assertPing('target-b', '172.29.0.33', false);
-  await assertPing('target-a', '172.29.0.33', false);
+  await assertPing('target-b', `${NET}.31`, true);
+  await assertPing('target-a', `${NET}.32`, false);
+  await assertPing('target-c', `${NET}.32`, true);
+  await assertPing('target-b', `${NET}.33`, false);
+  await assertPing('target-a', `${NET}.33`, false);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -493,7 +502,7 @@ async function verifyPingMatrix() {
 // Firewall Learning and Policy Impact Analysis sessions with real captured traffic.
 // ---------------------------------------------------------------------------------------------
 
-const debianTarget = { name: 'target-d', ip: '172.29.0.34', service: 'target-d' };
+const debianTarget = { name: 'target-d', ip: `${NET}.34`, service: 'target-d' };
 
 async function execInServiceAllowFailure(service, ...args) {
   return dockerComposeAllowFailure('exec', '-T', service, ...args);
@@ -528,8 +537,8 @@ async function createDebianHostAndPolicy(operatorToken, approverToken, adminToke
     token: operatorToken,
     body: { orderIndex, direction: 'IN', action: 'ALLOW', protocol, ...(ports ? { ports } : {}), sourceType: 'CIDR', sourceValue, logMode: 'NONE', comment, usePolicyInterfaceScope: true }
   });
-  await rule(10, 'tcp', '8080', '172.29.0.32/32', 'web-from-b');
-  await rule(20, 'icmp', null, '172.29.0.31/32', 'ping-from-a');
+  await rule(10, 'tcp', '8080', `${NET}.32/32`, 'web-from-b');
+  await rule(20, 'icmp', null, `${NET}.31/32`, 'ping-from-a');
   await apiRequest('POST', `/policy-versions/${versionId}/submit-approval`, { token: operatorToken, body: {} });
   await apiRequest('POST', `/policy-versions/${versionId}/approve`, { token: approverToken, body: {} });
 
@@ -575,8 +584,8 @@ async function runAnsibleRound(adminToken, operatorToken, policy) {
     if (/\.secrets/.test(secrets.stdout)) throw new Error('The SSH key material was left behind in the bundle after the Ansible run');
 
     const { stdout } = await execInService(debianTarget.service, 'iptables-save');
-    if (!/-A SEGMENTRA-IN -s 172\.29\.0\.32\/32 -p tcp -m tcp --dport 8080 [^\n]*-j RETURN/.test(stdout)) throw new Error('Missing tcp/8080 allow rule on target-d');
-    if (!/-A SEGMENTRA-IN -s 172\.29\.0\.31\/32 -p icmp [^\n]*-j RETURN/.test(stdout)) throw new Error('Missing ICMP allow rule on target-d');
+    if (!new RegExp(String.raw`-A SEGMENTRA-IN -s ${NET_RE}\.32\/32 -p tcp -m tcp --dport 8080 [^\n]*-j RETURN`).test(stdout)) throw new Error('Missing tcp/8080 allow rule on target-d');
+    if (!new RegExp(String.raw`-A SEGMENTRA-IN -s ${NET_RE}\.31\/32 -p icmp [^\n]*-j RETURN`).test(stdout)) throw new Error('Missing ICMP allow rule on target-d');
     if (countLines(stdout, '-A INPUT -j SEGMENTRA-IN') !== 1) throw new Error('INPUT jump to SEGMENTRA-IN must exist exactly once on target-d');
     await verifyDebianTraffic();
 
@@ -603,9 +612,9 @@ function flowMatches(flows, predicate) {
 }
 
 function assertCapturedFlows(flows, context) {
-  if (!flowMatches(flows, (f) => f.sourceIp === '172.29.0.31' && f.protocol === 'icmp')) throw new Error(`${context}: ICMP from target-a was not captured`);
-  if (!flowMatches(flows, (f) => f.sourceIp === '172.29.0.32' && f.protocol === 'tcp' && f.destinationPort === 8080)) throw new Error(`${context}: tcp/8080 from target-b was not captured`);
-  if (!flowMatches(flows, (f) => f.sourceIp === '172.29.0.33' && f.protocol === 'tcp' && f.destinationPort === 9999)) throw new Error(`${context}: tcp/9999 from target-c was not captured`);
+  if (!flowMatches(flows, (f) => f.sourceIp === `${NET}.31` && f.protocol === 'icmp')) throw new Error(`${context}: ICMP from target-a was not captured`);
+  if (!flowMatches(flows, (f) => f.sourceIp === `${NET}.32` && f.protocol === 'tcp' && f.destinationPort === 8080)) throw new Error(`${context}: tcp/8080 from target-b was not captured`);
+  if (!flowMatches(flows, (f) => f.sourceIp === `${NET}.33` && f.protocol === 'tcp' && f.destinationPort === 9999)) throw new Error(`${context}: tcp/9999 from target-c was not captured`);
 }
 
 async function assertEnforcedRulesRestored(context) {
@@ -613,7 +622,7 @@ async function assertEnforcedRulesRestored(context) {
   const inChain = stdout.split('\n').filter((l) => l.startsWith('-A SEGMENTRA-IN '));
   if (inChain.some((l) => /FW-AUDIT/.test(l))) throw new Error(`${context}: log-only rules are still active on target-d`);
   if (!/-j DROP$/.test(inChain[inChain.length - 1] ?? '')) throw new Error(`${context}: SEGMENTRA-IN does not end with the enforced DROP on target-d`);
-  if (!/-A SEGMENTRA-IN -s 172\.29\.0\.32\/32 -p tcp -m tcp --dport 8080 [^\n]*-j RETURN/.test(stdout)) throw new Error(`${context}: the enforced tcp/8080 rule was not restored on target-d`);
+  if (!new RegExp(String.raw`-A SEGMENTRA-IN -s ${NET_RE}\.32\/32 -p tcp -m tcp --dport 8080 [^\n]*-j RETURN`).test(stdout)) throw new Error(`${context}: the enforced tcp/8080 rule was not restored on target-d`);
 }
 
 /**
@@ -707,19 +716,19 @@ async function verifyLogSources(operatorToken, policies, debianPolicy) {
   log('Peek at Logs: an accepted line and the real default deny of the enforced policy');
   const { stdout: enforced } = await execInService(debianTarget.service, 'iptables-save');
   if (!/-A SEGMENTRA-IN [^\n]*limit[^\n]*--log-prefix "SEGMENTRA: DENY default: "/.test(enforced)) throw new Error('Default deny logging: the rate-limited LOG rule is not deployed on target-d');
-  await execInService(debianTarget.service, 'sh', '-c', 'iptables -I SEGMENTRA-IN 1 -s 172.29.0.31 -p icmp -j LOG --log-prefix "SEGMENTRA: ALLOW it-ping: "');
+  await execInService(debianTarget.service, 'sh', '-c', `iptables -I SEGMENTRA-IN 1 -s ${NET}.31 -p icmp -j LOG --log-prefix "SEGMENTRA: ALLOW it-ping: "`);
   try {
     await execInServiceAllowFailure('target-c', 'ping', '-c', '1', '-W', '1', debianTarget.ip);
     await execInServiceAllowFailure('target-a', 'ping', '-c', '1', '-W', '1', debianTarget.ip);
     await new Promise((r) => setTimeout(r, 1500));
     const logs = await apiRequest('GET', `/compliance/hosts/${debianPolicy.hostId}/firewall-logs?limit=1000`, { token: operatorToken });
-    const find = (rule) => logs.entries.find((e) => e.rule === rule && e.sourceIp === (rule === 'default' ? '172.29.0.33' : '172.29.0.31'));
+    const find = (rule) => logs.entries.find((e) => e.rule === rule && e.sourceIp === (rule === 'default' ? `${NET}.33` : `${NET}.31`));
     if (find('default')?.action !== 'DENY' || find('default')?.logOnly) throw new Error(`Peek at Logs: default deny line wrong: ${JSON.stringify(find('default'))}`);
     if (await execInServiceAllowFailure('target-c', 'ping', '-c', '1', '-W', '1', debianTarget.ip).then((r) => r.code === 0)) throw new Error('Default deny logging: the ping from target-c must still be dropped');
     if (find('it-ping')?.action !== 'ALLOW' || find('it-ping')?.logOnly) throw new Error(`Peek at Logs: accepted line wrong: ${JSON.stringify(find('it-ping'))}`);
     if (!logs.entries.some((e) => e.logOnly)) throw new Error('Peek at Logs: earlier log-only lines are not marked');
   } finally {
-    await execInServiceAllowFailure(debianTarget.service, 'sh', '-c', 'iptables -D SEGMENTRA-IN -s 172.29.0.31 -p icmp -j LOG --log-prefix "SEGMENTRA: ALLOW it-ping: "');
+    await execInServiceAllowFailure(debianTarget.service, 'sh', '-c', `iptables -D SEGMENTRA-IN -s ${NET}.31 -p icmp -j LOG --log-prefix "SEGMENTRA: ALLOW it-ping: "`);
   }
 }
 
@@ -777,7 +786,10 @@ async function verifyManagedHostSkipsReadiness(operatorToken, policy) {
  */
 async function verifyScheduledReadiness(adminToken, operatorToken, approverToken) {
   log('Readiness check: scheduled deployments');
-  const host = (await apiRequest('POST', '/hosts', { token: adminToken, body: { hostname: 'sched-fresh', mgmtIp: '172.29.0.33', sshPort: 22, firewallBackend: 'iptables', enabled: true } })).host;
+  // A second address on target-c: management IPs are unique in the inventory (409 mgmt_ip_taken), so the fresh
+  // host record cannot reuse target-c's own address.
+  await execInService('target-c', 'sh', '-c', `dev=$(ip -o -4 addr show | awk '/ ${NET}\\.33\\//{print $2; exit}'); ip addr add ${NET}.35/24 dev "$dev"`);
+  const host = (await apiRequest('POST', '/hosts', { token: adminToken, body: { hostname: 'sched-fresh', mgmtIp: `${NET}.35`, sshPort: 22, firewallBackend: 'iptables', enabled: true } })).host;
   const set = (await apiRequest('POST', '/policy-sets', { token: operatorToken, body: { name: 'Scheduled readiness', scopeType: 'HOST_LIST', hostIds: [host.id] } })).policySet;
   const version = (await apiRequest('POST', `/policy-sets/${set.id}/versions`, { token: operatorToken, body: { changeSummary: 'test', interfaceScopeType: 'ALL_INTERFACES' } })).version;
   await apiRequest('POST', `/policy-versions/${version.id}/submit-approval`, { token: operatorToken, body: { allowEmpty: true } });
@@ -787,7 +799,7 @@ async function verifyScheduledReadiness(adminToken, operatorToken, approverToken
   const receiver = "import http.server as h\nclass R(h.BaseHTTPRequestHandler):\n  def do_POST(s):\n    b=s.rfile.read(int(s.headers.get('content-length',0)))\n    open('/tmp/webhooks.log','ab').write(b+b'\\n')\n    s.send_response(200);s.end_headers()\n  def log_message(*a):pass\nh.HTTPServer(('',8099),R).serve_forever()";
   await execInService('siem-receiver', 'sh', '-c', `touch /tmp/webhooks.log; nohup python3 -c "${receiver.replace(/"/g, '\\"')}" >/dev/null 2>&1 &`);
   await delay(1000);
-  const channel = (await apiRequest('POST', '/notifications/channels', { token: adminToken, body: { name: 'it-webhook', type: 'webhook', config: { url: 'http://172.29.0.40:8099/hook' }, enabled: true } })).channel;
+  const channel = (await apiRequest('POST', '/notifications/channels', { token: adminToken, body: { name: 'it-webhook', type: 'webhook', config: { url: `http://${NET}.40:8099/hook` }, enabled: true } })).channel;
   for (const eventType of ['DEPLOYMENT_STARTED', 'DEPLOYMENT_FAILED']) {
     await apiRequest('POST', `/notifications/channels/${channel.id}/rules`, { token: adminToken, body: { eventType, enabled: true } });
   }
@@ -843,7 +855,7 @@ async function enableSiem(adminToken) {
   for (const protocol of ['tcp', 'udp']) {
     const created = await apiRequest('POST', '/integrations', {
       token: adminToken,
-      body: { type: 'siem', provider: 'syslog', name: `it-siem-${protocol}`, enabled: true, config: { host: '172.29.0.40', port: 514, protocol } }
+      body: { type: 'siem', provider: 'syslog', name: `it-siem-${protocol}`, enabled: true, config: { host: `${NET}.40`, port: 514, protocol } }
     });
     ids[protocol] = created.integration.id;
   }
