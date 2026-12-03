@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Segmentra is an open-source, self-hosted microsegmentation tool for Linux: intent-based allow/deny policies compiled to nftables, iptables, firewalld and UFW, with approvals, versioning and audit trails.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<title>Segmentra</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+/* VOICE occasion: an open-source product landing page, confident and calm
+   IDEA the Segmentra mark itself: a grid of squares, each a server, grouped into segments
+   PICTURE a live segment map: three tiers of servers, allowed flows in olive, a blocked shortcut in brick, the management network above
+   COLOUR Segmentra earth tones: dark brown field #2b2218, cream ground, gold accent, olive = allowed, brick = denied
+   TYPE Outfit 700 display + Inter text (JetBrains Mono for commands)
+   LAYOUT laptop: brown hero with title left, facts right, segment map full width beneath; phone: title, map (stacked tiers), buttons */
+:root{color-scheme:light dark;--bg:light-dark(#f7f4ef,#17120d);--card:light-dark(#fdfcf9,#221a13);--ink:light-dark(#292018,#efe7da);--muted:light-dark(#5c4633,#bfae95);--line:light-dark(#d4c9b8,#3d2e1e);--gold:light-dark(#8b6914,#d1ad52);--ok:light-dark(#5a7a3a,#93b56b);--deny:light-dark(#a63d2f,#d9705f);--hero:#2b2218;--hero-ink:#f7f4ef;--hero-mute:#cbbda6;--hero-gold:#c9a24e}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+a{color:inherit}
+h1,h2,h3{font-family:Outfit,Inter,sans-serif;letter-spacing:-.02em;line-height:1.08;margin:0}
+h2{font-size:clamp(28px,3.4vw,40px);margin-bottom:12px}
+h3{font-size:19px;margin-bottom:6px}
+p{margin:0 0 12px}
+code,pre{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:14px}
+.band{padding-block:clamp(40px,6vw,88px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+.lead{font-size:18px;color:var(--muted);max-width:62ch}
+.hero{background:var(--hero);color:var(--hero-ink);margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:calc(env(safe-area-inset-top,0px) + 20px)}
+nav{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:clamp(32px,5vw,64px)}
+.brand{display:flex;align-items:center;gap:12px;text-decoration:none;font:700 26px/1 Outfit,sans-serif;letter-spacing:-.02em}
+.brand svg{width:34px;height:34px;flex:none}
+.links{display:flex;gap:22px;flex-wrap:wrap;font-size:15px}
+.links a{text-decoration:none;color:var(--hero-mute)}
+.links a:hover{color:var(--hero-ink)}
+.top{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:clamp(24px,4vw,64px);align-items:end}
+.hero h1{font-size:clamp(38px,5.4vw,64px);max-width:15ch}
+.hero .lead{color:var(--hero-mute);margin-top:18px}
+.cta{display:flex;gap:12px;flex-wrap:wrap;margin-top:26px}
+.btn{display:inline-flex;align-items:center;gap:10px;padding:12px 20px;border-radius:10px;font-weight:600;text-decoration:none;min-height:46px}
+.btn.primary{background:var(--hero-gold);color:#20190f}
+.btn.primary:hover{background:#dcb763}
+.btn.ghost{border:1px solid #6b5a45;color:var(--hero-ink)}
+.btn.ghost:hover{border-color:var(--hero-gold)}
+.btn svg{width:18px;height:18px}
+.facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;background:#4a3c2d;border:1px solid #4a3c2d;border-radius:12px;overflow:hidden}
+.facts div{background:var(--hero);padding:16px 18px}
+.facts b{display:block;font:700 24px/1.15 Outfit,sans-serif;color:var(--hero-ink)}
+.facts span{font-size:14px;color:var(--hero-mute)}
+.fig{position:relative;height:clamp(300px,34vw,380px);margin-top:clamp(28px,4vw,48px)}
+.fig svg{position:absolute;inset:0;width:100%;height:100%}
+.fig svg text{font-family:Inter,sans-serif;font-size:14px;paint-order:stroke;stroke:var(--hero);stroke-width:4px}
+.legend{display:flex;gap:22px;flex-wrap:wrap;margin-top:14px;font-size:14px;color:var(--hero-mute)}
+.legend i{display:inline-block;width:22px;height:0;border-top:3px solid;vertical-align:middle;margin-right:8px}
+.wip{margin:0 0 18px;padding:10px 14px;border:1px solid #6b5a45;border-left:4px solid var(--hero-gold);border-radius:8px;background:#352a1f;color:var(--hero-mute);font-size:14px}
+.wip b{color:var(--hero-ink)}
+.oss{background:var(--card);border-bottom:1px solid var(--line)}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(24px,5vw,72px);align-items:start}
+.checks{list-style:none;padding:0;margin:0;display:grid;gap:12px}
+.checks li{padding-left:30px;position:relative}
+.checks li::before{content:"";position:absolute;left:0;top:5px;width:16px;height:16px;border-radius:4px;background:var(--gold)}
+.checks.ok li::before{background:var(--ok)}
+.checks.warn li::before{background:var(--deny)}
+.steps{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;margin-top:36px;position:relative}
+.step{padding:0 18px 0 0}
+.step .dot{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.step .dot b{width:44px;height:44px;border-radius:10px;background:var(--hero);color:var(--hero-ink);display:grid;place-items:center;font:700 18px Outfit,sans-serif;flex:none}
+.step .dot b.g{background:var(--gold);color:#fff}
+.step .dot hr{flex:1;border:0;border-top:2px dashed var(--line);margin:0}
+.step p{color:var(--muted);font-size:15px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:32px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px}
+.card ul{margin:8px 0 0;padding-left:18px;color:var(--muted);font-size:15px}
+.card li{margin-bottom:6px}
+.mark{display:inline-grid;grid-template-columns:repeat(2,9px);gap:3px;margin-bottom:12px}
+.mark i{width:9px;height:9px;border-radius:2px;background:var(--ink)}
+.mark i:nth-child(2){background:var(--gold)}
+.fw{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:22px 0 28px}
+.fw div{border:1px solid var(--line);border-radius:12px;padding:16px;background:var(--card)}
+.fw b{font:700 20px/1.2 Outfit,sans-serif;display:block}
+.fw span{font-size:14px;color:var(--muted)}
+.prod{background:var(--hero);color:var(--hero-ink)}
+.prod .lead{color:var(--hero-mute)}
+.prod ol{counter-reset:s;list-style:none;padding:0;margin:28px 0 0;display:grid;gap:14px}
+.prod ol li{counter-increment:s;display:grid;grid-template-columns:48px minmax(0,1fr);gap:14px;align-items:start}
+.prod ol li::before{content:counter(s);width:40px;height:40px;border-radius:10px;background:var(--hero-gold);color:#20190f;display:grid;place-items:center;font:700 18px Outfit,sans-serif}
+.prod ol p{color:var(--hero-mute);margin:4px 0 0}
+.prod pre{background:#1d1711;border:1px solid #4a3c2d;border-radius:10px;padding:14px 16px;margin:10px 0 0;overflow-x:auto;color:#efe3cc;line-height:1.55}
+.panes{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;margin-top:36px}
+.pane{border:1px solid #4a3c2d;border-radius:14px;padding:22px;background:#241c14}
+.pane h3{color:var(--hero-ink)}
+.pane .checks li{color:var(--hero-mute)}
+.pane .checks.ok li::before{background:#93b56b}
+.pane .checks.warn li::before{background:#d9705f}
+.note{font-size:14px;color:var(--hero-mute);margin-top:14px}
+.end{text-align:left}
+.end .row{display:flex;justify-content:space-between;align-items:center;gap:24px;flex-wrap:wrap}
+.end .btn.primary{background:var(--gold);color:#fff}
+footer{border-top:1px solid var(--line);color:var(--muted);font-size:14px}
+footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+@media(max-width:900px){.top,.split,.panes{grid-template-columns:minmax(0,1fr)}.steps{grid-template-columns:minmax(0,1fr);gap:18px}.step .dot hr{display:none}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.fw{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.grid{grid-template-columns:minmax(0,1fr)}.links{display:none}.fig{height:520px}}
+@media(prefers-reduced-motion:reduce){.fig .tok{display:none}}
+</style>
+</head>
+<body>
+<header class="hero band">
+  <div class="wrap">
+    <p class="wip" role="note"><b>Work in progress.</b> Segmentra is under active development: features, documentation and this page are still changing. Try it in a lab or a staged pilot first.</p>
+    <nav>
+      <a class="brand" href="#top" aria-label="Segmentra home">
+        <svg viewBox="0 0 1020 1020" aria-hidden="true"><rect width="1020" height="1020" rx="184" fill="#fdfcf9"/><g fill="#2b2218"><rect x="285" y="70" width="150" height="150" rx="25"/><rect x="465" y="70" width="150" height="150" rx="25"/><rect x="645" y="70" width="150" height="150" rx="25"/><rect x="285" y="250" width="150" height="150" rx="25"/><rect x="285" y="430" width="150" height="150" rx="25"/><rect x="645" y="430" width="150" height="150" rx="25"/><rect x="645" y="610" width="150" height="150" rx="25"/><rect x="285" y="790" width="150" height="150" rx="25"/><rect x="465" y="790" width="150" height="150" rx="25"/><rect x="645" y="790" width="150" height="150" rx="25"/></g><rect x="465" y="430" width="150" height="150" rx="25" fill="#a08c5f"/></svg>
+        segmentra
+      </a>
+      <div class="links"><a href="#how">How it works</a><a href="#features">Features</a><a href="#compliance">Compliance</a><a href="#production">Production</a><a href="https://github.com/mbelsis/Segmentra">GitHub</a></div>
+    </nav>
+    <div class="top" id="top">
+      <div>
+        <h1>Microsegmentation for your Linux fleet</h1>
+        <p class="lead">Write who may talk to whom once. Segmentra turns it into firewall rules on every server, with approvals, versions and a full audit trail. Free and open source.</p>
+        <div class="cta">
+          <a class="btn primary" href="https://github.com/mbelsis/Segmentra"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.6 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 0z"/></svg>View on GitHub</a>
+          <a class="btn ghost" href="#production">Test it in production</a>
+        </div>
+      </div>
+      <div class="facts" aria-label="Key facts">
+        <div><b>Apache-2.0</b><span>Open source, free to use</span></div>
+        <div><b>Self-hosted</b><span>Runs on your own servers</span></div>
+        <div><b>4 backends</b><span>nftables, iptables, firewalld, UFW</span></div>
+        <div><b>2 executors</b><span>SSH direct or Ansible</span></div>
+      </div>
+    </div>
+    <div class="fig" id="map" role="img" aria-label="Segment map: web servers may reach app servers on tcp/8080, app servers may reach the database on tcp/5432, web servers trying to reach the database directly are blocked, and the management network may reach every server over SSH."><svg id="mapsvg"></svg></div>
+    <div class="legend"><span><i style="border-color:#93b56b"></i>Allowed by policy</span><span><i style="border-color:#d9705f;border-top-style:dashed"></i>Blocked by default deny</span><span><i style="border-color:#c9a24e;border-top-style:dotted"></i>Management SSH, always kept open</span></div>
+  </div>
+</header>
+
+<section class="oss band">
+  <div class="wrap split">
+    <div>
+      <h2>Open source, on your own servers</h2>
+      <p class="lead">Segmentra is free software under the Apache License 2.0. You can read every line, run it on your own servers, change it and share it. Your policies, credentials and logs stay inside your network.</p>
+    </div>
+    <ul class="checks">
+      <li><b>Read the code.</b> Firewall changes on production servers deserve full transparency: the compiler, the executors and the scripts that run on your hosts are all on GitHub.</li>
+      <li><b>No vendor lock-in.</b> Rules are plain nftables, iptables, firewalld or UFW. Remove Segmentra and the servers keep standard firewalls.</li>
+      <li><b>Contribute.</b> Report issues, suggest features or send pull requests on <a href="https://github.com/mbelsis/Segmentra">github.com/mbelsis/Segmentra</a>.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band" id="how">
+  <div class="wrap">
+    <h2>How it works</h2>
+    <p class="lead">One policy describes the traffic you want. Segmentra compiles it for each host's firewall and keeps checking that the host still matches.</p>
+    <div class="steps">
+      <div class="step"><div class="dot"><b>1</b><hr></div><h3>Inventory</h3><p>Add servers by hand, CSV or SSH discovery. Group them with tags, VLANs and policy sets; tag rules keep groups up to date.</p></div>
+      <div class="step"><div class="dot"><b>2</b><hr></div><h3>Write policy</h3><p>Allow or deny by host, tag, VLAN or CIDR, port and protocol. Start from templates, learn traffic first, or keep policies as code.</p></div>
+      <div class="step"><div class="dot"><b class="g">3</b><hr></div><h3>Approve</h3><p>A second person approves each version. Risky rules are flagged, and a changed rule set can't be deployed on an old approval.</p></div>
+      <div class="step"><div class="dot"><b>4</b><hr></div><h3>Deploy</h3><p>Rules are compiled per host and applied over SSH or Ansible: readiness checks first, canary waves, automatic rollback if SSH is lost.</p></div>
+      <div class="step"><div class="dot"><b>5</b></div><h3>Verify</h3><p>Drift detection compares live rules with the expected ones. Logs, active rules and history are one click away for each host.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="features" style="padding-top:0">
+  <div class="wrap">
+    <h2>Features and capabilities</h2>
+    <div class="grid">
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Policies and approvals</h3><ul><li>Versioned policy sets: draft, approval, deployment, archive</li><li>Four roles: viewer, operator, approver, admin</li><li>High-risk rule detection and two-person approval</li><li>Temporary policies that notify, remove or revert when they expire</li></ul></div>
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Safe deployment</h3><ul><li>nftables, iptables, firewalld and UFW backends</li><li>SSH direct or Ansible executor, one host lock at a time</li><li>Readiness checks, canary and progressive rollout</li><li>Rules persist across reboots; lockout auto-revert</li></ul></div>
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Visibility</h3><ul><li>Firewall Learning: log-only mode to see real traffic first</li><li>Policy Impact Analysis before you enforce</li><li>Drift detection, live rules and firewall logs per host</li><li>Topology and troubleshooting of a single flow</li></ul></div>
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Beyond servers</h3><ul><li>Kubernetes NetworkPolicies, applied to your clusters</li><li>Docker Swarm nodes and published ports</li><li>IoT and OT gateways with FORWARD rules and device coverage</li><li>Enforcement points for network devices</li></ul></div>
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Integrations</h3><ul><li>LDAP and Active Directory login</li><li>Audit log to your SIEM as RFC 5424 syslog over TCP</li><li>Webhook and chat notifications</li><li>Threat intelligence blocklists (AbuseIPDB)</li></ul></div>
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Operations</h3><ul><li>Policy as code: export, plan and apply from CI</li><li>Backup and restore of the whole configuration</li><li>One-command install for development or production</li><li>Hardened Docker setup with read-only containers</li></ul></div>
+    </div>
+  </div>
+</section>
+
+<section class="band oss" id="compliance">
+  <div class="wrap">
+    <h2>Compliance and protection</h2>
+    <p class="lead">Segmentra produces signed compliance reports from what it actually knows: coverage of your fleet, approvals, drift, audit events and credentials. Each control shows its evidence, and gaps are stated plainly.</p>
+    <div class="fw">
+      <div><b>PCI DSS</b><span>v4.0</span></div>
+      <div><b>ISO/IEC 27001</b><span>2022, Annex A</span></div>
+      <div><b>SOC 2</b><span>Trust Services Criteria</span></div>
+      <div><b>HIPAA</b><span>Security Rule</span></div>
+    </div>
+    <div class="split">
+      <ul class="checks">
+        <li><b>Encrypted secrets.</b> SSH keys, passwords, LDAP and cluster credentials are stored with AES-256-GCM under your own key.</li>
+        <li><b>Separation of duties.</b> Nobody approves their own changes; scope changes after approval need a new approval.</li>
+        <li><b>Complete audit trail.</b> Every change is logged with who, what and when, and forwarded to your SIEM.</li>
+      </ul>
+      <ul class="checks">
+        <li><b>Tamper-evident reports.</b> Each stored report carries an HMAC and can't be edited or deleted.</li>
+        <li><b>No lockouts.</b> The management network always keeps SSH, and a lost connection rolls the rules back.</li>
+        <li><b>Hardened by default.</b> Non-root containers, pinned SSH host keys, rate-limited logins, strict input checks.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="prod band" id="production">
+  <div class="wrap">
+    <h2>Test it in production</h2>
+    <p class="lead">Segmentra 1.0 is tested end to end against real firewalls, real traffic and real reboots, but it is still a work in progress. Bring it to production as a staged pilot: start small, keep a way back, and widen in waves.</p>
+    <ol>
+      <li><div><h3>Install the hardened setup</h3><p>Production mode generates the secrets into <code>.env</code>. Back that file up: it holds the key that encrypts your credentials.</p>
+<pre>git clone https://github.com/mbelsis/Segmentra.git
+cd Segmentra
+./install.sh --production
+docker compose -f docker-compose.yml -f docker-compose.hardened.yml up -d --build</pre></div></li>
+      <li><div><h3>Secure the edges</h3><p>Put the web UI behind TLS, send the audit log to your SIEM over TCP, and schedule database backups with <code>scripts/segmentra-backup.sh dump</code>.</p></div></li>
+      <li><div><h3>Pilot on 5 to 10 non-critical servers</h3><p>Use SSH key credentials. Run Firewall Learning first to see real traffic, then write the policy from what you saw.</p></div></li>
+      <li><div><h3>Enforce with a safety net</h3><p>Deploy with an expiry date and the REVERT action, roll out in canary waves, and keep console access to the first hosts.</p></div></li>
+      <li><div><h3>Widen in waves</h3><p>Add more servers group by group. Before critical systems, have the code reviewed by an independent security team.</p></div></li>
+    </ol>
+    <div class="panes">
+      <div class="pane"><h3>Tested</h3><ul class="checks ok">
+        <li>Rules loaded into real nftables, iptables, firewalld and UFW</li>
+        <li>Deployments over SSH and Ansible with live traffic, drift and rollback</li>
+        <li>Policy expiry through real reboots on Debian and Rocky Linux VMs</li>
+        <li>416 unit tests and every integration suite in the repository</li>
+      </ul></div>
+      <div class="pane"><h3>Not proven yet</h3><ul class="checks warn">
+        <li>An independent security review or penetration test</li>
+        <li>Fleets of hundreds of servers and load testing</li>
+        <li>High availability: one API instance is the supported setup</li>
+        <li>Canary rollout for the Ansible executor</li>
+      </ul></div>
+    </div>
+    <p class="note">Test results as of 3 December 2026. Details and limits are in <a href="https://github.com/mbelsis/Segmentra/blob/main/docs/testing-status.md">docs/testing-status.md</a> and <a href="https://github.com/mbelsis/Segmentra/blob/main/docs/security.md">docs/security.md</a>.</p>
+  </div>
+</section>
+
+<section class="band end">
+  <div class="wrap row">
+    <div><h2>Segment your servers, in the open</h2><p class="lead">Star the project, try it in a lab, and tell us what you need.</p></div>
+    <a class="btn primary" href="https://github.com/mbelsis/Segmentra">Get Segmentra on GitHub</a>
+  </div>
+</section>
+
+<footer class="band" style="padding-block:24px">
+  <div class="wrap row"><span>Segmentra · Apache License 2.0</span><span><a href="https://github.com/mbelsis/Segmentra">GitHub</a> · <a href="https://github.com/mbelsis/Segmentra/issues">Issues</a> · <a href="https://github.com/mbelsis/Segmentra/blob/main/docs/installation.md">Installation guide</a></span></div>
+</footer>
+
+<script>
+{
+  const box = document.getElementById('map');
+  const s = document.getElementById('mapsvg');
+  const C = { ink: '#f7f4ef', mute: '#cbbda6', zone: '#362b20', edge: '#5a4a38', srv: '#efe3cc', gold: '#c9a24e', ok: '#93b56b', deny: '#d9705f' };
+  const tiers = [
+    { name: 'Web tier', tag: 'nftables', n: 6 },
+    { name: 'App tier', tag: 'iptables', n: 4 },
+    { name: 'Database', tag: 'firewalld', n: 2 }
+  ];
+  const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const label = (x, y, t, fill, anchor = 'middle', weight = 500) => `<text x="${x}" y="${y}" fill="${fill}" text-anchor="${anchor}" font-weight="${weight}">${t}</text>`;
+  const servers = (z, n) => {
+    const cols = n > 2 ? 3 : 2, rows = Math.ceil(n / cols), sz = Math.min(30, (z.w - 40) / cols - 10, (z.h - 92) / rows - 10);
+    const gw = cols * sz + (cols - 1) * 10, x0 = z.x + (z.w - gw) / 2, y0 = z.y + 44 + ((z.h - 92) - (rows * sz + (rows - 1) * 10)) / 2;
+    let out = '';
+    for (let i = 0; i < n; i++) out += `<rect x="${x0 + (i % cols) * (sz + 10)}" y="${y0 + Math.floor(i / cols) * (sz + 10)}" width="${sz}" height="${sz}" rx="${sz * .18}" fill="${i === 0 ? C.gold : C.srv}"/>`;
+    return out;
+  };
+  const token = (id, dur, color) => motion ? `<circle class="tok" r="5" fill="${color}"><animateMotion dur="${dur}s" repeatCount="indefinite"><mpath href="#${id}"/></animateMotion></circle>` : '';
+  const draw = () => {
+    const W = box.clientWidth, H = box.clientHeight, vert = W < 560;
+    const mgH = 40, top = mgH + 34, gap = vert ? 46 : Math.max(70, W * .09);
+    let zones;
+    if (!vert) {
+      const zw = (W - 2 * gap) / 3, zh = H - top - 46;
+      zones = tiers.map((t, i) => ({ ...t, x: i * (zw + gap), y: top, w: zw, h: zh }));
+    } else {
+      const zh = (H - top - 2 * gap - 10) / 3, zw = W - 70;
+      zones = tiers.map((t, i) => ({ ...t, x: 0, y: top + i * (zh + gap), w: zw, h: zh }));
+    }
+    let g = `<defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="${C.ok}"/></marker></defs>`;
+    g += `<rect x="0" y="0" width="${W}" height="${mgH}" rx="10" fill="none" stroke="${C.gold}" stroke-dasharray="2 5" stroke-width="2"/>`;
+    g += label(14, 25, 'Management VLAN · SSH to every host', C.gold, 'start', 600);
+    zones.forEach((z) => {
+      const cx = vert ? z.x + z.w - 26 : z.x + z.w / 2;
+      g += `<path d="M${cx} ${mgH} V${z.y}" stroke="${C.gold}" stroke-width="2" stroke-dasharray="2 5" fill="none"/>`;
+      g += `<rect x="${z.x}" y="${z.y}" width="${z.w}" height="${z.h}" rx="14" fill="${C.zone}" stroke="${C.edge}"/>`;
+      g += label(z.x + 16, z.y + 28, z.name, C.ink, 'start', 600);
+      g += label(z.x + z.w - 14, z.y + 28, z.tag, C.mute, 'end', 400);
+      g += servers(z, z.n);
+      g += label(z.x + 16, z.y + z.h - 16, 'default deny', C.mute, 'start', 400);
+    });
+    const [a, b, c] = zones;
+    let p1, p2, p3, l1, l2, l3;
+    if (!vert) {
+      const y = a.y + a.h * .5;
+      p1 = `M${a.x + a.w} ${y} H${b.x - 4}`; p2 = `M${b.x + b.w} ${y} H${c.x - 4}`;
+      const by = a.y + a.h + 26;
+      p3 = `M${a.x + a.w * .5} ${a.y + a.h} V${by} H${c.x + c.w * .5 - 40}`;
+      l1 = [(a.x + a.w + b.x) / 2, y - 12]; l2 = [(b.x + b.w + c.x) / 2, y - 12]; l3 = [(b.x + b.w / 2), by - 8];
+    } else {
+      const x = 40;
+      p1 = `M${x} ${a.y + a.h} V${b.y - 4}`; p2 = `M${x} ${b.y + b.h} V${c.y - 4}`;
+      const bx = a.x + a.w + 20;
+      p3 = `M${a.x + a.w} ${a.y + a.h * .5} H${bx} V${c.y + c.h * .5 - 30}`;
+      l1 = [x + 14, (a.y + a.h + b.y) / 2 + 5]; l2 = [x + 14, (b.y + b.h + c.y) / 2 + 5]; l3 = null;
+    }
+    g += `<path id="f1" d="${p1}" stroke="${C.ok}" stroke-width="3" fill="none" marker-end="url(#ah)"/>`;
+    g += `<path id="f2" d="${p2}" stroke="${C.ok}" stroke-width="3" fill="none" marker-end="url(#ah)"/>`;
+    g += `<path d="${p3}" stroke="${C.deny}" stroke-width="3" fill="none" stroke-dasharray="7 6"/>`;
+    const end = p3.split(/[HV ]/).filter(Boolean);
+    const ex = !vert ? c.x + c.w * .5 - 40 : a.x + a.w + 20, ey = !vert ? a.y + a.h + 26 : c.y + c.h * .5 - 30;
+    g += `<path d="M${ex - 9} ${ey - 9}l18 18M${ex + 9} ${ey - 9}l-18 18" stroke="${C.deny}" stroke-width="4" stroke-linecap="round"/>`;
+    g += label(l1[0], l1[1], 'tcp/8080', C.ok, vert ? 'start' : 'middle', 600);
+    g += label(l2[0], l2[1], 'tcp/5432', C.ok, vert ? 'start' : 'middle', 600);
+    if (l3) g += label(l3[0], l3[1], 'web → database: blocked', C.deny, 'middle', 600);
+    else g += `<text x="${ex - 6}" y="${ey + 30}" fill="${C.deny}" text-anchor="end" font-weight="600" font-family="Inter,sans-serif" font-size="14">blocked</text>`;
+    g += token('f1', 2.6, C.ok) + token('f2', 2.6, C.ok);
+    s.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    s.innerHTML = g;
+    void end;
+  };
+  const ro = new ResizeObserver(draw);
+  ro.observe(box);
+}
+</script>
+
+</body>
+</html>
