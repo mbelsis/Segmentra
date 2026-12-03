@@ -2,6 +2,15 @@ import { useState, useEffect } from 'react';
 import { api, errorMessage } from '../lib/api';
 
 /** Parse a JSON object from a textarea. Returns an error message instead of silently falling back to {}. */
+/** SIEM transport as the API uses it: a config without "protocol" is UDP (integrations created before TCP became the default). */
+function siemUsesUdp(config: unknown): boolean {
+  let c: any = config;
+  if (typeof c === 'string') { try { c = JSON.parse(c); } catch { return false; } }
+  return !c || c.protocol !== 'tcp';
+}
+
+const UDP_WARNING_TEXT = 'UDP: Segmentra cannot tell whether events arrive, so events lost while the SIEM is down or the network drops them are never resent. Use TCP if your collector supports it.';
+
 function parseConfigJson(text: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
   if (!text.trim()) return { ok: false, error: 'Configuration JSON is required (use {} if none is needed).' };
   let parsed: unknown;
@@ -17,7 +26,7 @@ function parseConfigJson(text: string): { ok: true; value: Record<string, unknow
 }
 
 const INTEGRATION_TYPES = [
-  { value: 'siem', label: 'SIEM (Syslog Forwarder)', active: true, hint: 'Config: {"host": "siem.company.com", "port": 514, "protocol": "udp", "facility": 13, "severity": 6}' },
+  { value: 'siem', label: 'SIEM (Syslog Forwarder)', active: true, hint: 'Config: {"host": "siem.company.com", "port": 514, "protocol": "tcp", "facility": 13, "severity": 6}' },
   { value: 'threat_intel', label: 'Threat Intelligence (AbuseIPDB)', active: true, hint: 'Config: {"apiKey": "your-abuseipdb-key", "confidenceMinimum": 90, "maxResults": 100, "expiryDays": 7, "autoBlock": false}' },
   { value: 'soar', label: 'SOAR (planned)', active: false, hint: 'Not yet implemented — requires custom adapter' },
   { value: 'vulnerability_db', label: 'Vulnerability DB (planned)', active: false, hint: 'Not yet implemented — requires custom adapter' },
@@ -170,8 +179,14 @@ export function IntegrationsPage() {
               />
               {configError && <div style={{ color: '#a63d2f', fontSize: '12.5px', marginTop: 4 }}>{configError}</div>}
               {form.type === 'siem' && (
-                <small>Forward all audit events as RFC 5424 syslog messages. Protocol: udp (default) or tcp. Facility: 13=audit (default). Severity: 6=info (default).</small>
+                <small>Forward all audit events as RFC 5424 syslog messages. Protocol: tcp (default; delivery is confirmed and failed events are resent) or udp. Facility: 13=audit (default). Severity: 6=info (default).</small>
               )}
+              {form.type === 'siem' && (() => {
+                const parsed = parseConfigJson(form.config);
+                return parsed.ok && (parsed.value as any).protocol === 'udp' ? (
+                  <div role="alert" style={{ color: '#8a5a00', background: '#fff6e0', border: '1px solid #e8cf8f', borderRadius: 6, padding: '6px 10px', fontSize: '12.5px', marginTop: 6 }}>{UDP_WARNING_TEXT}</div>
+                ) : null;
+              })()}
               {form.type === 'threat_intel' && (
                 <small>Get a free API key at <a href="https://www.abuseipdb.com" target="_blank" rel="noopener noreferrer" style={{ color: '#8b6914' }}>abuseipdb.com</a>. Set autoBlock: true and autoBlockPolicySetId to auto-create DENY rules from blocklist.</small>
               )}
@@ -206,6 +221,9 @@ export function IntegrationsPage() {
                       <td>
                         <span style={{ color: i.enabled ? '#5a7a3a' : '#97846c', fontWeight: 600, fontSize: '12.5px' }}>{i.enabled ? 'Enabled' : 'Disabled'}</span>
                         {i.last_sync_status && <span style={{ marginLeft: 6, fontSize: '11px', color: '#97846c' }}>({i.last_sync_status})</span>}
+                        {i.type === 'siem' && siemUsesUdp(i.config) && (
+                          <span title={UDP_WARNING_TEXT} style={{ marginLeft: 6, fontSize: '11px', fontWeight: 600, color: '#8a5a00', background: '#fff6e0', border: '1px solid #e8cf8f', borderRadius: 4, padding: '1px 5px' }}>UDP: delivery not confirmed</span>
+                        )}
                       </td>
                       <td style={{ fontSize: '12.5px', color: '#78644e' }}>{i.last_sync_at ? new Date(i.last_sync_at).toLocaleString() : 'Never'}</td>
                       <td onClick={e => e.stopPropagation()}>

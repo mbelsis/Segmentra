@@ -14,8 +14,13 @@ import {
   secretsKeptForNewDestination,
   storeFullConfig,
 } from '../services/config-secrets.js';
-import { invalidateSiemIntegrationCache, siemDestinationError } from '../services/siem-forwarder.js';
+import { invalidateSiemIntegrationCache, SIEM_UDP_WARNING, siemDestinationError, siemProtocol } from '../services/siem-forwarder.js';
 import { threatIntelConfigError } from '../services/threat-intel-abuseipdb.js';
+
+/** `{ warning }` for a SIEM integration that sends over UDP, otherwise `{}`. */
+function transportWarning(type: string, config: unknown): { warning?: string } {
+  return type === 'siem' && siemProtocol(config) === 'udp' ? { warning: SIEM_UDP_WARNING } : {};
+}
 
 /** Type-specific checks of a (merged) integration config. Returns an error message or null. */
 function integrationConfigError(type: string, config: Record<string, any>): string | null {
@@ -112,6 +117,9 @@ integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
   const parsed = integrationSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
+  // TCP is the default for new SIEM integrations (delivery is confirmed and failed events are resent).
+  // Existing integrations without a protocol keep UDP (siemProtocol), so an upgrade never moves them.
+  if (b.type === 'siem' && b.config.protocol === undefined) b.config = { ...b.config, protocol: 'tcp' };
   const configError = integrationConfigError(b.type, b.config);
   if (configError) return res.status(400).json({ error: 'invalid_config', message: configError });
 
@@ -142,7 +150,7 @@ integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
   });
 
   invalidateSiemIntegrationCache();
-  res.status(201).json({ integration: redactIntegration(rows[0]) });
+  res.status(201).json({ integration: redactIntegration(rows[0]), ...transportWarning(b.type, b.config) });
 });
 
 // Update integration
@@ -158,9 +166,11 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
   let displayConfig: Record<string, unknown> | null = null;
   let configSecretId: string | null = null;
   let destination: { from: string | null; to: string | null; changed: boolean } | null = null;
+  let effectiveConfig: Record<string, any> | null = null;
   if (b.config) {
     const existingConfig = await loadFullConfig(existing.rows[0]);
     const merged = mergeIntegrationConfig(existingConfig, b.config);
+    effectiveConfig = merged;
     const configError = integrationConfigError(b.type ?? before.type, merged);
     if (configError) return res.status(400).json({ error: 'invalid_config', message: configError });
     const dest = secretsKeptForNewDestination('integration', existingConfig, b.config, merged);
@@ -212,7 +222,7 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
   });
 
   invalidateSiemIntegrationCache();
-  res.json({ integration: redactIntegration(rows[0]) });
+  res.json({ integration: redactIntegration(rows[0]), ...transportWarning(rows[0].type, effectiveConfig ?? await loadFullConfig(rows[0])) });
 });
 
 // Delete integration
@@ -264,7 +274,7 @@ integrationsRouter.post('/:id/test', requireRole('admin'), async (req, res) => {
         [req.params.id]
       );
       const siemConfig = await loadFullConfig(rows[0]);
-      const viaUdp = (siemConfig.protocol ?? 'udp') === 'udp';
+      const viaUdp = siemProtocol(siemConfig) === 'udp';
       res.json({
         success: true,
         message: viaUdp

@@ -42,7 +42,7 @@
     "test:integration:race": "node tests/review-fixes/race.mjs",
     "test:integration:sessions": "npm run build && node tests/review-fixes/sessions.mjs",
     "test:integration:round3": "npm run build && node tests/review-fixes/round3.mjs",
-    "test:deps": "npm run build && node --test tests/deps-zod4.test.mjs"
+    "test:deps": "npm run build && node --test tests/deps-zod4.test.mjs tests/siem-default-tcp.test.mjs"
   },
   "engines": {
     "node": ">=20.11"
