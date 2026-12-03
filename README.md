@@ -120,3 +120,7 @@ Segmentra is licensed under the [Apache License 2.0](LICENSE). Copyright 2026 Be
 Segmentra changes firewall rules on real hosts, clusters and gateways, and is a **work in progress** that has been tested mainly in lab environments (see [Testing status](docs/testing-status.md)). **You use it entirely at your own risk and responsibility.** Test it on non-critical systems first, keep out-of-band access, keep backups, and review every policy before deploying it.
 
 Nothing in this README, the documentation or the user interface changes the terms of the [LICENSE](LICENSE), sections 7 (Disclaimer of Warranty) and 8 (Limitation of Liability).
+
+---
+
+**Project website:** [mbelsis.github.io/Segmentra](https://mbelsis.github.io/Segmentra/) explains what Segmentra does, its features, compliance and protection, and how to try it in production.
