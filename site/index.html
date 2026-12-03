@@ -41,7 +41,7 @@
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
   "codeRepository": "https://github.com/mbelsis/Segmentra",
   "downloadUrl": "https://github.com/mbelsis/Segmentra",
-  "featureList": ["Intent-based allow/deny policies", "nftables, iptables, firewalld and UFW backends", "Two-person approvals and versioning", "SSH and Ansible deployment with canary rollout", "Drift detection and firewall learning", "Kubernetes NetworkPolicy, Docker Swarm and IoT/OT gateways", "PCI DSS, ISO 27001, SOC 2 and HIPAA compliance reports"]
+  "featureList": ["Intent-based allow/deny policies", "nftables, iptables, firewalld and UFW backends", "Two-person approvals and versioning", "SSH and Ansible deployment with canary rollout", "Firewall Learning (agentless, log-only) with rule recommendations and policy impact analysis", "Connection simulation and access troubleshooting", "Drift detection", "Kubernetes NetworkPolicy, Docker Swarm and IoT/OT gateways", "PCI DSS, ISO 27001, SOC 2 and HIPAA compliance reports"]
 }
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -109,7 +109,8 @@ nav{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-
 .step .dot b.g{background:var(--gold);color:#fff}
 .step .dot hr{flex:1;border:0;border-top:2px dashed var(--line);margin:0}
 .step p{color:var(--muted);font-size:15px}
-.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:32px}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-top:32px}
+@media(max-width:1180px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px}
 .card ul{margin:8px 0 0;padding-left:18px;color:var(--muted);font-size:15px}
 .card li{margin-bottom:6px}
@@ -211,7 +212,9 @@ footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <div class="grid">
       <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Policies and approvals</h3><ul><li>Versioned policy sets: draft, approval, deployment, archive</li><li>Four roles: viewer, operator, approver, admin</li><li>High-risk rule detection and two-person approval</li><li>Temporary policies that notify, remove or revert when they expire</li></ul></div>
       <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Safe deployment</h3><ul><li>nftables, iptables, firewalld and UFW backends</li><li>SSH direct or Ansible executor, one host lock at a time</li><li>Readiness checks, canary and progressive rollout</li><li>Rules persist across reboots; lockout auto-revert</li></ul></div>
-      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Visibility</h3><ul><li>Firewall Learning: log-only mode to see real traffic first</li><li>Policy Impact Analysis before you enforce</li><li>Drift detection, live rules and firewall logs per host</li><li>Topology and troubleshooting of a single flow</li></ul></div>
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Firewall Learning</h3><ul><li>Agentless: the Linux kernel is the sensor, in a log-only mode that blocks nothing</li><li>See every flow to and from a server for a set time; the original rules come back automatically</li><li>Rule recommendations from the learned traffic, matched to your tags, VLANs and hosts</li><li>Policy Impact Analysis: run a policy in log-only mode and see what it would allow, deny or miss, with a coverage score</li></ul></div>
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Troubleshooting and access checks</h3><ul><li>Simulate a connection by source, destination, port and protocol: allowed or blocked, and which rule decides</li><li>Search by IP for every rule that mentions an address</li><li>See which policies and versions run on a host, and which hosts run a version</li><li>Visual topology of the flows between your server groups</li></ul></div>
+      <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Monitoring and drift</h3><ul><li>Drift detection, including rules that let traffic bypass Segmentra</li><li>Live rules of a host next to the expected ruleset</li><li>Peek at a host's firewall logs, including default-deny drops</li><li>Compliance checks for one host or many at once</li></ul></div>
       <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Beyond servers</h3><ul><li>Kubernetes NetworkPolicies, applied to your clusters</li><li>Docker Swarm nodes and published ports</li><li>IoT and OT gateways with FORWARD rules and device coverage</li><li>Enforcement points for network devices</li></ul></div>
       <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Integrations</h3><ul><li>LDAP and Active Directory login</li><li>Audit log to your SIEM as RFC 5424 syslog over TCP</li><li>Webhook and chat notifications</li><li>Threat intelligence blocklists (AbuseIPDB)</li></ul></div>
       <div class="card"><span class="mark"><i></i><i></i><i></i><i></i></span><h3>Operations</h3><ul><li>Policy as code: export, plan and apply from CI</li><li>Backup and restore of the whole configuration</li><li>One-command install for development or production</li><li>Hardened Docker setup with read-only containers</li></ul></div>
