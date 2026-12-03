@@ -144,6 +144,19 @@ export function siemDestinationError(rawHost: unknown): string | null {
   return null;
 }
 
+/**
+ * Transport of a SIEM config. A config without `protocol` is UDP: that was the default before TCP became the
+ * default for new integrations (the create route stores `protocol: "tcp"` explicitly), so existing integrations
+ * keep sending where their collector listens.
+ */
+export function siemProtocol(rawConfig: unknown): 'udp' | 'tcp' {
+  return parseConfig(rawConfig).protocol === 'tcp' ? 'tcp' : 'udp';
+}
+
+/** Shown when a SIEM integration sends over UDP. */
+export const SIEM_UDP_WARNING =
+  'This SIEM integration uses UDP: Segmentra cannot tell whether events arrive, so events lost while the collector is down or the network drops them are never resent. Use TCP ("protocol": "tcp") if the collector supports it.';
+
 /** Send one event to one SIEM config. Throws on misconfiguration or transport errors. */
 export async function sendEventToSiem(rawConfig: unknown, event: SiemAuditEvent): Promise<void> {
   const config = parseConfig(rawConfig);
@@ -156,7 +169,7 @@ export async function sendEventToSiem(rawConfig: unknown, event: SiemAuditEvent)
   if (destError) throw new BlockedDestinationError(destError);
   const host = normalizeHost(String(config.host).trim());
   const message = buildSyslogMessage(event, config);
-  if ((config.protocol ?? 'udp') === 'udp') {
+  if (siemProtocol(config) === 'udp') {
     await sendUdp(host, port, message);
   } else {
     await sendTcp(host, port, message);
