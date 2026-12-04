@@ -196,8 +196,20 @@ kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => 
   const c = cur.rows[0];
 
   const authType = b.authType ?? c.auth_type;
+  // Stored credentials are kept by this request (not replaced, not removed).
+  const keepsStoredCredentials = !!c.credentials_secret_id && b.credentials === undefined;
+  // Another auth type reads the stored secret differently (a token sent as a bearer token, a kubeconfig's server or
+  // TLS settings ignored, ...): never reinterpret stored credentials, they must be sent again with the new type.
+  if (keepsStoredCredentials && b.authType !== undefined && b.authType !== c.auth_type) {
+    return res.status(400).json({
+      error: 'credentials_required_for_new_destination',
+      message: `The auth type changed (${c.auth_type} -> ${b.authType}): send the credentials again in the same request. Stored credentials are never reused for another auth type.`,
+    });
+  }
   let apiServerUrl = b.apiServerUrl;
   let kubeconfigSkipTls: boolean | null = null; // null = unchanged
+  /** The stored kubeconfig was parsed and pins the destination (its own server URL). */
+  let kubeconfigPinsUrl = false;
   if (typeof b.credentials === 'string' && b.credentials.trim()) {
     const problem = checkCredentials(authType, b.credentials, typeof b.caCert === 'string' ? b.caCert : null);
     if (problem) return res.status(400).json(problem);
@@ -226,6 +238,13 @@ kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => 
       }
       apiServerUrl = effective;
       kubeconfigSkipTls = stored.insecureSkipTlsVerify === true;
+      kubeconfigPinsUrl = true;
+    } else if (b.authType === 'kubeconfig') {
+      // The stored secret is not a kubeconfig: refuse instead of letting the typed URL decide where it goes.
+      return res.status(400).json({
+        error: 'credentials_required_for_new_destination',
+        message: 'The stored credentials are not a kubeconfig: upload the kubeconfig in the same request.',
+      });
     }
   } else if (authType !== 'kubeconfig' && b.authType !== undefined && b.authType !== c.auth_type) {
     kubeconfigSkipTls = false;
@@ -241,19 +260,23 @@ kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => 
 
   // Stored credentials never follow a new destination: a bearer token (token / service_account) or the cloud login
   // (eks / gke / aks, which mints a fresh token for whatever URL is stored) is sent to api_server_url. Changing that
-  // URL, or turning TLS verification off, needs the credentials in the same request (like integrations'
-  // secrets_required_for_new_destination). kubeconfig clusters cannot change the URL without a new kubeconfig
+  // URL, turning TLS verification off, or replacing / adding / removing the CA certificate (it decides which server
+  // is accepted), needs the credentials in the same request (like integrations' secrets_required_for_new_destination).
+  // The URL is compared with the stored one whatever the auth type; a parsed kubeconfig pins its own server URL
   // (above), and turning TLS verification off would send its token / client certificate unverified too.
-  if (c.credentials_secret_id && b.credentials === undefined) {
-    const urlChanged = authType !== 'kubeconfig' && apiServerUrl !== undefined && apiServerUrl.trim() !== ''
+  if (keepsStoredCredentials) {
+    const urlChanged = !kubeconfigPinsUrl && apiServerUrl !== undefined && apiServerUrl.trim() !== ''
       && normalizeClusterUrl(apiServerUrl) !== normalizeClusterUrl(String(c.api_server_url ?? ''));
     const tlsTurnedOff = b.tlsSkipVerify === true && !c.tls_skip_verify;
-    if (urlChanged || tlsTurnedOff) {
+    const caChanged = (typeof b.caCert === 'string' && b.caCert.trim() !== '') || ((b.caCert === null || b.caCert === '') && !!c.ca_cert_secret_id);
+    if (urlChanged || tlsTurnedOff || caChanged) {
       return res.status(400).json({
         error: 'credentials_required_for_new_destination',
         message: urlChanged
           ? `The API server URL changed (${c.api_server_url} -> ${apiServerUrl!.trim()}): send the credentials again in the same request. Stored credentials are never sent to a new destination.`
-          : 'Turning TLS verification off sends the stored credentials to an unverified server: send the credentials again in the same request.',
+          : tlsTurnedOff
+            ? 'Turning TLS verification off sends the stored credentials to an unverified server: send the credentials again in the same request.'
+            : 'The CA certificate was replaced or removed, which changes which server is trusted: send the credentials again in the same request.',
       });
     }
   }
@@ -708,9 +731,21 @@ function protectedNamespaceRefusal(req: any, namespace: string): { error: string
   if (isAdmin(req) || !protectedNamespaces().has(String(namespace).toLowerCase())) return null;
   return {
     error: 'protected_namespace_requires_admin',
-    message: `Namespace ${namespace} is a protected system namespace; only an admin can generate or apply NetworkPolicies there.`,
+    message: `Namespace ${namespace} is a protected system namespace; only an admin can generate, apply, check or remove NetworkPolicies there.`,
   };
 }
+
+/** A NetworkPolicy spec without ingress rules: it denies all inbound traffic to the selected pods. */
+export function isDenyAllSpec(spec: any): boolean {
+  return !Array.isArray(spec?.ingress) || spec.ingress.length === 0;
+}
+
+function manifestOf(row: any): any {
+  return typeof row?.manifest === 'string' ? JSON.parse(row.manifest) : row?.manifest;
+}
+
+/** Disabled clusters are not contacted (apply, check and remove alike). */
+const CLUSTER_DISABLED = { error: 'cluster_disabled', message: 'This cluster is disabled; enable it first' };
 
 /**
  * A same-named live NetworkPolicy that Segmentra does not manage: refused (409) without overwrite, and with overwrite
@@ -981,17 +1016,13 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
 
   const cluster = await loadCluster(req.params.id);
   if (!cluster) return res.status(404).json({ error: 'not_found' });
-  if (!cluster.enabled) return res.status(409).json({ error: 'cluster_disabled', message: 'This cluster is disabled' });
+  if (!cluster.enabled) return res.status(409).json(CLUSTER_DISABLED);
   const first = await loadPolicyRow(req.params.id, req.params.npId);
   if (!first) return res.status(404).json({ error: 'policy_not_found' });
   const nsRefusal = protectedNamespaceRefusal(req, first.row.namespace);
   if (nsRefusal) return res.status(403).json(nsRefusal);
-  {
-    const m = typeof first.row.manifest === 'string' ? JSON.parse(first.row.manifest) : first.row.manifest;
-    const ingress = m?.spec?.ingress;
-    if ((!Array.isArray(ingress) || ingress.length === 0) && !isAdmin(req)) {
-      return res.status(403).json({ error: 'deny_all_requires_admin', message: 'This manifest has no ingress rules: it denies all inbound traffic to every pod in the namespace. Only an admin can apply it.' });
-    }
+  if (isDenyAllSpec(manifestOf(first.row)?.spec) && !isAdmin(req)) {
+    return res.status(403).json({ error: 'deny_all_requires_admin', message: 'This manifest has no ingress rules: it denies all inbound traffic to every pod in the namespace. Only an admin can apply it.' });
   }
 
   // One apply or remove of this namespace/name at a time (G-08): a remove of an older record that read the live
@@ -1090,10 +1121,14 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
 kubernetesRouter.post('/clusters/:id/network-policies/:npId/check', requireRole('operator', 'admin'), async (req, res) => {
   const cluster = await loadCluster(req.params.id);
   if (!cluster) return res.status(404).json({ error: 'not_found' });
+  if (!cluster.enabled) return res.status(409).json(CLUSTER_DISABLED);
   const found = await loadPolicyRow(req.params.id, req.params.npId);
   if (!found) return res.status(404).json({ error: 'policy_not_found' });
   const { row } = found;
-  const manifest = typeof row.manifest === 'string' ? JSON.parse(row.manifest) : row.manifest;
+  // Reading a system namespace's policies is part of the same admin gate as writing them.
+  const nsRefusal = protectedNamespaceRefusal(req, row.namespace);
+  if (nsRefusal) return res.status(403).json(nsRefusal);
+  const manifest = manifestOf(row);
   try {
     const conn = await connect(cluster, req.auth!.username);
     const live = await getNetworkPolicy(conn, row.namespace, row.policy_name);
@@ -1102,7 +1137,9 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/check', requireRole(
     const state = !live ? 'MISSING'
       : canonicalJson(normalizeNetworkPolicySpec(live.spec)) === canonicalJson(normalizeNetworkPolicySpec(manifest.spec)) ? 'IN_SYNC' : 'DRIFTED';
     await pool.query(`UPDATE k8s_network_policies SET live_state = $2, live_checked_at = now() WHERE id = $1`, [row.id, state]);
-    res.json({ ok: true, state, managedBySegmentra: live ? isManagedBySegmentra(live) : null, liveSpec: live?.spec ?? null });
+    // The live spec is returned only for policies Segmentra manages: a same-named foreign policy is not Segmentra's to show.
+    const managed = live ? isManagedBySegmentra(live) : null;
+    res.json({ ok: true, state, managedBySegmentra: managed, liveSpec: live && managed ? live.spec ?? null : null });
   } catch (e: any) {
     res.status(httpStatusFor(e)).json({ error: e.code ?? 'k8s_error', message: e.message });
   }
@@ -1112,8 +1149,14 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/check', requireRole(
 kubernetesRouter.post('/clusters/:id/network-policies/:npId/remove', requireRole('operator', 'admin'), async (req, res) => {
   const cluster = await loadCluster(req.params.id);
   if (!cluster) return res.status(404).json({ error: 'not_found' });
+  if (!cluster.enabled) return res.status(409).json(CLUSTER_DISABLED);
   const first = await loadPolicyRow(req.params.id, req.params.npId);
   if (!first) return res.status(404).json({ error: 'policy_not_found' });
+  // The same admin gates as apply: system namespaces, and taking away a deny-all (which opens the whole namespace).
+  const nsRefusal = protectedNamespaceRefusal(req, first.row.namespace);
+  if (nsRefusal) return res.status(403).json(nsRefusal);
+  const denyAllRefusal = { error: 'deny_all_requires_admin', message: 'This policy has no ingress rules (namespace-wide deny-all); removing it opens the namespace to all inbound traffic. Only an admin can remove it.' };
+  if (isDenyAllSpec(manifestOf(first.row)?.spec) && !isAdmin(req)) return res.status(403).json(denyAllRefusal);
 
   // Serialised with apply of the same namespace/name (G-08).
   let release: () => Promise<void>;
@@ -1141,6 +1184,7 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/remove', requireRole
     }
     const conn = await connect(cluster, req.auth!.username);
     const live = await getNetworkPolicy(conn, row.namespace, row.policy_name);
+    if (live && isManagedBySegmentra(live) && isDenyAllSpec(live.spec) && !isAdmin(req)) return res.status(403).json(denyAllRefusal);
     if (live && !isManagedBySegmentra(live)) {
       return res.status(409).json({ error: 'not_managed_by_segmentra', message: `NetworkPolicy ${row.namespace}/${row.policy_name} was not created by Segmentra; refusing to delete it` });
     }

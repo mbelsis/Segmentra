@@ -13,6 +13,12 @@ export interface HostReadinessIssue {
 
 export interface DeploymentReadiness {
   checked: number;
+  /**
+   * Ids of the hosts checked. The executor deploys a host getting its first policy only when it is in this set
+   * (FIRST_POLICY_HOST_SQL; generateBundle in routes/deployments.ts): a host that was skipped here (disabled at the time,
+   * enabled again before the run) is failed instead of deployed unchecked.
+   */
+  checkedHostIds: string[];
   /** Hosts that cannot be deployed to. */
   blocked: HostReadinessIssue[];
   /** Hosts that can be deployed to, but somebody has to accept what is noted (rules lost on reboot). */
@@ -62,9 +68,16 @@ async function checkOne(host: HostRow): Promise<{ blocked?: string[]; notes?: st
 }
 
 /**
+ * SQL condition: host `h` (an alias of hosts.id or deployment_hosts.host_id) has never had a successful deployment, so
+ * its next deployment is its first policy and needs the readiness check.
+ */
+export const FIRST_POLICY_HOST_SQL = (h: string) =>
+  `NOT EXISTS (SELECT 1 FROM deployment_hosts done WHERE done.host_id = ${h} AND done.status = 'SUCCEEDED')`;
+
+/**
  * The readiness check is compulsory before a host's first policy: it runs for this deployment's hosts that are about
  * to be deployed (enabled, PENDING) and have never had a successful deployment. Hosts already managed by Segmentra are
- * not checked again.
+ * not checked again. The run deploys only first-time hosts listed in `checkedHostIds`.
  */
 export async function checkFirstDeploymentReadiness(deploymentId: string): Promise<DeploymentReadiness> {
   const { rows } = await pool.query<HostRow>(
@@ -73,12 +86,12 @@ export async function checkFirstDeploymentReadiness(deploymentId: string): Promi
      JOIN hosts h ON h.id = dh.host_id
      WHERE dh.deployment_id = $1 AND dh.status = 'PENDING'
        AND h.enabled = true -- disabled hosts are SKIPPED at run time, so they must not block the start
-       AND NOT EXISTS (SELECT 1 FROM deployment_hosts done WHERE done.host_id = h.id AND done.status = 'SUCCEEDED')
+       AND ${FIRST_POLICY_HOST_SQL('h.id')}
      ORDER BY h.hostname`,
     [deploymentId]
   );
 
-  const outcome: DeploymentReadiness = { checked: rows.length, blocked: [], notes: [] };
+  const outcome: DeploymentReadiness = { checked: rows.length, checkedHostIds: rows.map((r) => String(r.id)), blocked: [], notes: [] };
   for (let i = 0; i < rows.length; i += CONCURRENCY) {
     const batch = rows.slice(i, i + CONCURRENCY);
     const results = await Promise.all(batch.map(checkOne));

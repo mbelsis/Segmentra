@@ -6,8 +6,8 @@ import { promisify } from 'node:util';
 import {
   isSafeAbsolutePath,
   runSshSudo,
-  scpDownload,
   scpUpload,
+  sshDownloadCapped,
   shq,
   type ExecResult,
   type SshConnectionOptions
@@ -54,7 +54,15 @@ export interface AuditSessionResult {
 /** Default download cap of retrieveAuditLogs (bytes). */
 export const AUDIT_LOG_MAX_BYTES = 50 * 1024 * 1024;
 
-export type AuditLogSource = 'rsyslog' | 'journald' | 'kernel-log-file' | 'dmesg' | 'none';
+/**
+ * Where a host's firewall log lines are read from. `mixed-log-file` is the last resort (/var/log/messages,
+ * /var/log/syslog): those files also hold what local processes log, so an unprivileged local user can write lines that
+ * look like kernel firewall lines into them (`logger -t kernel 'FW-AUDIT: ...'`). Results from it are unverified.
+ */
+export type AuditLogSource = 'rsyslog' | 'journald' | 'kernel-log-file' | 'mixed-log-file' | 'dmesg' | 'none';
+/** Shown with results read from a `mixed-log-file` source. */
+export const UNVERIFIED_LOG_SOURCE_MESSAGE =
+  'the firewall lines were read from a general syslog file (/var/log/messages or /var/log/syslog) because the host has no kernel-only log source (rsyslog drop-in, journald, kern.log, dmesg); local users can write to that file, so the result may include lines that were not logged by the kernel and is unverified';
 const LOG_SOURCE_MARKER = 'segmentra-log-source:';
 
 function parseLogSource(stdout: string): AuditLogSource | undefined {
@@ -122,7 +130,11 @@ const RSYSLOG_RESTART = `${RSYSLOG_RELOAD_FN}\nseg_reload_rsyslog || true`;
  * files ended when the session started, a journald cursor, and whether the rsyslog drop-in works.
  */
 const offsetsPath = (logFilePath: string) => `${logFilePath}.offsets`;
-const KERNEL_LOG_FILES = ['/var/log/kern.log', '/var/log/messages', '/var/log/syslog'];
+/** Holds kernel messages only (facility kern; rsyslog does not keep that facility for messages of local processes). */
+export const KERNEL_ONLY_LOG_FILE = '/var/log/kern.log';
+/** General syslog files: kernel lines next to anything local processes log. Last resort, reported as `mixed-log-file`. */
+export const MIXED_LOG_FILES = ['/var/log/messages', '/var/log/syslog'];
+const KERNEL_LOG_FILES = [KERNEL_ONLY_LOG_FILE, ...MIXED_LOG_FILES];
 
 /**
  * A real kernel firewall line. Stricter than "contains SRC=": sudo logs the scripts Segmentra runs,
@@ -145,9 +157,12 @@ const REPORT_LOG_SOURCE_FN = [
   '  seg_src=none',
   '  if [ "$1" = active ]; then seg_src=rsyslog',
   '  elif command -v journalctl >/dev/null 2>&1 && [ -n "$(journalctl -k -q --no-pager -n 1 2>/dev/null)" ]; then seg_src=journald',
-  `  elif [ -n "$(ls ${KERNEL_LOG_FILES.join(' ')} 2>/dev/null)" ]; then seg_src=kernel-log-file`,
+  `  elif [ -f ${KERNEL_ONLY_LOG_FILE} ]; then seg_src=kernel-log-file`,
   `  elif ${DMESG_USABLE}; then seg_src=dmesg`,
+  `  elif [ -n "$(ls ${MIXED_LOG_FILES.join(' ')} 2>/dev/null)" ]; then seg_src=mixed-log-file`,
   '  fi',
+  // Lines of this session were taken from a general syslog file at some point: the whole log is unverified.
+  '  if [ "${2:-}" = unverified ] && [ "$seg_src" != none ]; then seg_src=mixed-log-file; fi',
   `  echo "${LOG_SOURCE_MARKER} $seg_src"`,
   '}'
 ].join('\n');
@@ -171,8 +186,10 @@ function recordKernelLogOffsetsSnippet(logFilePath: string, rsyslogState: string
  * Hosts without rsyslog, where the drop-in could not be activated, or where rsyslog works but no
  * kernel line ever reached the file (the self-test goes through the syslog socket, so it passes
  * without imklog): append this session's FW-AUDIT lines from journald (kernel stream, by cursor),
- * the kernel log files (from the recorded offsets) or dmesg (from the recorded uptime) to the audit
- * log file, then move the markers so a later collection does not read the same lines again.
+ * kern.log (from the recorded offset), dmesg (from the recorded uptime) or, only on hosts that have
+ * none of these sources, the general syslog files (from the recorded offsets; marked `unverified` in the state
+ * file, see AuditLogSource) to the audit log file, then move the markers so a later collection does
+ * not read the same lines again.
  */
 function collectKernelLogFallbackSnippet(logFilePath: string): string {
   const log = shq(logFilePath);
@@ -194,15 +211,31 @@ function collectKernelLogFallbackSnippet(logFilePath: string): string {
     '  fi',
     '  if ! grep -q FW-AUDIT "$seg_tmp" 2>/dev/null; then',
     '    : > "$seg_tmp"',
-    // The same kernel line is usually in more than one file (kern.log and syslog): use the first file with lines.
-    `    sed -n 's/^file //p' ${off} | while read -r seg_f seg_off; do`,
-    '      [ -f "$seg_f" ] || continue',
-    '      seg_size=$(wc -c < "$seg_f")',
-    '      if [ "$seg_size" -ge "${seg_off:-0}" ]; then tail -c +$((${seg_off:-0}+1)) "$seg_f"; else cat "$seg_f"; fi | grep -F FW-AUDIT >> "$seg_tmp" || true',
-    '      if grep -Eq \'SRC=[0-9a-fA-F.:]+ DST=\' "$seg_tmp" 2>/dev/null; then break; fi',
-    '    done',
+    // seg_from_files kern|mixed: new lines of kern.log, or of the general syslog files (the same kernel line is
+    // usually in more than one of those: the first file with lines is used).
+    '    seg_from_files() {',
+    `      sed -n 's/^file //p' ${off} | while read -r seg_f seg_off; do`,
+    `        if [ "$seg_f" = ${KERNEL_ONLY_LOG_FILE} ]; then seg_kind=kern; else seg_kind=mixed; fi`,
+    '        [ "$seg_kind" = "$1" ] || continue',
+    '        [ -f "$seg_f" ] || continue',
+    '        seg_size=$(wc -c < "$seg_f")',
+    '        if [ "$seg_size" -ge "${seg_off:-0}" ]; then tail -c +$((${seg_off:-0}+1)) "$seg_f"; else cat "$seg_f"; fi | grep -F FW-AUDIT >> "$seg_tmp" || true',
+    '        if grep -Eq \'SRC=[0-9a-fA-F.:]+ DST=\' "$seg_tmp" 2>/dev/null; then break; fi',
+    '      done',
+    '    }',
+    '    seg_from_files kern',
     `    if ! grep -Eq ${KERNEL_LINE} "$seg_tmp" 2>/dev/null && [ -n "$seg_up" ] && ${DMESG_USABLE}; then`,
     '      dmesg 2>/dev/null | grep -F FW-AUDIT | seg_dmesg_new "$seg_up" >> "$seg_tmp" || true',
+    '    fi',
+    // Last resort, only on hosts without any kernel-only source (journald with kernel lines, kern.log, dmesg): files any
+    // local user can write lines into. What comes from them is marked unverified for good.
+    '    seg_kernel_src=0',
+    '    if command -v journalctl >/dev/null 2>&1 && [ -n "$(journalctl -k -q --no-pager -n 1 2>/dev/null)" ]; then seg_kernel_src=1; fi',
+    `    if [ -f ${KERNEL_ONLY_LOG_FILE} ] || ${DMESG_USABLE}; then seg_kernel_src=1; fi`,
+    `    if [ "$seg_kernel_src" = 0 ] && ! grep -Eq ${KERNEL_LINE} "$seg_tmp" 2>/dev/null; then`,
+    '      : > "$seg_tmp"',
+    '      seg_from_files mixed',
+    `      if grep -Eq ${KERNEL_LINE} "$seg_tmp" 2>/dev/null && ! grep -q '^unverified' "$seg_new"; then echo "unverified mixed-log-file" >> "$seg_new"; fi`,
     '    fi',
     '  fi',
     `  for seg_f in ${KERNEL_LOG_FILES.join(' ')}; do if [ -f "$seg_f" ]; then echo "file $seg_f $(wc -c < "$seg_f")" >> "$seg_new"; fi; done`,
@@ -217,7 +250,8 @@ function collectKernelLogFallbackSnippet(logFilePath: string): string {
     '  rm -f "$seg_tmp" "$seg_new"',
     'fi',
     `seg_state=$(sed -n 's/^rsyslog //p' ${off} 2>/dev/null)`,
-    `if grep -Eq ${KERNEL_LINE} ${log} 2>/dev/null; then seg_report_source active; else seg_report_source "$seg_state"; fi`,
+    `seg_unv=; if grep -q '^unverified' ${off} 2>/dev/null; then seg_unv=unverified; fi`,
+    `if grep -Eq ${KERNEL_LINE} ${log} 2>/dev/null; then seg_report_source active "$seg_unv"; else seg_report_source "$seg_state" "$seg_unv"; fi`,
     'true'
   ].join('\n');
 }
@@ -586,11 +620,17 @@ export async function retrieveAuditLogs(
       return c.result(false, prep.exitCode || 1, { logSource: parseLogSource(prep.stdout) });
     }
     const [, dlName, size, trunc] = m;
-    // Relative to the SSH user's home (scp resolves it there).
-    const scpResult = await scpDownload(host, dlName, localLogPath, opts);
+    // Relative to the SSH user's home (the remote shell starts there). The cap on the host is only a courtesy: the
+    // host could put any file there, so the download itself stops after maxBytes and never writes more to local disk.
+    const scpResult = await sshDownloadCapped(host, dlName, localLogPath, maxBytes, opts);
     c.add(scpResult);
     const ok = scpResult.exitCode === 0 && fs.existsSync(localLogPath);
-    const truncated = trunc === '1';
+    if (!ok) {
+      // No partial file is left behind.
+      try { fs.rmSync(localLogPath, { force: true }); } catch { /* best effort */ }
+    }
+    const truncated = trunc === '1' || Boolean(scpResult.capped);
+    if (scpResult.capped) c.err(`\nWarning: the host sent more than the ${maxBytes} bytes it announced; the download was stopped there\n`);
     if (ok) {
       const bytes = fs.statSync(localLogPath).size;
       c.out(`\nRetrieved ${bytes} bytes from ${remoteLogPath}${truncated ? ` (log is ${size} bytes; only the first ${maxBytes} bytes were downloaded)` : ''}\n`);

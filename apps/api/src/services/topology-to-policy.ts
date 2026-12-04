@@ -1,7 +1,7 @@
 import { pool } from '../db/pool.js';
 import { PolicySetNameTakenError, assertPolicySetNameAvailable, recordPolicyVersionEditor } from '../lib/policy-editors.js';
 import { ruleReferenceExists } from '../lib/rule-references.js';
-import { normalizePorts, ruleCommentSchema, validateRuleSemantics } from '../lib/rule-validation.js';
+import { normalizePorts, normalizeReferenceValue, ruleCommentSchema, validateRuleSemantics } from '../lib/rule-validation.js';
 import { isValidCidr, isValidPortSpec } from './ip-utils.js';
 
 export class TopologyValidationError extends Error {
@@ -19,6 +19,29 @@ const ACTIONS = new Set(['ALLOW', 'DENY']);
 /** Generated comments follow the rule-comment rules (no quotes/backslashes/$/backticks/line breaks, at most 255 chars). */
 export function topologyRuleComment(text: string): string {
   return String(text).replace(/["\\\r\n`$']/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 255);
+}
+
+type Db = { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> };
+
+/**
+ * Everyone who shaped the flows of a topology view: the actors of the TOPOLOGY_FLOW_CREATE audit events of the
+ * current flows (flows have no author column and cannot be edited, only created and deleted; the event is written in
+ * the same transaction as the flow) and of every TOPOLOGY_FLOW_DELETE on the view (removing a flow, a DENY for
+ * instance, changes what is generated as much as adding one). A flow without a create event (created before the
+ * events existed) is attributed to the view's creator. They become editors of the generated version: its rules are
+ * their work, whoever generates it.
+ */
+export async function topologyFlowAuthors(db: Db, topologyViewId: string, flowIds: string[], viewCreatedBy: string | null | undefined): Promise<string[]> {
+  const { rows } = await db.query(
+    `SELECT DISTINCT actor_user_id::text AS id, action, metadata->>'flowId' AS flow_id FROM audit_events
+      WHERE entity_type = 'topology_view' AND entity_id = $1::uuid
+        AND ((action = 'TOPOLOGY_FLOW_CREATE' AND metadata->>'flowId' = ANY($2::text[])) OR action = 'TOPOLOGY_FLOW_DELETE')`,
+    [topologyViewId, flowIds.map(String)]
+  );
+  const attributed = new Set(rows.filter((r: any) => !!r.id && r.action === 'TOPOLOGY_FLOW_CREATE').map((r: any) => String(r.flow_id)));
+  const ids = rows.map((r: any) => r.id).filter((x: unknown): x is string => !!x).map(String);
+  if (viewCreatedBy && flowIds.some((f) => !attributed.has(String(f)))) ids.push(String(viewCreatedBy));
+  return [...new Set(ids)];
 }
 
 /** Re-validate stored flows (older rows may pre-date API validation). */
@@ -56,32 +79,33 @@ export async function generatePoliciesFromTopology(
   userId: string,
   policySetName?: string
 ): Promise<{ policySetId: string; versionId: string; rulesCreated: number; hostsAttached: number; warnings: string[] }> {
-  // Get the topology view for naming
-  const { rows: viewRows } = await pool.query(`SELECT name FROM topology_views WHERE id = $1`, [topologyViewId]);
-  if (!viewRows[0]) throw new TopologyValidationError('not_found', 'Topology view not found');
-  const viewName = viewRows[0].name || 'Topology';
-
-  // Get all flows for this topology
-  const { rows: flows } = await pool.query(
-    `SELECT * FROM topology_flows WHERE topology_view_id = $1 ORDER BY created_at ASC`,
-    [topologyViewId]
-  );
-
-  if (flows.length === 0) {
-    throw new TopologyValidationError('no_flows', 'No flows defined in this topology view');
-  }
-
-  const invalid = flows
-    .map((f: any) => ({ flowId: f.id, error: validateFlow(f) }))
-    .filter((f: { error: string | null }) => f.error !== null);
-  if (invalid.length > 0) {
-    throw new TopologyValidationError('invalid_flows', 'One or more flows are invalid; fix or delete them first', invalid);
-  }
-
   const warnings: string[] = [];
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+
+    // The view row is locked for the whole transaction and flow writes lock it too (routes/topology.ts), so the
+    // flows read here and their authors (audit events written with each flow) belong together.
+    const { rows: viewRows } = await client.query(`SELECT name, created_by FROM topology_views WHERE id = $1 FOR UPDATE`, [topologyViewId]);
+    if (!viewRows[0]) throw new TopologyValidationError('not_found', 'Topology view not found');
+    const viewName = viewRows[0].name || 'Topology';
+
+    // Get all flows for this topology
+    const { rows: flows } = await client.query(
+      `SELECT * FROM topology_flows WHERE topology_view_id = $1 ORDER BY created_at ASC`,
+      [topologyViewId]
+    );
+
+    if (flows.length === 0) {
+      throw new TopologyValidationError('no_flows', 'No flows defined in this topology view');
+    }
+
+    const invalid = flows
+      .map((f: any) => ({ flowId: f.id, error: validateFlow(f) }))
+      .filter((f: { error: string | null }) => f.error !== null);
+    if (invalid.length > 0) {
+      throw new TopologyValidationError('invalid_flows', 'One or more flows are invalid; fix or delete them first', invalid);
+    }
 
     // Create a single policy set for the entire topology — scope HOST_LIST (most flexible)
     const setName = (policySetName || `Topology: ${viewName}`).slice(0, 200);
@@ -106,6 +130,9 @@ export async function generatePoliciesFromTopology(
     );
     const versionId = v[0].id;
     await recordPolicyVersionEditor(client, versionId, userId);
+    // Separation of duties: the rules come from the flows, so whoever drew a flow may not approve the version.
+    const flowAuthors = await topologyFlowAuthors(client, topologyViewId, flows.map((f: any) => String(f.id)), viewRows[0].created_by);
+    for (const author of flowAuthors) await recordPolicyVersionEditor(client, versionId, author);
 
     let ruleIndex = 0;
     // Every generated rule goes through the same validation as a rule created through the API.
@@ -123,7 +150,7 @@ export async function generatePoliciesFromTopology(
       await client.query(
         `INSERT INTO policy_rules (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [versionId, ruleIndex++, direction, flow.action, flow.protocol, ports, remoteType, remoteValue, logMode, comment]
+        [versionId, ruleIndex++, direction, flow.action, flow.protocol, ports, remoteType, normalizeReferenceValue(remoteType, remoteValue), logMode, comment]
       );
     }
 
@@ -209,7 +236,7 @@ export async function generatePoliciesFromTopology(
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
        VALUES ($1, 'TOPOLOGY_GENERATE', 'topology_view', $2, $3)`,
-      [userId, topologyViewId, JSON.stringify({ policySetId, versionId, rulesCreated: ruleIndex, flowCount: flows.length, hostsAttached: attachHosts.size })]
+      [userId, topologyViewId, JSON.stringify({ policySetId, versionId, rulesCreated: ruleIndex, flowCount: flows.length, hostsAttached: attachHosts.size, flowAuthors })]
     );
 
     await client.query('COMMIT');

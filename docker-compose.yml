@@ -5,9 +5,12 @@
 #   SEGMENTRA_KEK_B64   32 random bytes, base64     (openssl rand -base64 32)
 #                       Set it BEFORE storing any secrets; changing it later makes
 #                       existing SSH keys/passwords and LDAP bind passwords undecryptable.
-#   POSTGRES_PASSWORD   database password (defaults to "segmentra" for local dev only)
+#   POSTGRES_PASSWORD   database password (defaults to "segmentra" for local dev only; the API
+#                       logs a warning in production while it is "segmentra")
 #   SEGMENTRA_ADMIN_PASSWORD  password for the initial "admin" user (>= 12 chars).
-#                       Without it no default admin is created in production.
+#                       Without it no default admin is created in production. It also
+#                       replaces an admin password that is still "admin123" (a development
+#                       database moved to production); without it such a database refuses to start.
 # The API container refuses to start without JWT_SECRET / SEGMENTRA_KEK_B64.
 # (They are not marked required here with ${VAR:?} so that `docker compose up -d segmentra-db`,
 # used by the local dev scripts, keeps working without them.)

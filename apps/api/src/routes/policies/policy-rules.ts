@@ -19,7 +19,8 @@ import {
   protocolSchema,
   ruleCommentSchema,
   sourceTypeSchema,
-  validateRuleSemantics
+  validateRuleSemantics,
+  normalizeReferenceValue
 } from '../../lib/rule-validation.js';
 
 export const policyRulesRouter = Router();
@@ -141,6 +142,8 @@ policyRulesRouter.post('/policy-versions/:versionId/rules', requireRole('operato
   const parsed = ruleSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
+  b.sourceValue = normalizeReferenceValue(b.sourceType, b.sourceValue);
+  b.destinationValue = normalizeReferenceValue(b.destinationType, b.destinationValue);
   const problems = validateRuleSemantics({
     protocol: b.protocol,
     ports: b.ports ?? null,
@@ -274,6 +277,8 @@ policyRulesRouter.put('/policy-rules/:ruleId', requireRole('operator', 'admin'),
       for (const k of presentKeys) {
         let value = b[k];
         if (k === 'ports' && value === '') value = null;
+        if (k === 'sourceValue') value = normalizeReferenceValue(effective.sourceType, value as string);
+        if (k === 'destinationValue') value = normalizeReferenceValue(effective.destinationType, value as string | null);
         params.push(value);
         sets.push(`${UPDATE_COLUMNS[k].column} = $${params.length}`);
       }

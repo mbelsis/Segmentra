@@ -235,6 +235,8 @@ async function createAutoBlockRules(
         base,
         changeSummary: `${AUTO_BLOCK_SUMMARY_PREFIX}: ${newRules.length} new DENY rules prepended to v${base?.version_number ?? 0}`,
         createdBy: actorUserId,
+        // The base's rules are carried over below: when it was never approved, its authors become editors too.
+        carriesBaseRules: true,
       });
     }
 

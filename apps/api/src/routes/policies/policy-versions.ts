@@ -5,9 +5,15 @@ import { updateSchema } from '../../lib/zod-update.js';
 import { pool } from '../../db/pool.js';
 import { ACTIVE_TEST_SESSION_STATUSES } from '../../services/host-lock.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
-import { comparePolicyVersions } from '../../services/policy-diff.js';
+import { comparePolicyVersions, usedLinearReorderDetection } from '../../services/policy-diff.js';
 import { isPolicyVersionHighRisk } from '../../services/high-risk.js';
-import { RULE_ORDER_SQL, lockPolicySetNextVersionNumber, recordPolicyVersionEditor, versionContentHash } from '../../lib/policy-editors.js';
+import {
+  RULE_ORDER_SQL,
+  inheritVersionEditors,
+  lockPolicySetNextVersionNumber,
+  recordPolicyVersionEditor,
+  versionContentHash
+} from '../../lib/policy-editors.js';
 import { unresolvedRuleReferences } from '../../lib/rule-references.js';
 import { auditRequest } from '../../services/audit.js';
 import { pendingRevertsToVersion } from '../../services/deployment-expiry.js';
@@ -16,6 +22,7 @@ import {
   interfaceNamesSchema,
   interfaceRolesSchema,
   interfaceScopeTypeSchema,
+  normalizeReferenceValue,
   ruleCommentSchema,
   validateRuleSemantics
 } from '../../lib/rule-validation.js';
@@ -488,7 +495,7 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
     }
-    const sourceVersion = sourceVersionRes.rows[0];
+    let sourceVersion = sourceVersionRes.rows[0];
 
     // Get the next version number for this policy set (locks the policy set row)
     const nextVersion = await nextVersionNumber(client, sourceVersion.policy_set_id);
@@ -496,6 +503,14 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'policy_set_not_found' });
     }
+    // Hold the source against rule edits and status changes until the clone is committed (rule writers lock the
+    // version row FOR UPDATE), so the copied rules and the inherited editors belong together.
+    const lockedSource = await client.query(`SELECT * FROM policy_versions WHERE id=$1 FOR SHARE`, [req.params.versionId]);
+    if (!lockedSource.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
+    }
+    sourceVersion = lockedSource.rows[0];
 
     // Create new version with same settings but new version number
     const newVersionRes = await client.query(
@@ -515,6 +530,9 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
     );
     const newVersion = newVersionRes.rows[0];
     await recordPolicyVersionEditor(client, newVersion.id, userId);
+    // Separation of duties: a source that was never approved is still its authors' own work, so whoever created,
+    // edited or submitted it may not approve the clone either.
+    const inheritedEditors = await inheritVersionEditors(client, sourceVersion.id, newVersion.id);
 
     // Clone all rules from source version
     const sourceRulesRes = await client.query(
@@ -540,7 +558,7 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
           rule.protocol,
           rule.ports,
           rule.source_type,
-          rule.source_value,
+          normalizeReferenceValue(rule.source_type, rule.source_value),
           rule.log_mode,
           rule.comment,
           rule.use_policy_interface_scope,
@@ -548,7 +566,7 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
           rule.interface_scope_roles,
           rule.interface_scope_names,
           rule.destination_type,
-          rule.destination_value
+          normalizeReferenceValue(rule.destination_type, rule.destination_value)
         ]
       );
     }
@@ -557,7 +575,10 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
        VALUES ($1,'POLICY_CLONE','policy_version',$2,$3)`,
-      [userId, newVersion.id, { by: req.auth!.username, cloned_from: req.params.versionId, source_version_number: sourceVersion.version_number }]
+      [userId, newVersion.id, {
+        by: req.auth!.username, cloned_from: req.params.versionId, source_version_number: sourceVersion.version_number,
+        source_status: sourceVersion.status, inherited_editors: inheritedEditors
+      }]
     );
 
     await client.query('COMMIT');
@@ -726,7 +747,15 @@ policyVersionsRouter.post('/policy-versions/:candidateVersionId/impact-diff', re
       hostIds
     });
 
-    res.json({ diff: diffResults });
+    // Very large versions are compared with a linear-space method (policy-diff.ts stableOrderKeys); say so.
+    const linear = usedLinearReorderDetection(diffResults);
+    res.json({
+      diff: diffResults,
+      reorderMethod: linear ? 'lis' : 'lcs',
+      ...(linear
+        ? { message: 'These versions are too large for the detailed order comparison, so reordered rules were found with a faster method: the number of reordered rules is the same, but which of several equally moved rules is listed may differ.' }
+        : {})
+    });
   } catch (error: any) {
     // eslint-disable-next-line no-console
     console.error('[impact-diff] failed:', error?.message ?? error);

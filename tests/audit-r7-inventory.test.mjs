@@ -162,7 +162,8 @@ test('1b: IoT asset addresses broader than /16 (IPv4) or /48 (IPv6) are refused 
 });
 
 const iotDb = ({ assetRefs = 0, tagRefs = 0, tags = [] } = {}) => (sql, params) => {
-  if (/SELECT ip_address FROM iot_assets WHERE id = \$1/.test(sql)) return { rows: [{ ip_address: '192.168.10.5' }] };
+  // (round 8: the update reads the row locked, with its VLAN and enabled flag)
+  if (/SELECT ip_address(, vlan_id::text AS vlan_id, enabled)? FROM iot_assets WHERE id = \$1/.test(sql)) return { rows: [{ ip_address: '192.168.10.5', vlan_id: null, enabled: true }] };
   if (/SELECT tag_id::text AS id FROM iot_asset_tags/.test(sql)) return { rows: tags.map((id) => ({ id })) };
   if (isApprovedRefs(sql)) {
     const n = params[0] === 'IOT_ASSET' ? assetRefs : params[0] === 'TAG' ? tagRefs : 0;

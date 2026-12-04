@@ -6,12 +6,12 @@ import {
   recordPolicyVersionEditor,
   uniqueOrderIndexes
 } from '../lib/policy-editors.js';
-import { normalizePorts } from '../lib/rule-validation.js';
+import { normalizePorts, normalizeReferenceValue } from '../lib/rule-validation.js';
 import { replaceHostList, resolveScope, type ScopeType } from '../lib/policy-scope.js';
 
 /** A request that cannot be instantiated (unknown template, bad scope type). */
 export class TemplateInstantiateError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  constructor(readonly status: number, readonly code: string, message: string, readonly details?: unknown) {
     super(message);
     this.name = 'TemplateInstantiateError';
   }
@@ -55,25 +55,32 @@ export async function instantiateTemplate(
     onlyIfAbsentForTag?: boolean;
     /** Audit metadata for system-triggered runs (e.g. { trigger: 'template_auto_apply', tagId }). */
     auditContext?: Record<string, unknown>;
+    /** Called with the template rules that will be copied (read under the template lock); throw to refuse. */
+    validateRules?: (rules: any[]) => void;
   }
 ): Promise<{ policySet: any; version: any; rulesCreated: number }> {
-  const { rows: templates } = await pool.query(`SELECT * FROM policy_templates WHERE id = $1`, [templateId]);
-  if (!templates[0]) throw new TemplateInstantiateError(404, 'not_found', 'Template not found');
-  const template = templates[0];
-
-  const { rows: templateRules } = await pool.query(
-    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
-    [templateId]
-  );
-
-  const scopeType = (options?.scopeType ?? (template.target_tag_id ? 'TAG' : 'HOST_LIST')) as ScopeType;
-  if (!['TAG', 'VLAN', 'HOST_LIST'].includes(scopeType)) {
-    throw new TemplateInstantiateError(400, 'invalid_scope_type', `Unknown scope type ${scopeType}`);
-  }
-
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+
+    // The template row is locked (FOR SHARE) for the whole transaction, and every template write (PUT template,
+    // rule create / update / delete) updates that row in the same transaction as its rule change and audit event.
+    // So the rules copied below and the editors derived from updated_by and the audit log belong together: an edit
+    // is either entirely in the new version, with its author recorded, or not in it at all.
+    const { rows: templates } = await client.query(`SELECT * FROM policy_templates WHERE id = $1 FOR SHARE`, [templateId]);
+    if (!templates[0]) throw new TemplateInstantiateError(404, 'not_found', 'Template not found');
+    const template = templates[0];
+
+    const { rows: templateRules } = await client.query(
+      `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
+      [templateId]
+    );
+    options?.validateRules?.(templateRules);
+
+    const scopeType = (options?.scopeType ?? (template.target_tag_id ? 'TAG' : 'HOST_LIST')) as ScopeType;
+    if (!['TAG', 'VLAN', 'HOST_LIST'].includes(scopeType)) {
+      throw new TemplateInstantiateError(400, 'invalid_scope_type', `Unknown scope type ${scopeType}`);
+    }
 
     // The same scope validation as POST /policy-sets: the columns of the other scope types are always null, every
     // referenced tag / VLAN / host must exist, and HOST_LIST needs at least one host.
@@ -164,7 +171,7 @@ export async function instantiateTemplate(
           rule.protocol,
           normalizePorts(rule.ports),
           rule.source_type,
-          rule.source_value,
+          normalizeReferenceValue(rule.source_type, rule.source_value),
           rule.log_mode,
           rule.comment,
           rule.use_policy_interface_scope,
@@ -172,7 +179,7 @@ export async function instantiateTemplate(
           rule.interface_scope_roles,
           rule.interface_scope_names,
           rule.direction === 'FORWARD' ? rule.destination_type : null,
-          rule.direction === 'FORWARD' ? rule.destination_value : null
+          rule.direction === 'FORWARD' ? normalizeReferenceValue(rule.destination_type, rule.destination_value) : null
         ]
       );
       rulesCreated++;

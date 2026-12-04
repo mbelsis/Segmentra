@@ -14,12 +14,53 @@ import {
   secretsKeptForNewDestination,
   storeFullConfig,
 } from '../services/config-secrets.js';
-import { invalidateSiemIntegrationCache, SIEM_UDP_WARNING, siemDestinationError, siemProtocol } from '../services/siem-forwarder.js';
+import {
+  invalidateSiemIntegrationCache, markSiemForwardingStarted, sendSiemFarewell, SIEM_UDP_WARNING, siemDestinationError, siemProtocol,
+} from '../services/siem-forwarder.js';
 import { threatIntelConfigError } from '../services/threat-intel-abuseipdb.js';
 
 /** `{ warning }` for a SIEM integration that sends over UDP, otherwise `{}`. */
 function transportWarning(type: string, config: unknown): { warning?: string } {
   return type === 'siem' && siemProtocol(config) === 'udp' ? { warning: SIEM_UDP_WARNING } : {};
+}
+
+/**
+ * A SIEM integration that is about to stop receiving events (disabled, deleted, retargeted or turned into another
+ * type) gets one last event at its CURRENT destination before the change is stored: the change's own audit event is
+ * written afterwards and never reaches it. Best effort and bounded (sendSiemFarewell); the outcome goes into the
+ * change's audit event. Returns null when the integration was not an enabled, configured SIEM.
+ */
+async function siemFarewell(
+  before: { type: string; enabled: boolean; name: string; config?: unknown; config_secret_id?: string | null },
+  previousConfig: Record<string, any> | null,
+  req: { auth?: { username?: string } },
+  integrationId: string,
+  change: 'disabled' | 'deleted' | 'retargeted' | 'type_changed',
+  newDestination: string | null
+): Promise<{ sent: boolean; error?: string } | null> {
+  if (before.type !== 'siem' || !before.enabled) return null;
+  let config = previousConfig;
+  if (!config) {
+    try {
+      config = await loadFullConfig(before);
+    } catch (e: any) {
+      return { sent: false, error: String(e?.message ?? e).slice(0, 200) };
+    }
+  }
+  if (!config?.host || !config?.port) return null;
+  return sendSiemFarewell(config, {
+    action: change === 'deleted' ? 'INTEGRATION_DELETE' : 'INTEGRATION_UPDATE',
+    actorUsername: req.auth?.username,
+    entityType: 'integration',
+    entityId: integrationId,
+    metadata: {
+      name: before.name,
+      siemForwarding: 'stopping',
+      change,
+      ...(newDestination ? { newDestination } : {}),
+      message: 'Segmentra stops forwarding audit events to this destination after this event',
+    },
+  });
 }
 
 /** Type-specific checks of a (merged) integration config. Returns an error message or null. */
@@ -149,6 +190,7 @@ integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
     metadata: { type: b.type, provider: b.provider, name: b.name, enabled: b.enabled, destination: configDestination('integration', b.config) },
   });
 
+  if (b.type === 'siem' && b.enabled) await markSiemForwardingStarted();
   invalidateSiemIntegrationCache();
   res.status(201).json({ integration: redactIntegration(rows[0]), ...transportWarning(b.type, b.config) });
 });
@@ -167,8 +209,11 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
   let configSecretId: string | null = null;
   let destination: { from: string | null; to: string | null; changed: boolean } | null = null;
   let effectiveConfig: Record<string, any> | null = null;
+  let previousConfig: Record<string, any> | null = null;
+  let protocolChanged = false;
   if (b.config) {
     const existingConfig = await loadFullConfig(existing.rows[0]);
+    previousConfig = existingConfig;
     const merged = mergeIntegrationConfig(existingConfig, b.config);
     effectiveConfig = merged;
     const configError = integrationConfigError(b.type ?? before.type, merged);
@@ -182,7 +227,19 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
       });
     }
     destination = { from: dest.from, to: dest.to, changed: dest.changed };
-    const stored = await storeFullConfig('integration', b.name ?? existing.rows[0].name, merged, existing.rows[0].config_secret_id);
+    protocolChanged = before.type === 'siem' && siemProtocol(existingConfig) !== siemProtocol(merged);
+  }
+
+  // The previous SIEM destination hears about the change before it takes effect (see siemFarewell).
+  const farewellChange = b.type !== undefined && b.type !== before.type ? 'type_changed'
+    : b.enabled === false ? 'disabled'
+      : destination?.changed || protocolChanged ? 'retargeted' : null;
+  const farewell = farewellChange
+    ? await siemFarewell(before, previousConfig, req, req.params.id, farewellChange, destination?.changed ? destination.to : null)
+    : null;
+
+  if (b.config && effectiveConfig) {
+    const stored = await storeFullConfig('integration', b.name ?? existing.rows[0].name, effectiveConfig, existing.rows[0].config_secret_id);
     displayConfig = stored.displayConfig;
     configSecretId = stored.secretId;
   }
@@ -218,15 +275,21 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
       changes,
       configChanged: Boolean(b.config),
       ...(destination?.changed ? { destinationChanged: true, oldDestination: destination.from, newDestination: destination.to } : {}),
+      ...(farewell ? { previousSiemNotified: farewell.sent, ...(farewell.error ? { previousSiemError: farewell.error } : {}) } : {}),
     },
   });
 
+  if (rows[0].type === 'siem' && rows[0].enabled) await markSiemForwardingStarted();
   invalidateSiemIntegrationCache();
   res.json({ integration: redactIntegration(rows[0]), ...transportWarning(rows[0].type, effectiveConfig ?? await loadFullConfig(rows[0])) });
 });
 
 // Delete integration
 integrationsRouter.delete('/:id', requireRole('admin'), async (req, res) => {
+  // An enabled SIEM integration gets a farewell event at its destination before it is deleted (siemFarewell).
+  const current = await pool.query(`SELECT type, name, enabled, config, config_secret_id FROM integrations WHERE id = $1`, [req.params.id]);
+  if (!current.rows[0]) return res.status(404).json({ error: 'not_found' });
+  const farewell = await siemFarewell(current.rows[0], null, req, req.params.id, 'deleted', null);
   const { rows: deleted } = await pool.query(
     `DELETE FROM integrations WHERE id = $1 RETURNING type, provider, name, config, config_secret_id`, [req.params.id]
   );
@@ -241,6 +304,7 @@ integrationsRouter.delete('/:id', requireRole('admin'), async (req, res) => {
     metadata: {
       integrationId: req.params.id, type: deleted[0].type, provider: deleted[0].provider, name: deleted[0].name,
       destination: configDestination('integration', maskIntegrationConfig(deleted[0].config)),
+      ...(farewell ? { previousSiemNotified: farewell.sent, ...(farewell.error ? { previousSiemError: farewell.error } : {}) } : {}),
     },
   });
 
@@ -251,6 +315,18 @@ integrationsRouter.delete('/:id', requireRole('admin'), async (req, res) => {
 integrationsRouter.post('/:id/test', requireRole('admin'), async (req, res) => {
   const { rows } = await pool.query(`SELECT * FROM integrations WHERE id = $1`, [req.params.id]);
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  // A test uses the stored secrets (API key, collector address): who tested what, and the outcome, is audited
+  // (like the Kubernetes test-connection). The destination is shown without path or query.
+  const auditTest = (ok: boolean, error?: string) => auditRequest(req, {
+    action: 'INTEGRATION_TEST',
+    entityType: 'integration',
+    entityId: req.params.id,
+    metadata: {
+      name: rows[0].name, type: rows[0].type, provider: rows[0].provider, ok,
+      destination: configDestination('integration', maskIntegrationConfig(rows[0].config)),
+      ...(error ? { error: String(error).slice(0, 300) } : {}),
+    },
+  });
 
   try {
     if (rows[0].type === 'siem') {
@@ -275,6 +351,7 @@ integrationsRouter.post('/:id/test', requireRole('admin'), async (req, res) => {
       );
       const siemConfig = await loadFullConfig(rows[0]);
       const viaUdp = siemProtocol(siemConfig) === 'udp';
+      await auditTest(true);
       res.json({
         success: true,
         message: viaUdp
@@ -286,6 +363,7 @@ integrationsRouter.post('/:id/test', requireRole('admin'), async (req, res) => {
       // Real test: verify API key by checking a known safe IP
       const config = await loadFullConfig(rows[0]);
       if (!config.apiKey) {
+        await auditTest(false, 'missing_api_key');
         return res.status(400).json({ error: 'missing_api_key', message: 'Set apiKey in the integration config: {"apiKey": "your-abuseipdb-key"}' });
       }
       const testResp = await fetch(`https://api.abuseipdb.com/api/v2/check?ipAddress=8.8.8.8&maxAgeInDays=90`, {
@@ -307,6 +385,7 @@ integrationsRouter.post('/:id/test', requireRole('admin'), async (req, res) => {
         `UPDATE integrations SET last_sync_at = now(), last_sync_status = 'connected' WHERE id = $1`,
         [req.params.id]
       );
+      await auditTest(true);
       res.json({ success: true, message: `AbuseIPDB API key is valid. Test lookup: 8.8.8.8 (confidence: ${testData.data?.abuseConfidenceScore}%)` });
 
     } else {
@@ -316,6 +395,7 @@ integrationsRouter.post('/:id/test', requireRole('admin'), async (req, res) => {
          VALUES ($1, 'outbound', 'connectivity_test', '{}', 'SUCCESS')`,
         [req.params.id]
       );
+      await auditTest(true);
       res.json({ success: true, message: 'Configuration saved. Actual connectivity testing requires a custom adapter for this provider.' });
     }
   } catch (e: any) {
@@ -328,6 +408,7 @@ integrationsRouter.post('/:id/test', requireRole('admin'), async (req, res) => {
       `UPDATE integrations SET last_sync_status = 'error' WHERE id = $1`,
       [req.params.id]
     );
+    await auditTest(false, e.message);
     res.status(502).json({ success: false, error: 'test_failed', message: e.message });
   }
 });

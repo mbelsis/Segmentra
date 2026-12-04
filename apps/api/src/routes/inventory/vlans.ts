@@ -6,7 +6,7 @@ import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
 import { approvedRuleReferences, policySetList } from '../../lib/approved-references.js';
-import { ruleTagScopeGuard } from '../../services/tag-rule-engine.js';
+import { acquireRuleGuardLock, ruleTagScopeGuard } from '../../services/tag-rule-engine.js';
 import { isAllAddressesCidr, isValidCidr } from '../../services/ip-utils.js';
 import { auditIpFromRequest } from '../../services/audit.js';
 
@@ -76,6 +76,8 @@ vlansRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Guard lock before any row lock (lock order: guard lock, then rows; see acquireRuleGuardLock).
+    if (!admin) await acquireRuleGuardLock(client);
     // Current state (locked): is it the management VLAN, scanned by discovery?
     const { rows: infoRows } = await client.query(
       `SELECT v.subnet, v.vlan_tag, v.name,

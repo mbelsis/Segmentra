@@ -3,7 +3,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
-import { compileHostPolicy } from '@segmentra/compiler';
+import { compileHostPolicy, type SwarmProfile } from '@segmentra/compiler';
 import { startAuditSession, deployLogOnlyPolicy } from '@segmentra/executor';
 import { buildAuditHost, notifySessionStarted, resolveSessionBackend, restoreAuditSessionById } from '../services/audit-scheduler.js';
 import { cidrContains, isValidIp, portSpecIncludes } from '../services/ip-utils.js';
@@ -13,6 +13,8 @@ import { createSourceResolver } from '../services/source-resolver.js';
 import { createDestinationResolver, gatewaysProtecting, getProtectedDestinations } from '../services/forward-rules.js';
 import { getDockerCompileInput } from '../services/swarm.js';
 import { getSshCredentialForHost, type MaterializedSshCredential } from '../services/ssh-credentials.js';
+import { managementSshSources } from '../services/safety-check.js';
+import { SESSION_TRAFFIC_RESTRICTED_MESSAGE, canSeeSessionTraffic, redactSessionLog, redactSessionRow, withoutHostPaths } from '../lib/session-data-access.js';
 import { createAuditEvent } from '../services/audit.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -51,7 +53,7 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
          JOIN deployments d ON d.id = dh.deployment_id
          JOIN hosts h ON h.id = dh.host_id
         WHERE dh.status = 'SUCCEEDED' AND h.enabled = true
-        ORDER BY dh.host_id, COALESCE(dh.finished_at, d.finished_at, d.created_at) DESC
+        ORDER BY dh.host_id, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC
      ) cur
      WHERE cur.expiry_status IS DISTINCT FROM 'REMOVED'
      ORDER BY cur.hostname`
@@ -171,7 +173,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
     `SELECT DISTINCT d.*, pv.version_number, pv.status as version_status,
             ps.id as policy_set_id, ps.name as policy_set_name,
             dh.status as host_deployment_status, dh.started_at, dh.finished_at, dh.message,
-            dh.expiry_status, dh.finished_at AS host_finished_at
+            dh.expiry_status, COALESCE(dh.applied_at, dh.finished_at) AS host_finished_at
      FROM deployments d
      JOIN deployment_hosts dh ON dh.deployment_id = d.id
      JOIN policy_versions pv ON pv.id = d.policy_version_id
@@ -330,7 +332,7 @@ async function effectivePolicyForHost(hostId: string) {
        JOIN policy_versions pv ON pv.id = d.policy_version_id
        JOIN policy_sets ps ON ps.id = pv.policy_set_id
       WHERE dh.host_id = $1 AND dh.status = 'SUCCEEDED'
-      ORDER BY COALESCE(dh.finished_at, d.finished_at, d.created_at) DESC
+      ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC
       LIMIT 1`,
     [hostId]
   );
@@ -345,6 +347,29 @@ async function effectivePolicyForHost(hostId: string) {
 
 /** Management SSH sources of the baseline (services/management-vlan.ts; throws when the setting is dangling). */
 const managementCidrs = () => getManagementVlanCidrs();
+
+/**
+ * The compiler's Docker Swarm baseline (packages/compiler swarmAllows / swarmOutAllows) for one packet: 'in' = from
+ * `peerIp` to this node, 'out' = from this node to `peerIp`. Returns the baseline label when it accepts the packet
+ * (the peer is another node of the swarm and the port is a cluster port), else null. ESP cannot be simulated.
+ */
+export function swarmBaselineMatch(
+  swarm: SwarmProfile | null | undefined,
+  way: 'in' | 'out',
+  peerIp: string,
+  protocol: string,
+  port: number | null
+): string | null {
+  if (!swarm || port === null) return null;
+  if (!swarm.peerCidrs.some((p) => cidrContains(p, peerIp))) return null;
+  const allows: Array<[string, string, number]> = way === 'in'
+    ? [
+        ...(swarm.role === 'manager' ? [['swarm_manager', 'tcp', 2377] as [string, string, number]] : []),
+        ['swarm_gossip_tcp', 'tcp', 7946], ['swarm_gossip_udp', 'udp', 7946], ['swarm_vxlan', 'udp', 4789]
+      ]
+    : [['swarm_out_manager', 'tcp', 2377], ['swarm_out_gossip_tcp', 'tcp', 7946], ['swarm_out_gossip_udp', 'udp', 7946], ['swarm_out_vxlan', 'udp', 4789]];
+  return allows.find(([, proto, p]) => proto === protocol && p === port)?.[0] ?? null;
+}
 
 // Simulate communication between two IPs.
 // Mirrors the compiled firewall: rules are evaluated in order_index order and the FIRST match
@@ -371,9 +396,10 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
     return res.status(400).json({ error: 'invalid_port' });
   }
 
+  // Compared as addresses (another spelling of an IPv6 address finds the same host), like /policies/by-ip.
   const findHost = async (ip: string) =>
     (await pool.query(
-      `SELECT id, hostname, mgmt_ip, ssh_port FROM hosts WHERE host(mgmt_ip) = $1 ORDER BY enabled DESC, hostname LIMIT 1`,
+      `SELECT id, hostname, mgmt_ip, ssh_port FROM hosts WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) ORDER BY enabled DESC, hostname LIMIT 1`,
       [ip]
     )).rows[0] ?? null;
   const sourceHost = await findHost(sourceIp);
@@ -445,13 +471,19 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
     const eff = await effectivePolicyForHost(sourceHost.id);
     if (eff) {
       sourceSide = { managed: true, decision: 'ALLOW', decidedBy: 'default_policy', defaultAction: 'ACCEPT', matchedRule: null, policyVersion: eff.policy };
+      // Swarm nodes always reach their peers on the cluster ports, ahead of OUT rules (compiler swarm_out_* baseline).
+      const swarmOut = swarmBaselineMatch((await getDockerCompileInput(sourceHost.id)).swarm, 'out', destIp, protocol, destPort);
+      if (swarmOut) {
+        sourceSide = { ...sourceSide, decision: 'ALLOW', decidedBy: 'baseline' };
+        notes.push(`Docker Swarm baseline (${swarmOut}) on ${sourceHost.hostname} accepts this traffic to a peer node before any policy rule`);
+      }
       for (const rule of eff.rules) {
         if (rule.direction !== 'OUT' && rule.direction !== 'BOTH') continue;
         if (!(await ruleMatches(rule, destIp))) continue;
         const info = ruleInfoOf(rule, eff.policy, sourceHost, 'source');
         allRules.push(info);
         (rule.action === 'DENY' ? blockingRules : allowingRules).push(info);
-        if (!sourceSide.matchedRule) {
+        if (sourceSide.decidedBy !== 'baseline' && !sourceSide.matchedRule) {
           sourceSide = { ...sourceSide, decision: rule.action, decidedBy: 'rule', matchedRule: info };
         }
       }
@@ -474,11 +506,20 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
         if (!isManagementVlanError(e)) throw e;
         return res.status(409).json({ error: 'management_vlan_invalid', message: (e as Error).message });
       }
+      // The compiler's sources, including its per-family "any" fallbacks (e.g. an IPv6 host with a v4-only management VLAN).
+      const mgmtSources = managementSshSources(mgmt, destHost.mgmt_ip ? String(destHost.mgmt_ip) : null).sources;
       const baselineSsh =
-        protocol === 'tcp' && destPort === sshPort && (mgmt.length === 0 || mgmt.some((c) => cidrContains(c, sourceIp)));
+        protocol === 'tcp' && destPort === sshPort && mgmtSources.some((c) => cidrContains(c, sourceIp));
       if (baselineSsh) {
         destSide = { ...destSide, decision: 'ALLOW', decidedBy: 'baseline' };
         notes.push(`Management SSH baseline (tcp/${sshPort}) accepts this traffic before any policy rule`);
+      } else {
+        // Swarm nodes always accept the cluster ports from their peers, ahead of policy rules (compiler swarm_* baseline).
+        const swarmIn = swarmBaselineMatch((await getDockerCompileInput(destHost.id)).swarm, 'in', sourceIp, protocol, destPort);
+        if (swarmIn) {
+          destSide = { ...destSide, decision: 'ALLOW', decidedBy: 'baseline' };
+          notes.push(`Docker Swarm baseline (${swarmIn}) on ${destHost.hostname} accepts this traffic from a peer node before any policy rule`);
+        }
       }
       for (const rule of eff.rules) {
         if (rule.direction !== 'IN' && rule.direction !== 'BOTH') continue;
@@ -687,6 +728,8 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
       // A host set to `auto` gets its backend detected (and stored) first; a session must not guess it (G-14).
       await resolveSessionBackend(host, cred);
       const auditHost = buildAuditHost(host, cred);
+      // The restore must use the backend the backup is taken with, even if the host's backend is changed meanwhile.
+      await pool.query(`UPDATE firewall_audit_sessions SET session_backend = $2 WHERE id = $1`, [sessionId, auditHost.backend]);
 
       // Start audit session (backup rules, configure logging)
       const startResult = await startAuditSession(auditHost, logFilePath);
@@ -827,7 +870,8 @@ troubleshootRouter.get('/audit/sessions', async (req, res) => {
     ),
     pool.query(`SELECT count(*)::int AS n FROM firewall_audit_sessions fas ${hostId ? 'WHERE fas.host_id = $1' : ''}`, hostId ? [hostId] : []),
   ]);
-  res.json({ sessions: rows.slice(0, limit), total: countRes.rows[0]?.n ?? 0, limit, offset, hasMore: rows.length > limit });
+  const visible = canSeeSessionTraffic(req.auth) ? rows.slice(0, limit) : rows.slice(0, limit).map((r: any) => withoutHostPaths(r));
+  res.json({ sessions: visible, total: countRes.rows[0]?.n ?? 0, limit, offset, hasMore: rows.length > limit });
 });
 
 // Get audit session details. log_data is paged: ?entryOffset=&entryLimit= (default 100, max 1000) and
@@ -850,7 +894,9 @@ troubleshootRouter.get('/audit/sessions/:id', async (req, res) => {
     return res.status(404).json({ error: 'not_found' });
   }
   const { log_meta: _m, log_entries: _e, log_flows: _f, ...session } = rows[0];
-  res.json({ session: { ...session, log_data: pagedSessionLog(rows[0], 'log', page) } });
+  const full = { ...session, log_data: pagedSessionLog(rows[0], 'log', page) };
+  // Viewers: status and counts only, no captured traffic or host paths.
+  res.json({ session: canSeeSessionTraffic(req.auth) ? full : redactSessionRow(full, 'log_data') });
 });
 
 // Manually trigger restore
@@ -902,7 +948,8 @@ troubleshootRouter.get('/audit/sessions/:id/logs', async (req, res) => {
   if (!rows[0]) {
     return res.status(404).json({ error: 'not_found' });
   }
-  res.json({ logData: pagedSessionLog(rows[0], 'log', page) });
+  const logData = pagedSessionLog(rows[0], 'log', page);
+  res.json(canSeeSessionTraffic(req.auth) ? { logData } : { logData: redactSessionLog(logData), restricted: true, message: SESSION_TRAFFIC_RESTRICTED_MESSAGE });
 });
 
 // Cancel running session

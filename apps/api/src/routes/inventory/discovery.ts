@@ -218,8 +218,13 @@ discoveryRouter.delete('/profiles/:id', requireRole('admin'), async (req, res) =
 
 discoveryRouter.post('/profiles/:id/run', requireRole('operator', 'admin'), async (req, res) => {
   if (!uuid.safeParse(req.params.id).success) return res.status(404).json({ error: 'not_found' });
-  const { rows } = await pool.query(`SELECT id, name FROM discovery_profiles WHERE id = $1`, [req.params.id]);
+  const { rows } = await pool.query(`SELECT id, name, enabled FROM discovery_profiles WHERE id = $1`, [req.params.id]);
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  // A profile an admin switched off is off for manual runs too: a run offers the profile's SSH credential to every
+  // address of its ranges that answers. Admins may still run it by hand.
+  if (!rows[0].enabled && !req.auth?.roles?.includes('admin')) {
+    return res.status(409).json({ error: 'discovery_profile_disabled', message: 'This discovery profile is disabled. Only admins can run a disabled profile.' });
+  }
   try {
     await assertApprovedNetworks(req.params.id);
   } catch (e) {

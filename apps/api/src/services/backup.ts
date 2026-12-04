@@ -31,6 +31,7 @@ import {
   interfaceRolesSchema,
   isCidrList,
   normalizePorts,
+  normalizeReferenceValue,
   orderIndexSchema,
   portsSchema,
   protocolSchema,
@@ -316,16 +317,18 @@ export function validateBackupContent(doc: BackupDocument): BackupProblem[] {
     if (h.interfaces.filter((x) => x.isPrimary).length > 1) out.push({ path: `${base}.interfaces`, message: 'a host can have only one primary interface' });
   });
   for (const n of lowerDupes(d.hosts.map((h) => h.hostname))) out.push({ path: 'data.hosts', message: `hostname "${n}" appears more than once (compared case-insensitively)` });
-  // One machine, one inventory entry: two hosts with the same management address would overwrite each other's rules.
+  // One machine, one inventory entry: two hosts with the same SSH target (management address AND SSH port) would
+  // overwrite each other's rules. One address with different SSH ports is allowed, as in the API and migration 053
+  // (port forwards through a NAT gateway or bastion).
   const byAddress = new Map<string, string[]>();
   for (const h of d.hosts) {
     const p = h.mgmtIp ? parseCidr(h.mgmtIp) : null;
     if (!p) continue;
-    const key = `${p.family}:${p.network}`;
+    const key = `${p.family}:${p.network}:${h.sshPort ?? 22}`;
     byAddress.set(key, [...(byAddress.get(key) ?? []), h.hostname]);
   }
   for (const names of byAddress.values()) {
-    if (names.length > 1) out.push({ path: 'data.hosts', message: `hosts ${names.map((n) => `"${n}"`).join(', ')} have the same management IP` });
+    if (names.length > 1) out.push({ path: 'data.hosts', message: `hosts ${names.map((n) => `"${n}"`).join(', ')} have the same management IP and SSH port` });
   }
   d.tagRules.forEach((r, i) => {
     const base = `data.tagRules.${i}.criteria`;
@@ -815,9 +818,9 @@ async function insertRules(
         r.protocol,
         r.ports ? normalizePorts(r.ports) : null,
         src.type,
-        src.value,
+        normalizeReferenceValue(src.type, src.value),
         dst?.type ?? null,
-        dst?.value ?? null,
+        normalizeReferenceValue(dst?.type, dst?.value ?? null),
         r.logMode,
         r.comment ?? null,
         r.usePolicyInterfaceScope,

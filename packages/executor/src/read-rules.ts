@@ -21,18 +21,56 @@ export interface ReadRulesResult {
    */
   jumpPosition?: number | null;
   /**
-   * iptables backend: ACCEPT rules (conditional or not) of INPUT / FORWARD that come before the Segmentra jump, so the
-   * traffic they match is accepted before Segmentra's rules ever see it ("iptables: <rule>" / "ip6tables: <rule>").
-   * Accepts of loopback or of established/related traffic only are not listed (Segmentra accepts those itself).
+   * iptables backend: rules of INPUT / FORWARD / OUTPUT ahead of the Segmentra jump that can accept traffic before
+   * Segmentra's rules ever see it ("iptables: <rule>" / "ip6tables: <rule>"): see iptablesBypassInfo.
    * Empty for the other backends (an accept in another nft table cannot override Segmentra's drop). Not part of rulesHash.
    */
   bypassRules?: string[];
 }
 
+/** Targets that accept the packet, or hand it to a userspace program that may (NFQUEUE). */
+const ACCEPTING_TARGETS = new Set(['ACCEPT', 'NFQUEUE', 'QUEUE']);
+/** Chains Docker creates and re-inserts at the top of FORWARD itself (DOCKER-USER, the user's chain, is not one of them). */
+const DOCKER_OWN_CHAIN = /^DOCKER(?:-(?:FORWARD|INGRESS|ISOLATION-STAGE-\d+|CT|BRIDGE|INTERNAL))?$/;
+
+/** Split an iptables-save rule into tokens; double-quoted strings (comments, log prefixes) stay one token. */
+function ruleTokens(rule: string): string[] {
+  const out: string[] = [];
+  const re = /"((?:[^"\\]|\\.)*)"|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rule)) !== null) out.push(m[1] !== undefined ? `"${m[1]}"` : m[2]);
+  return out;
+}
+
+/** `-j X` / `-g X` of a rule (the first one outside quoted strings); null when the rule has no target. */
+function ruleTarget(tokens: string[]): { kind: 'j' | 'g'; target: string } | null {
+  for (let i = 2; i < tokens.length - 1; i++) {
+    if (tokens[i] === '-j' || tokens[i] === '--jump') return { kind: 'j', target: tokens[i + 1] };
+    if (tokens[i] === '-g' || tokens[i] === '--goto') return { kind: 'g', target: tokens[i + 1] };
+  }
+  return null;
+}
+
+/** An accept Segmentra makes itself first in every chain: loopback only, or established/related traffic only. */
+function isSegmentraEquivalentAccept(rule: string, tokens: string[]): boolean {
+  if (/^-A \S+ -[io] lo -j ACCEPT$/.test(rule)) return true;
+  const i = tokens.findIndex((t) => t === '--ctstate' || t === '--state');
+  if (i < 0 || tokens[i - 1] === '!') return false;
+  return (tokens[i + 1] ?? '').split(',').every((s) => s === 'ESTABLISHED' || s === 'RELATED');
+}
+
 /**
- * ACCEPT rules ahead of the Segmentra jumps in INPUT and FORWARD of an iptables live read (see liveRulesReadScript), and
- * the IPv4 INPUT jump position. FORWARD counts as entered at the DOCKER-USER jump when DOCKER-USER starts with the
- * SEGMENTRA-FWD jump (Docker re-inserts its own FORWARD rules above Segmentra's direct jump).
+ * Rules ahead of the Segmentra jumps in INPUT, FORWARD and OUTPUT of an iptables live read (see liveRulesReadScript) that
+ * can accept traffic before Segmentra sees it, and the IPv4 INPUT jump position. Segmentra's apply moves its jumps to
+ * position 1, so anything ahead of them was put there later by someone else. A rule there is reported when it can accept:
+ *  - ACCEPT / NFQUEUE (except loopback-only and established/related-only accepts, which Segmentra makes itself);
+ *  - RETURN in a built-in chain whose policy is ACCEPT (the policy then decides);
+ *  - `-j <chain>` when that user chain (or one it jumps to) can accept;
+ *  - `-g <chain>` when that chain can accept, or can return (the built-in chain's policy, ACCEPT, then decides).
+ * DROP / REJECT / LOG / NFLOG and other non-accepting targets, rules without a target, jumps to Segmentra's own chains
+ * and Docker's own FORWARD jumps (re-inserted by Docker itself; DOCKER-USER is analysed like any user chain) are not.
+ * FORWARD counts as entered at the DOCKER-USER jump when DOCKER-USER starts with the SEGMENTRA-FWD jump (Docker
+ * re-inserts its own FORWARD rules above Segmentra's direct jump).
  */
 export function iptablesBypassInfo(text: string): { jumpPosition: number | null; bypassRules: string[] } {
   const [v4text, v6text] = text.split(IP6TABLES_SECTION_MARKER);
@@ -41,27 +79,78 @@ export function iptablesBypassInfo(text: string): { jumpPosition: number | null;
   for (const [tool, sec] of [['iptables', v4text], ['ip6tables', v6text]] as const) {
     if (sec === undefined) continue;
     const filter: string[] = [];
+    const policies = new Map<string, string>();
     let inFilter = false;
     for (const raw of sec.split(/\r?\n/)) {
       const l = raw.trim().replace(/\s+/g, ' ');
       if (l.startsWith('*')) { inFilter = l === '*filter'; continue; }
-      if (inFilter && l.startsWith('-A ')) filter.push(l);
+      if (!inFilter) continue;
+      if (l.startsWith('-A ')) filter.push(l);
+      const decl = /^:(\S+) (\S+)/.exec(l);
+      if (decl) policies.set(decl[1], decl[2]);
     }
+    const byChain = new Map<string, string[]>();
+    for (const l of filter) {
+      const c = l.split(' ')[1];
+      if (!byChain.has(c)) byChain.set(c, []);
+      byChain.get(c)!.push(l);
+    }
+    // Can a packet that enters user chain `c` be accepted there (or in a chain it jumps/goes to)? Cycles count as no.
+    const memo = new Map<string, boolean>();
+    const canAccept = (c: string): boolean => {
+      if (/^SEGMENTRA-/.test(c)) return false; // Segmentra's own chains only RETURN (allow) or drop
+      const known = memo.get(c);
+      if (known !== undefined) return known;
+      memo.set(c, false);
+      let result = false;
+      for (const l of byChain.get(c) ?? []) {
+        const tokens = ruleTokens(l);
+        const t = ruleTarget(tokens);
+        if (!t) continue;
+        if (ACCEPTING_TARGETS.has(t.target)) {
+          if (t.target === 'ACCEPT' && isSegmentraEquivalentAccept(l, tokens)) continue;
+          result = true;
+        } else if (byChain.has(t.target) || policies.get(t.target) === '-') {
+          result = canAccept(t.target);
+        }
+        if (result) break;
+      }
+      memo.set(c, result);
+      return result;
+    };
+    // Can a packet leave user chain `c` without a verdict (RETURN, or falling off its end)?
+    const canReturn = (c: string): boolean => {
+      for (const l of byChain.get(c) ?? []) {
+        const t = ruleTarget(ruleTokens(l));
+        if (t?.target === 'RETURN') return true;
+        if (t && (t.target === 'DROP' || t.target === 'REJECT') && /^-A \S+ -j (?:DROP|REJECT)(?: --reject-with \S+)?$/.test(l)) return false;
+      }
+      return true;
+    };
+
     const duFirst = filter.find((l) => l.startsWith('-A DOCKER-USER '));
     const duEntersFwd = duFirst === '-A DOCKER-USER -j SEGMENTRA-FWD';
-    for (const [chain, target] of [['INPUT', 'SEGMENTRA-IN'], ['FORWARD', 'SEGMENTRA-FWD']] as const) {
-      const rules = filter.filter((l) => l.startsWith(`-A ${chain} `));
+    for (const [chain, target] of [['INPUT', 'SEGMENTRA-IN'], ['FORWARD', 'SEGMENTRA-FWD'], ['OUTPUT', 'SEGMENTRA-OUT']] as const) {
+      const rules = byChain.get(chain) ?? [];
       const entry = rules.findIndex((l) => l === `-A ${chain} -j ${target}` || (chain === 'FORWARD' && duEntersFwd && l === '-A FORWARD -j DOCKER-USER'));
       if (chain === 'INPUT' && tool === 'iptables' && rules.some((l) => l === `-A INPUT -j ${target}`)) {
         jumpPosition = rules.indexOf(`-A INPUT -j ${target}`) + 1;
       }
       if (entry < 0) continue; // no jump: Segmentra does not filter this chain (reported through segmentraPresent)
+      const policyAccepts = (policies.get(chain) ?? 'ACCEPT') === 'ACCEPT';
       for (const l of rules.slice(0, entry)) {
-        if (!/ -j ACCEPT$/.test(l)) continue;
-        if (/^-A \S+ -i lo -j ACCEPT$/.test(l)) continue;
-        const st = / (?:--ctstate|--state) (\S+)/.exec(l);
-        if (st && !/ ! --(?:ct)?state /.test(l) && st[1].split(',').every((s) => s === 'ESTABLISHED' || s === 'RELATED')) continue;
-        bypassRules.push(`${tool}: ${l}`);
+        const tokens = ruleTokens(l);
+        const t = ruleTarget(tokens);
+        if (!t) continue;
+        let bypass = false;
+        if (ACCEPTING_TARGETS.has(t.target)) bypass = !(t.target === 'ACCEPT' && isSegmentraEquivalentAccept(l, tokens));
+        else if (t.target === 'RETURN') bypass = policyAccepts;
+        else if (/^SEGMENTRA-/.test(t.target)) bypass = false;
+        else if (chain === 'FORWARD' && t.kind === 'j' && DOCKER_OWN_CHAIN.test(t.target)) bypass = false;
+        else if (byChain.has(t.target) || policies.get(t.target) === '-') {
+          bypass = canAccept(t.target) || (t.kind === 'g' && policyAccepts && canReturn(t.target));
+        }
+        if (bypass) bypassRules.push(`${tool}: ${l}`);
       }
     }
   }

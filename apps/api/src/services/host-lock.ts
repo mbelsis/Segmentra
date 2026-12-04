@@ -26,17 +26,36 @@ export const HOST_LOCK_TIMEOUT_MS = envInt('SEGMENTRA_HOST_LOCK_TIMEOUT_MS', 30 
 /** Concurrent lock-holding operations (each holds one connection of this pool). */
 const HOST_LOCK_POOL_MAX = envInt('SEGMENTRA_HOST_LOCK_POOL_MAX', 20, 1);
 
+/** Operations of this process that may wait for the lock of one host at the same time; further ones fail at once. */
+export const HOST_LOCK_MAX_WAITERS = envInt('SEGMENTRA_HOST_LOCK_MAX_WAITERS', 5, 1);
+/** tryAcquireHostLock: its own small pool (the background jobs' restores), and how long it waits for a connection. */
+const HOST_LOCK_TRY_POOL_MAX = 4;
+const TRY_CONNECT_TIMEOUT_MS = 5_000;
+
 const lockPool = new pg.Pool({
   connectionString: env.DATABASE_URL,
   max: HOST_LOCK_POOL_MAX,
   connectionTimeoutMillis: HOST_LOCK_TIMEOUT_MS,
   idleTimeoutMillis: 30_000
 });
-// A connection that drops while idle must not crash the process (the locks it held are gone with it anyway).
-lockPool.on('error', (e) => {
-  // eslint-disable-next-line no-console
-  console.error('[host-lock] idle lock connection error:', e?.message ?? e);
+/**
+ * tryAcquireHostLock never waits behind operations queued for a lock on the main pool (each of them holds a connection
+ * while it waits, up to HOST_LOCK_TIMEOUT_MS): the automatic restores of the background jobs use this pool, so they
+ * still run when the main pool is exhausted. Advisory locks are per database, so both pools exclude each other.
+ */
+const tryLockPool = new pg.Pool({
+  connectionString: env.DATABASE_URL,
+  max: HOST_LOCK_TRY_POOL_MAX,
+  connectionTimeoutMillis: TRY_CONNECT_TIMEOUT_MS,
+  idleTimeoutMillis: 30_000
 });
+// A connection that drops while idle must not crash the process (the locks it held are gone with it anyway).
+for (const p of [lockPool, tryLockPool]) {
+  p.on('error', (e) => {
+    // eslint-disable-next-line no-console
+    console.error('[host-lock] idle lock connection error:', e?.message ?? e);
+  });
+}
 
 export class HostLockTimeoutError extends Error {
   constructor(hostIds: string[], cause: unknown) {
@@ -44,6 +63,34 @@ export class HostLockTimeoutError extends Error {
     this.name = 'HostLockTimeoutError';
   }
 }
+
+/** Too many operations of this process are already waiting for the lock of one of the hosts (HOST_LOCK_MAX_WAITERS). */
+export class HostLockBusyError extends HostLockTimeoutError {
+  constructor(hostIds: string[]) {
+    super(hostIds, `${HOST_LOCK_MAX_WAITERS} other operations are already waiting for it (SEGMENTRA_HOST_LOCK_MAX_WAITERS); try again later`);
+    this.name = 'HostLockBusyError';
+  }
+}
+
+/** Waiting operations per host (this process). */
+const waiters = new Map<string, number>();
+function addWaiters(ids: string[]): () => void {
+  for (const id of ids) {
+    if ((waiters.get(id) ?? 0) >= HOST_LOCK_MAX_WAITERS) throw new HostLockBusyError(ids);
+  }
+  for (const id of ids) waiters.set(id, (waiters.get(id) ?? 0) + 1);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    for (const id of ids) {
+      const n = (waiters.get(id) ?? 1) - 1;
+      if (n <= 0) waiters.delete(id); else waiters.set(id, n);
+    }
+  };
+}
+/** For tests: operations currently waiting for the lock of `hostId` in this process. */
+export const hostLockWaiters = (hostId: string): number => waiters.get(hostId) ?? 0;
 
 export type HostLockRelease = () => Promise<void>;
 
@@ -73,10 +120,13 @@ export async function acquireHostLocks(hostIds: string[], opts: { timeoutMs?: nu
   const ids = Array.from(new Set(hostIds)).sort();
   if (ids.length === 0) return async () => {};
   const timeoutMs = Math.max(1, Math.floor(opts.timeoutMs ?? HOST_LOCK_TIMEOUT_MS));
+  // Bounded number of waiters per host: each one holds a connection of the lock pool while it waits.
+  const doneWaiting = addWaiters(ids);
   let client: PoolClient;
   try {
     client = await lockPool.connect();
   } catch (e) {
+    doneWaiting();
     if (isLockTimeout(e)) throw new HostLockTimeoutError(ids, e);
     throw e;
   }
@@ -88,15 +138,26 @@ export async function acquireHostLocks(hostIds: string[], opts: { timeoutMs?: nu
     await release();
     if (isLockTimeout(e)) throw new HostLockTimeoutError(ids, e);
     throw e;
+  } finally {
+    doneWaiting();
   }
   return release;
 }
 
 export const acquireHostLock = (hostId: string, opts?: { timeoutMs?: number }) => acquireHostLocks([hostId], opts);
 
-/** Take the lock only if it is free right now; null when another operation holds it. */
+/**
+ * Take the lock only if it is free right now; null when another operation holds it, or when no lock connection can be
+ * had within a few seconds (the caller retries later, as for a held lock). Uses its own pool, see tryLockPool.
+ */
 export async function tryAcquireHostLock(hostId: string): Promise<HostLockRelease | null> {
-  const client = await lockPool.connect();
+  let client: PoolClient;
+  try {
+    client = await tryLockPool.connect();
+  } catch (e) {
+    if (isLockTimeout(e)) return null;
+    throw e;
+  }
   const release = releaser(client);
   try {
     const { rows } = await client.query('SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok', [key(hostId)]);
@@ -112,7 +173,7 @@ export async function tryAcquireHostLock(hostId: string): Promise<HostLockReleas
 }
 
 /** For tests and shutdown. */
-export const endHostLockPool = () => lockPool.end();
+export const endHostLockPool = () => Promise.all([lockPool.end(), tryLockPool.end()]).then(() => undefined);
 
 type Queryable = { query: PoolClient['query'] };
 
@@ -150,6 +211,7 @@ export function describeActiveSession(s: ActiveFirewallSession): string {
  * True when the host's Segmentra rules were changed by a deployment after `since`: a deployment that succeeded
  * (and was not removed again), or an expiry REMOVE that ran. A backup taken before that moment describes an older
  * policy: restoring it would silently replace the newer deployment, or bring back a policy that was removed on purpose.
+ * When the rules reached the host: deployment_hosts.applied_at (migration 054), else when the host row finished.
  */
 export async function deploymentSucceededSince(hostId: string, since: Date | string | null): Promise<boolean> {
   if (!since) return false;
@@ -158,7 +220,7 @@ export async function deploymentSucceededSince(hostId: string, since: Date | str
        JOIN deployments d ON d.id = dh.deployment_id
       WHERE dh.host_id = $1
         AND (
-          (dh.status = 'SUCCEEDED' AND COALESCE(dh.finished_at, d.finished_at, d.created_at) > $2 AND COALESCE(dh.expiry_status, '') <> 'REMOVED')
+          (dh.status = 'SUCCEEDED' AND COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) > $2 AND COALESCE(dh.expiry_status, '') <> 'REMOVED')
           OR (dh.expiry_status = 'REMOVED' AND dh.expiry_processed_at > $2)
         )
       LIMIT 1`,

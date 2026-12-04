@@ -22,6 +22,33 @@ fi
 unset SEGMENTRA_DB_PASSWORD
 
 [ -n "${DATABASE_URL:-}" ] || fail "DATABASE_URL must be set."
+
+# The compose default database password "segmentra" (or none) is for local development. It is only warned about, not
+# refused: the documented move of a development database to production keeps it (POSTGRES_PASSWORD=segmentra in .env,
+# docs/installation.md), and refusing would stop such an install from starting. The password is never printed.
+if [ "${NODE_ENV:-}" = "production" ]; then
+  db_pw_state="$(node -e '
+    try { const pw = decodeURIComponent(new URL(process.env.DATABASE_URL).password || "");
+      process.stdout.write(pw === "" ? "empty" : pw === "segmentra" ? "default" : "ok"); }
+    catch { process.stdout.write("unknown"); }
+  ')" || db_pw_state=unknown
+  if [ "$db_pw_state" = "empty" ] || [ "$db_pw_state" = "default" ]; then
+    echo "" >&2
+    echo "========================================================================" >&2
+    if [ "$db_pw_state" = "empty" ]; then
+      echo "  [segmentra] WARNING: DATABASE_URL has no database password (fine only when" >&2
+      echo "  PGPASSWORD or certificate authentication is used instead)." >&2
+    else
+      echo "  [segmentra] WARNING: the database password is the published development default \"segmentra\"." >&2
+    fi
+    echo "  Change it before using this installation for real (docs/installation.md," >&2
+    echo "  \"Changing the database password\"): ALTER ROLE ... PASSWORD in PostgreSQL," >&2
+    echo "  then the same value as POSTGRES_PASSWORD in .env, then restart." >&2
+    echo "========================================================================" >&2
+    echo "" >&2
+  fi
+fi
+
 [ -n "${JWT_SECRET:-}" ] || fail "JWT_SECRET must be set (at least 32 random characters, e.g. 'openssl rand -hex 32')."
 
 if [ "${NODE_ENV:-}" = "production" ] && [ -z "${SEGMENTRA_KEK_B64:-}" ]; then
@@ -49,5 +76,18 @@ if [ "${SEGMENTRA_SKIP_MIGRATIONS:-0}" != "1" ]; then
     fi
   fi
 fi
+
+# Accounts with a published password (a development or demo database moved to production): active demo users are
+# disabled, and a local admin still on "admin123" gets SEGMENTRA_ADMIN_PASSWORD or the start is refused. Accounts
+# whose password was changed are never touched (packages/db/scripts/check-production-accounts.js). Runs with
+# SEGMENTRA_SKIP_MIGRATIONS=1 as well: it changes no schema.
+if [ "${NODE_ENV:-}" = "production" ]; then
+  echo "[segmentra] Checking for accounts with a published password..."
+  node /app/packages/db/scripts/check-production-accounts.js ||
+    fail "refusing to start with an account that has a published password (see the message above)."
+fi
+
+# Only the seed and the account check use the initial admin password: keep it out of the API's environment.
+unset SEGMENTRA_ADMIN_PASSWORD
 
 exec "$@"

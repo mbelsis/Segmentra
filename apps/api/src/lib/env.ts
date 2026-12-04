@@ -20,7 +20,12 @@ const envSchema = z.object({
   }),
   BUNDLES_DIR: z.string().optional().default('./data/bundles'),
   ANSIBLE_RUNNER_CONTAINER: z.string().optional().default('segmentra-ansible-runner'),
-  SEGMENTRA_BOOTSTRAP_TOKEN: z.string().optional().default(''),
+  // Empty disables POST /api/admin/bootstrap. When set, at least 16 characters: the endpoint is unauthenticated
+  // and its rate limit (per address, IPv6 per /64) only slows guessing down.
+  SEGMENTRA_BOOTSTRAP_TOKEN: z.string().optional().default('').refine(
+    (value) => !value || value.length >= 16,
+    { message: 'SEGMENTRA_BOOTSTRAP_TOKEN must be at least 16 characters when set (empty disables bootstrap)' }
+  ),
   // Empty allows all in development, but grants no cross-origin access in production.
   CORS_ORIGIN: z.string().optional().default('').superRefine((value, ctx) => {
     if (!value) return;

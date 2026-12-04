@@ -145,3 +145,28 @@ function Get-ComposeProject {
     }
     return ((Split-Path (Get-Location).Path -Leaf).ToLower() -replace '[^-_a-z0-9]', '') -replace '^[-_]+', ''
 }
+
+# Restrict a secrets file (.env, .dev-jwt-secret) to the current user, like "chmod 600" in install.sh: files created in
+# the repository folder otherwise inherit its ACL, which often lets every local user read them. Never fatal: a failure
+# is reported with the command to run by hand.
+function Set-OwnerOnlyAcl([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if ($PSVersionTable.PSEdition -eq "Core" -and -not $IsWindows) {
+            & chmod 600 $path 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "chmod exited with $LASTEXITCODE" }
+            return
+        }
+        $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        # /inheritance:r drops the inherited entries, /grant:r leaves full control to this user only.
+        $out = & icacls $path /inheritance:r /grant:r "${user}:(F)" 2>&1
+        if ($LASTEXITCODE -ne 0) { throw (($out | ForEach-Object { "$_" }) -join " ") }
+    } catch {
+        Write-Host "  WARNING: could not restrict $path to the current user: $_" -ForegroundColor Yellow
+        Write-Host "           It holds secrets. Run: icacls `"$path`" /inheritance:r /grant:r `"$($env:USERDOMAIN)\$($env:USERNAME):(F)`"" -ForegroundColor Yellow
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}

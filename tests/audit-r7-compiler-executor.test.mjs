@@ -347,7 +347,8 @@ test('5: watchdog: retry after a lost cancel -> 0; a vanished watchdog that neve
   const sh = (s) => spawnSync('/bin/sh', ['-c', s], { encoding: 'utf8' });
   const dir = tmp();
   const marker = path.join(dir, 'marker');
-  const pid = sh('nohup sh -c "sleep 30" >/dev/null 2>&1 </dev/null & echo $!').stdout.trim();
+  // (audit r8: the fake watchdog names the revert script, as the real one does)
+  const pid = sh(`nohup sh -c 'sleep 30; /bin/sh ${marker}.sh' >/dev/null 2>&1 </dev/null & echo $!`).stdout.trim();
   assert.equal(sh(revertCancelScript(`pid:${pid}`, marker)).status, 0);
   assert.equal(sh(revertCancelScript(`pid:${pid}`, marker)).status, 0, 'retry: watchdog gone + cancelled marker = cancelled');
   const marker2 = path.join(dir, 'marker2');

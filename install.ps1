@@ -295,6 +295,8 @@ elseif ($Mode -eq "production") {
     }
     $envFile = Join-Path $PSScriptRoot ".env"
     if (-not (Test-Path $envFile)) { New-Item -ItemType File -Path $envFile | Out-Null }
+    # Before any secret is written to it (also tightens an existing file).
+    Set-OwnerOnlyAcl $envFile
     # Make sure appended lines start on a new line (Notepad saves without a final newline).
     $envText = Get-Content $envFile -Raw
     if ($envText -and -not $envText.EndsWith("`n")) { Add-Content -Path $envFile -Value "" }
@@ -359,9 +361,27 @@ elseif ($Mode -eq "production") {
             Write-Host "  Keep the data:  put the earlier install's .env in this folder, then run this again."
             Write-Host "  Start over:     docker compose down -v     (DELETES all Segmentra data in that database)"
         }
+        if ($logs -match 'refusing to start with an account that has a published password') {
+            Write-Host "An admin of this database still uses the development password admin123 and SEGMENTRA_ADMIN_PASSWORD" -ForegroundColor Yellow
+            Write-Host "  in .env cannot replace it (see the message above). Set SEGMENTRA_ADMIN_PASSWORD (at least 12 characters)"
+            Write-Host "  in .env, then run this again."
+        }
         exit 1
     }
     Write-Host "  API ready"
+    # The entrypoint's account check (packages/db/scripts/check-production-accounts.js) replaces an admin password that
+    # is still the development default with SEGMENTRA_ADMIN_PASSWORD and disables demo users; tell the operator.
+    $adminRotated = $false
+    if ($dbExists) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $accountLogs = (@(& docker compose logs --tail 400 segmentra-app 2>&1 | ForEach-Object { "$_" })) -join "`n"
+        $ErrorActionPreference = $prevEap
+        if ($accountLogs -match 'The password was replaced with SEGMENTRA_ADMIN_PASSWORD') { $adminRotated = $true }
+        if ($accountLogs -match 'SECURITY: disabled \d+ demo user') {
+            Write-Host "  Demo users with the published demo password were disabled (see: docker compose logs segmentra-app)."
+        }
+    }
 
     Write-Host "[6/6] Done."
     Write-Host ""
@@ -378,6 +398,9 @@ elseif ($Mode -eq "production") {
     Write-Host "   Username: admin"
     if ($newAdminPassword) {
         Write-Host "   Password: $newAdminPassword   (stored in .env as SEGMENTRA_ADMIN_PASSWORD - change it after first login)"
+    } elseif ($adminRotated) {
+        Write-Host "   Password: $(Get-EnvValue 'SEGMENTRA_ADMIN_PASSWORD' '')   (SEGMENTRA_ADMIN_PASSWORD from .env; it replaced the development"
+        Write-Host "             password admin123 - change it after first login)"
     } elseif ($dbExists) {
         Write-Host "   Password: unchanged, this database already existed"
     } else {
@@ -387,6 +410,10 @@ elseif ($Mode -eq "production") {
     Write-Host " SECURITY: the API container mounts /var/run/docker.sock (root-equivalent) for the"
     Write-Host " Ansible executor. If you only use the SSH executor, remove that mount from docker-compose.yml."
     Write-Host " Back up .env: losing SEGMENTRA_KEK_B64 makes stored SSH/LDAP secrets unrecoverable."
+    if ((Get-EnvValue 'POSTGRES_PASSWORD' (Get-EnvValue 'DB_PASSWORD' 'segmentra')) -eq 'segmentra') {
+        Write-Host " WARNING: the database still uses the development password `"segmentra`". Change it, see" -ForegroundColor Yellow
+        Write-Host " `"Changing the database password`" in docs/installation.md." -ForegroundColor Yellow
+    }
     Write-Host ""
     Write-Host " Manage services:"
     Write-Host "   .\run.ps1 -start -production"

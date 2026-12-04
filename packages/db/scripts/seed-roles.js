@@ -39,6 +39,8 @@ for (const r of roles) {
 // The password comes from SEGMENTRA_ADMIN_PASSWORD. Without it, development
 // falls back to the well-known default "admin123" (with a loud warning), while
 // production (NODE_ENV=production) refuses to create a user with a default password.
+// Same value as DEV_ADMIN_PASSWORD in well-known-accounts.js: check-production-accounts.js refuses or replaces it when a
+// database with this admin is started in production.
 const DEFAULT_ADMIN_PASSWORD = 'admin123';
 // Same values as apps/api/src/services/password.ts (SALT_ROUNDS, PASSWORD_MAX_BYTES): one bcrypt cost for
 // every local password, so login timing does not tell the seeded admin apart from other accounts.
@@ -136,13 +138,35 @@ const systemTags = [
   { name: 'bastion', description: 'SSH jump hosts for secure access' },
 ];
 
+// Tag names are unique ignoring case (uq_tags_name_ci on lower(name), migration 047), so "INSERT ... ON CONFLICT (name)"
+// would fail with 23505 when a tag such as "Bastion" already exists, and this script runs on every API container
+// start. Look the tag up ignoring case instead (the exact name first) and mark that row as the system tag.
 for (const t of systemTags) {
-  await client.query(
-    `INSERT INTO tags (name, description, is_system)
-     VALUES ($1, $2, true)
-     ON CONFLICT (name) DO UPDATE SET is_system = true, description = EXCLUDED.description`,
-    [t.name, t.description]
+  const existing = await client.query(
+    'SELECT id, name FROM tags WHERE lower(name) = lower($1) ORDER BY (name = $1) DESC, id LIMIT 1',
+    [t.name]
   );
+  if (existing.rows.length > 0) {
+    const row = existing.rows[0];
+    if (row.name === t.name) {
+      await client.query('UPDATE tags SET is_system = true, description = $2 WHERE id = $1', [row.id, t.description]);
+    } else {
+      // A tag someone created with other capitals: it becomes the system tag and keeps its name and description.
+      await client.query(
+        `UPDATE tags SET is_system = true, description = COALESCE(NULLIF(description, ''), $2) WHERE id = $1`,
+        [row.id, t.description]
+      );
+      // eslint-disable-next-line no-console
+      console.log(`System tag "${t.name}": the existing tag "${row.name}" is used (tag names are unique ignoring case).`);
+    }
+  } else {
+    await client.query(
+      `INSERT INTO tags (name, description, is_system)
+       VALUES ($1, $2, true)
+       ON CONFLICT DO NOTHING`,
+      [t.name, t.description]
+    );
+  }
 }
 // eslint-disable-next-line no-console
 console.log('Seeded system tags: ' + systemTags.map(t => t.name).join(', '));

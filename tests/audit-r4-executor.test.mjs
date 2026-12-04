@@ -77,9 +77,10 @@ test('systemd status: pending / running / done / gone', () => {
 test('pid watchdog: cancel kills a pending watchdog (0); status follows the process and marker', async () => {
   // Same shape as the real watchdog: a nohup'ed background shell reparented to init (so it is reaped).
   const sh = (s) => spawnSync('/bin/sh', ['-c', s], { encoding: 'utf8' });
-  const pid = sh('nohup sh -c "sleep 30" >/dev/null 2>&1 </dev/null & echo $!').stdout.trim();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seg-r4-'));
   const marker = path.join(dir, 'marker');
+  // (audit r8: the cancel only signals a process whose command line names the marker's revert script)
+  const pid = sh(`nohup sh -c 'sleep 30; /bin/sh ${marker}.sh' >/dev/null 2>&1 </dev/null & echo $!`).stdout.trim();
   assert.equal(sh(revertStatusScript(`pid:${pid}`, marker)).stdout.trim(), 'pending');
   assert.equal(sh(revertCancelScript(`pid:${pid}`, marker)).status, 0);
   assert.equal(sh(revertStatusScript(`pid:${pid}`, marker)).stdout.trim(), 'gone');

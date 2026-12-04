@@ -213,8 +213,10 @@ legacy_cleanup() {
 V2HDR="# segmentra-backup v2 $ipt"
 EMPTY_FILTER='*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n'
 if [ "$ipt" = ip6tables ]; then sfx=6; else sfx=; fi
-# Policy files a legacy (full-table design) deployment leaves behind.
-LEGACY_FILES="/etc/segmentra.policy$sfx /etc/segmentra.legacy.policy$sfx /etc/segmentra.legacy.policy$sfx.migrated /etc/segmentra.policy$sfx.removed"
+# Policy files of a host that is still on the legacy (full-table) design. The *.migrated / *.removed copies a finished
+# migration or removal leaves behind are no evidence: counting them would restore the complete filter table on a host
+# that is no longer legacy and discard other tools' rules.
+LEGACY_FILES="/etc/segmentra.policy$sfx /etc/segmentra.legacy.policy$sfx"
 
 # Filter-table lines owned by Segmentra in a save file: SEGMENTRA-IN/OUT/FWD declarations + rules.
 seg_fragment() {

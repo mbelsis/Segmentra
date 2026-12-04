@@ -5,7 +5,8 @@ import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { auditRequest } from '../services/audit.js';
 import {
-  CSV_DATASETS, DEFAULT_PARAMS, FRAMEWORK_IDS, INTEGRITY_SCOPE, buildReport, csvDataset, renderHtml, verifyReportIntegrity, type FrameworkId,
+  ADMIN_ONLY_DATASETS, CSV_DATASETS, DEFAULT_PARAMS, FRAMEWORK_IDS, INTEGRITY_SCOPE, buildReport, csvDataset, redactReportContent, renderHtml,
+  verifyReportIntegrity, type FrameworkId,
 } from '../services/compliance-report.js';
 
 /**
@@ -15,10 +16,14 @@ import {
  *   GET  /compliance/reports/:id?format=json|html|csv&dataset=...
  * Reports are immutable: there is no update or delete (and migration 049 rejects UPDATE/DELETE in the database).
  * Every read re-checks the stored content: HMAC-SHA256 keyed with the installation key for new reports, the plain
- * SHA-256 for reports created before migration 049 ("legacy integrity"). A report without HMAC that was created no
- * earlier than some report that has one cannot be legacy: it fails the check (an HMAC removed to downgrade it).
+ * SHA-256 for reports created before migration 049 ("legacy integrity"). Which reports are genuinely legacy was
+ * recorded once, by migration 056, in compliance_reports_legacy (the HMAC-less reports that existed then; the table
+ * refuses later writes). Any other report without HMAC fails the check: it was inserted or altered without the key
+ * (a downgrade to the recomputable SHA-256). Deciding by creation time instead could be gamed with a back-dated row.
  * CSV downloads are refused (409 report_integrity_failed) when the check fails, and otherwise carry
  * X-Segmentra-Report-Integrity: verified | legacy.
+ * Account and SSH credential details (the users_inactive and credentials sections and datasets) are returned to
+ * admins only; every role sees the metrics and control statuses (redactReportContent, applied after the check).
  */
 export const complianceReportsRouter = Router();
 complianceReportsRouter.use(requireAuth);
@@ -71,8 +76,11 @@ complianceReportsRouter.post('/', requireRole('operator', 'approver', 'admin'), 
 
 complianceReportsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
   const { rows } = await pool.query(
-    `SELECT id, title, frameworks, period_from, period_to, summary, content_sha256, (content_hmac IS NULL) AS legacy_integrity, generated_by_username, created_at
-       FROM compliance_reports ORDER BY created_at DESC LIMIT 200`
+    `SELECT r.id, r.title, r.frameworks, r.period_from, r.period_to, r.summary, r.content_sha256,
+            (r.content_hmac IS NULL) AS legacy_integrity,
+            (r.content_hmac IS NULL AND NOT EXISTS (SELECT 1 FROM compliance_reports_legacy l WHERE l.report_id = r.id)) AS hmac_missing,
+            r.generated_by_username, r.created_at
+       FROM compliance_reports r ORDER BY r.created_at DESC LIMIT 200`
   );
   res.json({ reports: rows });
 });
@@ -81,21 +89,17 @@ complianceReportsRouter.get('/:id', requireRole('viewer', 'operator', 'approver'
   const { rows } = await pool.query(`SELECT * FROM compliance_reports WHERE id::text = $1`, [req.params.id]);
   const r = rows[0];
   if (!r) return res.status(404).json({ error: 'not_found' });
-  const content = typeof r.content === 'string' ? JSON.parse(r.content) : r.content;
+  const stored = typeof r.content === 'string' ? JSON.parse(r.content) : r.content;
   let hmacRequired = false;
   if (!r.content_hmac) {
-    // Compared inside SQL: a JS Date would truncate created_at to milliseconds.
-    const keyed = await pool.query(
-      `SELECT EXISTS (
-         SELECT 1 FROM compliance_reports k
-          WHERE k.content_hmac IS NOT NULL AND k.id <> $1
-            AND k.created_at <= (SELECT created_at FROM compliance_reports WHERE id = $1)
-       ) AS has_older_hmac`,
-      [r.id]
-    );
-    hmacRequired = keyed.rows[0]?.has_older_hmac === true;
+    const legacy = await pool.query(`SELECT EXISTS (SELECT 1 FROM compliance_reports_legacy WHERE report_id = $1) AS genuine`, [r.id]);
+    hmacRequired = legacy.rows[0]?.genuine !== true;
   }
-  const integrity = verifyReportIntegrity(r, content, { hmacRequired });
+  // The check covers the stored snapshot; what a non-admin receives is a redacted copy of it.
+  const integrity = verifyReportIntegrity(r, stored, { hmacRequired });
+  const isAdmin = req.auth!.roles.includes('admin');
+  const content = redactReportContent(stored, isAdmin);
+  const datasets = isAdmin ? CSV_DATASETS : CSV_DATASETS.filter((d) => !ADMIN_ONLY_DATASETS.includes(d));
   const format = String(req.query.format ?? 'json');
 
   if (format === 'html') {
@@ -107,7 +111,10 @@ complianceReportsRouter.get('/:id', requireRole('viewer', 'operator', 'approver'
   }
   if (format === 'csv') {
     const dataset = String(req.query.dataset ?? 'controls');
-    if (!(CSV_DATASETS as readonly string[]).includes(dataset)) return res.status(400).json({ error: 'invalid_dataset', datasets: CSV_DATASETS });
+    if (!(CSV_DATASETS as readonly string[]).includes(dataset)) return res.status(400).json({ error: 'invalid_dataset', datasets });
+    if (!(datasets as readonly string[]).includes(dataset)) {
+      return res.status(403).json({ error: 'forbidden', message: 'This dataset lists accounts or SSH credentials and is available to admins only', datasets });
+    }
     // A CSV file cannot show the integrity result next to the data, so an altered report is not exported at all.
     if (!integrity.verified) {
       return res.status(409).json({ error: 'report_integrity_failed', message: integrity.message, integrity });
@@ -123,6 +130,6 @@ complianceReportsRouter.get('/:id', requireRole('viewer', 'operator', 'approver'
   res.json({
     id: r.id, title: r.title, frameworks: r.frameworks, createdAt: r.created_at, generatedBy: r.generated_by_username,
     period: { from: r.period_from, to: r.period_to }, summary: r.summary,
-    integrity: { ...integrity, scope: INTEGRITY_SCOPE }, datasets: CSV_DATASETS, content,
+    integrity: { ...integrity, scope: INTEGRITY_SCOPE }, datasets, content, ...(isAdmin ? {} : { redacted: ['access', 'credentials'] }),
   });
 });

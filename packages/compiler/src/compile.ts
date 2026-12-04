@@ -349,8 +349,10 @@ function sanitizeText(value: string | null | undefined, maxBytes: number): strin
   const cleaned = String(value ?? '')
     // Lone surrogates would be encoded as U+FFFD (3 bytes) and are never meaningful text.
     .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f"'`\\$]/g, ' ')
+    // All control characters (C0, DEL and C1, incl. U+0085 NEL) and the Unicode line/paragraph separators: JavaScript's
+    // \s does not match U+0085, but Python's str.splitlines() and other line-based tools on the host treat it as a line
+    // break, so a comment containing one could otherwise become a separate rule line.
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}"'`\\$]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   return truncateUtf8(cleaned, maxBytes).trim();
@@ -366,8 +368,19 @@ function validateSshPort(port: number | null | undefined): number {
 function resolveInterfaceNames(host: Host, scope: InterfaceScope): string[] {
   let names: string[];
   if (scope.type === 'ALL_INTERFACES') return [];
-  if (scope.type === 'INTERFACE_NAME') names = scope.names;
-  else {
+  if (scope.type === 'INTERFACE_NAME') {
+    names = scope.names;
+    // A name the host does not have gives a rule that never matches: a DENY scoped to it would silently block nothing.
+    // Hosts without recorded interfaces cannot be checked and keep the names as given.
+    const known = new Set(host.interfaces.map((i) => i.name));
+    if (known.size > 0 && names.length > 0 && !names.some((n) => known.has(n))) {
+      throw new CompileError(
+        `Interface scope matches no interface on host ${sanitizeText(host.hostname, 80)}: none of the listed interface names ` +
+          `(${sanitizeText(names.join(', '), 200)}) is among the host's recorded interfaces ` +
+          `(${sanitizeText(Array.from(known).join(', '), 200)}). Refusing to compile, because the rule would never match.`
+      );
+    }
+  } else {
     names = host.interfaces
       .filter((i) => i.enabled && scope.roles.includes(i.role))
       .map((i) => i.name);

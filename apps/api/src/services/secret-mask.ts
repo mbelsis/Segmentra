@@ -45,9 +45,13 @@ export function maskConfigSecrets<T>(config: T): T {
   return out as T;
 }
 
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
 /**
  * Merge an incoming config onto the stored one: for sensitive keys, a masked value or an
  * omitted key keeps the stored value. Non-sensitive keys follow the incoming object exactly.
+ * Recursive, like maskConfigSecrets: a nested object (or an array element at the same index) sent back with
+ * masked secrets keeps the stored secrets inside it.
  */
 export function mergeConfigSecrets(
   existing: Record<string, unknown> | null | undefined,
@@ -59,6 +63,15 @@ export function mergeConfigSecrets(
     if (!isSensitiveKey(k)) continue;
     if (!(k in incoming) || isMaskedValue(incoming[k])) out[k] = v;
   }
+  for (const [k, v] of Object.entries(out)) {
+    if (isSensitiveKey(k) && (typeof prev[k] === 'string' || typeof prev[k] === 'number')) continue;
+    if (isPlainObject(v)) {
+      out[k] = mergeConfigSecrets(isPlainObject(prev[k]) ? prev[k] : {}, v);
+    } else if (Array.isArray(v)) {
+      const p = Array.isArray(prev[k]) ? (prev[k] as unknown[]) : [];
+      out[k] = v.map((el, i) => (isPlainObject(el) ? mergeConfigSecrets(isPlainObject(p[i]) ? p[i] : {}, el) : el));
+    }
+  }
   // A masked value for a key that never existed must not be stored literally.
   for (const [k, v] of Object.entries(out)) {
     if (isMaskedValue(v) && !(k in prev)) delete out[k];
@@ -66,40 +79,24 @@ export function mergeConfigSecrets(
   return out;
 }
 
-function isTokenLikeSegment(segment: string): boolean {
-  return segment.length >= 16 && /^[A-Za-z0-9_\-.~%]+$/.test(segment) && /\d/.test(segment);
-}
-
-/** Mask credentials embedded in a URL: userinfo password and query values of token-like params. */
+/**
+ * Display copy of a URL that may carry credentials (webhook tokens in the path, query parameters, userinfo): only
+ * scheme, host and port are kept, followed by a fixed marker ("https://hooks.example.com/••••"). Guessing which part
+ * of a URL is secret (token-like path segments, known parameter names) missed secrets in plain words or in unknown
+ * parameters, so nothing after the authority is shown. A URL that is only an origin is returned as it is; text that
+ * is not a URL is masked entirely. The marker form is stable: sending it back on update keeps the stored URL.
+ */
 export function maskUrlSecrets(rawUrl: unknown): string {
   if (typeof rawUrl !== 'string' || !rawUrl) return typeof rawUrl === 'string' ? rawUrl : '';
+  let u: URL;
   try {
-    const u = new URL(rawUrl);
-    let changed = false;
-    if (u.password) {
-      u.password = 'xxxx';
-      changed = true;
-    }
-    for (const [k, v] of Array.from(u.searchParams.entries())) {
-      if (isSensitiveKey(k) || /^(key|sig|signature|code)$/i.test(k)) {
-        u.searchParams.set(k, maskSecret(v));
-        changed = true;
-      }
-    }
-    // Slack/Teams/Discord style webhooks carry the secret in the path; keep the host and
-    // the first path segment only. Other hosts: mask any opaque, token-like path segment
-    // (16+ chars of letters/digits/-/_ containing a digit), e.g. /hooks/<token>.
-    const segments = u.pathname.split('/').filter(Boolean);
-    if (segments.length > 1 && /hooks\.slack\.com|webhook\.office\.com|discord(app)?\.com|outlook\.office/i.test(u.host)) {
-      const last = segments[segments.length - 1];
-      u.pathname = `/${segments[0]}/${MASK_PREFIX}${last.slice(-4)}`;
-      changed = true;
-    } else if (segments.some(isTokenLikeSegment)) {
-      u.pathname = '/' + segments.map((s) => (isTokenLikeSegment(s) ? `${MASK_PREFIX}${s.slice(-4)}` : s)).join('/');
-      changed = true;
-    }
-    return changed ? decodeURI(u.toString()) : rawUrl;
+    u = new URL(rawUrl);
   } catch {
-    return rawUrl;
+    return MASK_PREFIX;
   }
+  if (!u.host) return MASK_PREFIX;
+  const bare = !u.username && !u.password && (u.pathname === '/' || u.pathname === '') && !u.search && !u.hash;
+  const origin = `${u.protocol}//${u.host}`;
+  if (bare) return rawUrl.trim() === origin || rawUrl.trim() === `${origin}/` ? rawUrl : `${origin}/`;
+  return `${origin}/${MASK_PREFIX}`;
 }

@@ -14,6 +14,34 @@ export async function recordPolicyVersionEditor(db: Queryable, policyVersionId: 
   );
 }
 
+/**
+ * Has this version's content been approved by a second person? APPROVED and DEPLOYED, and an ARCHIVED version that
+ * was approved before it was archived (archiving a PENDING_APPROVAL version leaves approved_by empty).
+ */
+export function isReviewedVersion(v: { status?: string | null; approved_by?: string | null } | null | undefined): boolean {
+  if (!v) return false;
+  return v.status === 'APPROVED' || v.status === 'DEPLOYED' || (v.status === 'ARCHIVED' && !!v.approved_by);
+}
+
+/**
+ * Separation of duties for a version derived from another one (clone, recommendation, threat-intel auto-block):
+ * when the source was never approved, its rules are still its authors' own work, so its creator, submitter and
+ * editors become editors of the new version too and may not approve it. A reviewed source adds nobody.
+ * Locks the source row (FOR SHARE) until the caller's transaction ends: rule writers take FOR UPDATE on it
+ * (lockEditableVersion), so no edit can land between this and the caller copying the rules. Call it BEFORE reading
+ * the source's rules. Returns the user ids recorded.
+ */
+export async function inheritVersionEditors(db: Queryable, sourceVersionId: string | null | undefined, newVersionId: string): Promise<string[]> {
+  if (!sourceVersionId) return [];
+  const src = await db.query(`SELECT id, status, created_by, submitted_by, approved_by FROM policy_versions WHERE id = $1 FOR SHARE`, [sourceVersionId]);
+  const v = src.rows[0];
+  if (!v || isReviewedVersion(v)) return [];
+  const editors = await db.query(`SELECT user_id FROM policy_version_editors WHERE policy_version_id = $1`, [sourceVersionId]);
+  const ids = [...new Set([v.created_by, v.submitted_by, ...editors.rows.map((r: any) => r.user_id)].filter((x) => !!x).map(String))];
+  for (const id of ids) await recordPolicyVersionEditor(db, newVersionId, id);
+  return ids;
+}
+
 export const EDITABLE_VERSION_STATUSES = ['DRAFT', 'REJECTED'];
 
 /** The one rule order used everywhere (UI list, render, bundle, diff, export, clone): order_index, then id. */

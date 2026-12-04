@@ -17,6 +17,7 @@ import { collectSessionLog, notifySessionStarted, resolveSessionBackend } from '
 import { getManagementVlanCidrs, isManagementVlanError } from '../services/management-vlan.js';
 import { getSshCredentialForHost, type MaterializedSshCredential } from '../services/ssh-credentials.js';
 import { createAuditEvent } from '../services/audit.js';
+import { SESSION_TRAFFIC_RESTRICTED_MESSAGE, canSeeSessionTraffic, redactSessionLog, redactSessionRow, withoutHostPaths } from '../lib/session-data-access.js';
 import {
   ACTIVE_TEST_SESSION_STATUSES,
   recoverInterruptedTestSession,
@@ -73,7 +74,9 @@ policyTestingRouter.get('/sessions', requireRole('viewer', 'operator', 'approver
     pool.query(query, [...params, limit + 1, offset]),
     pool.query(`SELECT count(*)::int AS n FROM policy_test_sessions pts ${where}`, params),
   ]);
-  res.json({ sessions: rows.slice(0, limit), total: countRes.rows[0]?.n ?? 0, limit, offset, hasMore: rows.length > limit });
+  // Viewers: no host paths (the summary in raw_log_data has no traffic).
+  const visible = canSeeSessionTraffic(req.auth) ? rows.slice(0, limit) : rows.slice(0, limit).map((r: any) => withoutHostPaths(r));
+  res.json({ sessions: visible, total: countRes.rows[0]?.n ?? 0, limit, offset, hasMore: rows.length > limit });
 });
 
 // Get single test session. raw_log_data is paged: ?entryOffset=&entryLimit= (default 100, max 1000) and
@@ -98,7 +101,9 @@ policyTestingRouter.get('/sessions/:id', requireRole('viewer', 'operator', 'appr
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
   const { log_meta: _m, log_entries: _e, log_flows: _f, ...session } = rows[0];
-  res.json({ session: { ...session, raw_log_data: pagedSessionLog(rows[0], 'log', page) } });
+  const full = { ...session, raw_log_data: pagedSessionLog(rows[0], 'log', page) };
+  // Viewers: status, counts and the analysis summary only; no captured traffic or host paths.
+  res.json({ session: canSeeSessionTraffic(req.auth) ? full : redactSessionRow(full, 'raw_log_data') });
 });
 
 // Collected log of a test session, paged like the detail endpoint (same parameters).
@@ -110,7 +115,8 @@ policyTestingRouter.get('/sessions/:id/logs', requireRole('viewer', 'operator', 
     [req.params.id, page.entryOffset, page.entryLimit, page.flowOffset, page.flowLimit]
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
-  res.json({ logData: pagedSessionLog(rows[0], 'log', page) });
+  const logData = pagedSessionLog(rows[0], 'log', page);
+  res.json(canSeeSessionTraffic(req.auth) ? { logData } : { logData: redactSessionLog(logData), restricted: true, message: SESSION_TRAFFIC_RESTRICTED_MESSAGE });
 });
 
 // Start a policy test — compiles policy in log-only mode, SSHes into the host,
@@ -138,6 +144,13 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
   );
   if (!hosts[0]) return res.status(404).json({ error: 'host_not_found' });
   const host = hosts[0];
+  // Same checks as a learning start: an enabled host Segmentra can reach over SSH.
+  if (host.enabled !== true) {
+    return res.status(409).json({ error: 'host_disabled', message: `${host.hostname} is disabled; enable it before testing a policy on it.` });
+  }
+  if (!host.mgmt_ip) {
+    return res.status(400).json({ error: 'host_without_mgmt_ip', message: `${host.hostname} has no management IP.` });
+  }
 
   // Check policy version exists
   const { rows: versions } = await pool.query(
@@ -219,6 +232,8 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
     await resolveSessionBackend(host, cred);
     const auditHost = buildAuditHost(host, cred);
     const backend = auditHost.backend;
+    // The restore must use the backend the backup is taken with, even if the host's backend is changed meanwhile.
+    await pool.query(`UPDATE policy_test_sessions SET session_backend = $2 WHERE id = $1`, [session.id, backend]);
     // The management VLAN must be usable before anything is changed on the host (a dangling setting is an error).
     const mgmtCidrs = await getManagementVlanCidrs();
 
@@ -557,10 +572,11 @@ policyTestingRouter.post('/sessions/:id/collect-logs', requireRole('operator', '
     }
     const auditHost = buildAuditHost(session, cred);
 
-    // Retrieve logs without restoring rules (test keeps running); aggregated with bounded memory (G-01). The host keeps
-    // its copy (the executor removes it only once the session's policy file and rsyslog drop-in are gone).
+    // Retrieve logs without restoring rules (test keeps running); aggregated with bounded memory (G-01). A peek never
+    // deletes the host's copy (remove: false): it holds no host lock, so a Stop or the expiry job may restore the session
+    // meanwhile, and their own collection still needs the file.
     const collected = session.log_file_path
-      ? await collectSessionLog(auditHost, session.log_file_path, `policy-test-peek-${session.id}`)
+      ? await collectSessionLog(auditHost, session.log_file_path, `policy-test-peek-${session.id}`, { remove: false })
       : null;
     const log = collected?.log ?? { entries: [], entryCount: 0, flows: [], flowCount: 0, truncated: false, flowsTruncated: false };
     const logSource: AuditLogSource | undefined = collected?.logSource;

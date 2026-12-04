@@ -557,6 +557,9 @@ export function TroubleshootPage() {
                     {logData.restoreSkipped && <li>{typeof logData.restoreSkipped === 'string' ? logData.restoreSkipped : 'Restore skipped: a deployment succeeded on the host after the session started.'}</li>}
                   </ul>
                 )}
+                {logData.restricted ? (
+                  <p style={{ color: '#666' }}>Captured traffic is only shown to operators, approvers and admins.</p>
+                ) : (
                 <table className="data-table">
                   <thead>
                     <tr>
@@ -587,7 +590,8 @@ export function TroubleshootPage() {
                     ))}
                   </tbody>
                 </table>
-                {flowCount > FLOW_PAGE_SIZE && (
+                )}
+                {!logData.restricted && flowCount > FLOW_PAGE_SIZE && (
                   <Pagination page={sessionLogPage} pageSize={FLOW_PAGE_SIZE} total={flowCount} noun="flows" sizes={[FLOW_PAGE_SIZE]}
                     onPage={(p) => setSessionLogPage(p)} onPageSize={() => setSessionLogPage(1)} />
                 )}

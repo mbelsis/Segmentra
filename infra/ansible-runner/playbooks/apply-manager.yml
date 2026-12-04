@@ -11,7 +11,11 @@
     mode: '0700'
     content: |
       touch {{ manager_marker | quote }}
-      python3 {{ (segmentra_backup_dir ~ '/segmentra-manager.py') | quote }} {{ segmentra_backend | quote }} restore {{ manager_backup | quote }}
+      rc=0
+      python3 {{ (segmentra_backup_dir ~ '/segmentra-manager.py') | quote }} {{ segmentra_backend | quote }} restore {{ manager_backup | quote }} || rc=$?
+      echo "$rc" > {{ (manager_marker ~ '.rc') | quote }}
+      rm -f {{ (manager_marker ~ '.sh') | quote }}
+      exit $rc
 
 - name: Schedule unattended rollback before changing the native firewall
   become: true
@@ -59,7 +63,18 @@
         # Stopping the timer does not stop a .service it already started (the restore is running).
         case "$(systemctl is-active {{ (manager_unit ~ '.service') | quote }} 2>/dev/null)" in active|activating|deactivating|reloading|refreshing) exit 9 ;; esac
         test ! -e {{ manager_marker | quote }} || exit 9
+        systemctl reset-failed {{ (manager_unit ~ '.timer') | quote }} {{ (manager_unit ~ '.service') | quote }} >/dev/null 2>&1
+        rm -f {{ (manager_marker ~ '.sh') | quote }}
   rescue:
+    # The host lock is held for the whole run: never finish while the rollback is still armed or running, or a
+    # deployment started right after this run would be rolled back by it (same rule as the rescue of apply-firewall.yml
+    # and the SSH executor). Rescue tasks never fail the host; the outcome is recorded and reported by the last play.
+    - name: Wait until the host answers again (the unattended rollback restores access when it fires)
+      wait_for_connection:
+        timeout: 300
+        connect_timeout: 5
+      ignore_errors: true
+
     - name: Restore the previous permanent policy and native runtime
       become: true
       ignore_unreachable: true
@@ -68,17 +83,55 @@
       register: manager_restore
       failed_when: false
 
+    # Exit 0 = cancelled before it fired; 9 = it fired or is firing (never stopped half-way); else = failed.
     - name: Stop pending rollback after a successful immediate restore
       become: true
       ignore_unreachable: true
-      command:
-        argv: [systemctl, stop, "{{ manager_unit }}.timer"]
+      shell: |
+        test ! -e {{ manager_marker | quote }} || exit 9
+        systemctl stop {{ (manager_unit ~ '.timer') | quote }} || { test ! -e {{ manager_marker | quote }} || exit 9; exit 1; }
+        case "$(systemctl is-active {{ (manager_unit ~ '.service') | quote }} 2>/dev/null)" in active|activating|deactivating|reloading|refreshing) exit 9 ;; esac
+        test ! -e {{ manager_marker | quote }} || exit 9
+        systemctl reset-failed {{ (manager_unit ~ '.timer') | quote }} {{ (manager_unit ~ '.service') | quote }} >/dev/null 2>&1
+        rm -f {{ (manager_marker ~ '.sh') | quote }}
       when: manager_restore.rc | default(-1) == 0
+      register: manager_rescue_cancel
       failed_when: false
 
+    # Status: pending | running | done (fired, restore succeeded) | failed (fired, restore failed) | gone.
+    - name: Wait for the unattended rollback to finish when it was not cancelled
+      when: (manager_rescue_cancel.rc | default(-1)) != 0
+      become: true
+      ignore_unreachable: true
+      shell: |
+        case "$(systemctl is-active {{ (manager_unit ~ '.service') | quote }} 2>/dev/null)" in active|activating|deactivating|reloading|refreshing) echo running; exit 0 ;; esac
+        if [ -e {{ manager_marker | quote }} ]; then
+          seg_rrc=$(cat {{ (manager_marker ~ '.rc') | quote }} 2>/dev/null)
+          if [ "${seg_rrc:-1}" = 0 ] && [ "$(systemctl is-active {{ (manager_unit ~ '.service') | quote }} 2>/dev/null)" != failed ]; then echo done; else echo failed; fi
+        elif systemctl is-active --quiet {{ (manager_unit ~ '.timer') | quote }} 2>/dev/null; then echo pending
+        else echo gone; fi
+      register: manager_revert_state
+      until: manager_revert_state.stdout | default('') in ['done', 'failed', 'gone']
+      retries: 60
+      delay: 5
+      failed_when: false
+      changed_when: false
+
+    - name: Remove the rollback script once the rollback can no longer fire
+      when: (manager_rescue_cancel.rc | default(-1)) != 0 and (manager_revert_state.stdout | default('')) in ['done', 'failed', 'gone']
+      become: true
+      ignore_unreachable: true
+      shell: |
+        systemctl reset-failed {{ (manager_unit ~ '.timer') | quote }} {{ (manager_unit ~ '.service') | quote }} >/dev/null 2>&1
+        rm -f {{ (manager_marker ~ '.sh') | quote }}
+      failed_when: false
+      changed_when: false
+
     - name: Record native-manager deployment failure (reported by the last play)
+      vars:
+        revert_state: "{{ manager_revert_state.stdout | default('unknown', true) }}"
       set_fact:
-        seg_apply_failed_msg: "Native firewall apply or persistence verification failed; restore {{ ('exit code ' ~ manager_restore.rc) if manager_restore.rc is defined else 'not run (host unreachable)' }}. The unattended rollback remains scheduled if restore failed."
+        seg_apply_failed_msg: "Native firewall apply or persistence verification failed; restore {{ ('exit code ' ~ manager_restore.rc) if manager_restore.rc is defined else 'not run (host unreachable)' }}; the unattended rollback {{ 'was cancelled' if (manager_rescue_cancel.rc | default(-1)) == 0 else 'fired and finished (previous configuration restored)' if revert_state == 'done' else 'FAILED (it fired, but the restore did not succeed) - check the host manually before deploying again' if revert_state == 'failed' else 'is no longer scheduled and did not fire - check the host manually' if revert_state == 'gone' else 'did not settle (state: ' ~ revert_state ~ ') - check the host before deploying again' }}."
 
 - name: Finish this host after native-manager deployment
   meta: end_host

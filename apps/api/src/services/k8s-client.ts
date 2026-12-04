@@ -4,7 +4,7 @@ import net from 'node:net';
 
 import { parse as parseYaml } from 'yaml';
 
-import { destinationChecksDisabled, normalizeHost } from '../lib/safe-http.js';
+import { destinationChecksDisabled, embeddedIpv4, ipv6Groups, normalizeHost } from '../lib/safe-http.js';
 import { CLOUD_AUTH_TYPES, CloudAuthError, mintCloudToken, validateCloudCredentials } from './k8s-cloud-auth.js';
 import { cidrContains } from './ip-utils.js';
 import { readSecretPlaintext } from './secrets.js';
@@ -43,14 +43,26 @@ export type K8sConnection = {
 // ---- destination checks -----------------------------------------------------------------------
 // Cluster API servers are usually on loopback/private networks, so only link-local, unspecified
 // and cloud-metadata destinations are refused (the SSRF targets that matter).
-const FORBIDDEN_CIDRS = ['169.254.0.0/16', '0.0.0.0/8', '100.100.100.200/32', 'fe80::/10', 'fd00:ec2::254/128', '::/128'];
+const FORBIDDEN_CIDRS = [
+  '169.254.0.0/16', '0.0.0.0/8', '100.100.100.200/32', 'fe80::/10', 'fd00:ec2::254/128', '::/128',
+  '64:ff9b:1::/48' // local-use NAT64 (RFC 8215): the embedded IPv4 address has no fixed position, so it cannot be checked
+];
 
 const METADATA_HOSTNAMES = new Set(['metadata', 'metadata.google.internal', 'metadata.goog', 'metadata.azure.com', 'instance-data', 'instance-data.ec2.internal']);
 
-function isForbiddenAddress(ip: string): boolean {
-  const addr = normalizeHost(ip).replace(/^::ffff:/i, '');
+/** Exported for tests. IPv4 embedded in IPv6 (mapped, compatible, NAT64 64:ff9b::/96, 6to4) is checked as IPv4. */
+export function isForbiddenAddress(ip: string): boolean {
+  let addr = normalizeHost(ip);
+  const pct = addr.indexOf('%');
+  if (pct >= 0) addr = addr.slice(0, pct);
   if (!net.isIP(addr)) return true;
-  return FORBIDDEN_CIDRS.some((c) => cidrContains(c, addr));
+  if (FORBIDDEN_CIDRS.some((c) => cidrContains(c, addr))) return true;
+  if (!net.isIPv6(addr)) return false;
+  // ::1 (loopback, allowed like 127.0.0.0/8) would read as 0.0.0.1 below.
+  const g = ipv6Groups(addr);
+  if (g && g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return false;
+  const v4 = embeddedIpv4(addr);
+  return v4 !== null && FORBIDDEN_CIDRS.some((c) => cidrContains(c, v4));
 }
 
 export function validateClusterUrl(raw: string): URL {

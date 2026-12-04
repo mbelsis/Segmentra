@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
 import { devDatabaseUrl, loadDotEnv } from './dev-env.js';
+// The demo hash is shared with check-production-accounts.js, which disables these accounts when the API starts in production.
+import { DEMO_PASSWORD, DEMO_PASSWORD_HASH, DEMO_USER_ID_PREFIX, DISABLED_PLACEHOLDER_HASH } from './well-known-accounts.js';
 
 // Outside production the local development database (start.sh / run.sh) is the default. Its
 // password can come from .env, like for docker compose, so the URL is not printed.
@@ -67,10 +69,6 @@ if (!remove && !force && !isLocalDatabaseUrl(databaseUrl)) {
   );
   process.exit(1);
 }
-// bcrypt (cost 12) of the published demo password SegmentraDemo2026!.
-const DEMO_PASSWORD_HASH = '$2b$12$dmmUuluZCjVUxUV3HAtaU.veHdjBIzyDyTM99MwS0Sg8fbcjtnE8u';
-// The placeholder demo-data.sql inserts (bcrypt of a random secret that was discarded).
-const DISABLED_PLACEHOLDER_HASH = '$2b$12$8MskDED.L7BiTpDploxGrufMArm/uC23AKnDO6D/ofRTAC4.vj3KC';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const sqlPath = path.resolve(here, '..', 'demo', remove ? 'demo-remove.sql' : 'demo-data.sql');
@@ -113,8 +111,8 @@ try {
     // placeholder (password changed or account managed since) are left alone.
     const upd = await client.query(
       `UPDATE users SET is_active = true, password_hash = $1
-        WHERE id::text LIKE 'aaaaaaaa-0000-4000-8000-%' AND password_hash = $2`,
-      [DEMO_PASSWORD_HASH, DISABLED_PLACEHOLDER_HASH]
+        WHERE id::text LIKE $3 AND password_hash = $2`,
+      [DEMO_PASSWORD_HASH, DISABLED_PLACEHOLDER_HASH, `${DEMO_USER_ID_PREFIX}%`]
     );
     enabled = upd.rowCount ?? 0;
   }
@@ -127,7 +125,7 @@ try {
     const d = delta[table];
     console.log(`  ${table.padEnd(18)} ${String(n).padStart(4)} total${d ? `  (${d > 0 ? '+' : ''}${d})` : ''}`);
   }
-  if (!remove) console.log('\nDemo users (password: SegmentraDemo2026!): maria.p (operator), nikos.k (approver), ana.v (viewer)');
+  if (!remove) console.log(`\nDemo users (password: ${DEMO_PASSWORD}): maria.p (operator), nikos.k (approver), ana.v (viewer)`);
 } catch (error) {
   console.error(`${remove ? 'Removing' : 'Loading'} the demo data failed; the transaction was rolled back.`);
   console.error(error?.message ?? error);
