@@ -28,7 +28,9 @@ export const interfaceRolesSchema = z.array(z.string().regex(INTERFACE_ROLE_REGE
 export const ruleCommentSchema = z
   .string()
   .max(255, 'Comment must be at most 255 characters')
-  .regex(/^[^"\\\r\n`$]*$/, 'Comment must not contain quotes, backslashes, backticks, $ or line breaks');
+  // \u0085 (NEL), the other C1 controls and \u2028 / \u2029 are line breaks too for Python's splitlines(), which the
+  // UFW / firewalld manager script used on rule text.
+  .regex(/^[^"\\\r\n`$\u0080-\u009f\u2028\u2029]*$/, 'Comment must not contain quotes, backslashes, backticks, $ or line breaks');
 
 /** True when every port/range is within 1-65535 and ranges are ascending. */
 export function portsInRange(ports: string): boolean {
@@ -90,6 +92,17 @@ export function isCidrList(value: string): boolean {
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Source / destination value as it is stored. TAG / VLAN / HOST / IOT_ASSET ids are stored in lower case: the columns
+ * are text, the inventory guards (lib/approved-references.ts, lib/rule-references.ts) and the name lookups of the
+ * exports compare them as text, and PostgreSQL prints uuids in lower case. CIDR values are kept as typed.
+ */
+export function normalizeReferenceValue<T extends string | null | undefined>(type: string | null | undefined, value: T): T {
+  if (typeof value !== 'string' || !type || type === 'CIDR') return value;
+  const v = value.trim();
+  return (UUID_REGEX.test(v) ? v.toLowerCase() : v) as T;
+}
 
 export type RuleSemanticsInput = {
   protocol?: string | null;

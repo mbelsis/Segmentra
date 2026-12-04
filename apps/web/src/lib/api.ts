@@ -570,7 +570,10 @@ export const api = {
   hostFirewallLogs: (hostId: string, limit = 200) => request<{
     hostname: string;
     success: boolean;
-    source: 'rsyslog' | 'journald' | 'kernel-log-file' | 'dmesg' | 'audit-file' | 'none';
+    source: 'rsyslog' | 'journald' | 'kernel-log-file' | 'mixed-log-file' | 'dmesg' | 'audit-file' | 'none';
+    /** Lines from /var/log/messages or /var/log/syslog (no kernel-only source): local users can forge them. */
+    unverified?: boolean;
+    warning?: string;
     activeSession: 'learning' | 'policy_test' | null;
     entries: Array<{
       at: number | null;

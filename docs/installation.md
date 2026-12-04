@@ -146,7 +146,25 @@ JWT_SECRET=<openssl rand -hex 32>
 SEGMENTRA_KEK_B64=<openssl rand -base64 32>
 ```
 
-Be aware that the database then keeps its development password, the `admin` user keeps its password (`admin123` unless you changed it), and SSH and LDAP secrets stored during development become unreadable, so enter them again. Change the admin and database passwords before using it for real.
+What happens to the development data on the first production start:
+
+- **Admin password.** The API container checks every active local admin at each production start (`packages/db/scripts/check-production-accounts.js`, run by the entrypoint after the seed). An admin whose password is still the development default `admin123` gets the `SEGMENTRA_ADMIN_PASSWORD` from `.env` instead (`--production` generates one into `.env` and prints it at the end), and its sessions end. Without a usable `SEGMENTRA_ADMIN_PASSWORD` (at least 12 characters, not `admin123`) the container refuses to start and says so in `docker compose logs segmentra-app`. An admin whose password was changed is never touched, so an existing production install is never blocked by this check.
+- **Demo users.** Active demo users of `npm run db:demo` (fixed ids, published password) are disabled at each production start, with a message in the API log. Remove the demo dataset with `npm run db:demo -- --remove` before the move to be rid of the sample data as well.
+- **Database password.** The database keeps its development password `segmentra`. The API starts with it but logs a warning on every start, and the installer prints one: change it as described in [Changing the database password](#changing-the-database-password).
+- **Secrets.** SSH and LDAP secrets stored during development become unreadable with the new `SEGMENTRA_KEK_B64`, so enter them again.
+
+To run the account check by hand against any database (it only reports outside production unless `--enforce` is given): `DATABASE_URL=... node packages/db/scripts/check-production-accounts.js`.
+
+#### Changing the database password
+
+The database password is set only when the `segmentra_pgdata` volume is first created; changing `POSTGRES_PASSWORD` in `.env` afterwards does not change it. To change it on a running install:
+
+```bash
+docker compose exec segmentra-db psql -U segmentra -d segmentra   # DB_USER / DB_NAME if you changed them
+segmentra=# \password segmentra                                     # type the new password twice, then \q
+```
+
+Then set the same value as `POSTGRES_PASSWORD=` in `.env` and run `docker compose up -d` (it recreates `segmentra-app` with the new password). The development scripts read the password from `.env` too. Use a random value (`openssl rand -hex 16`); characters such as `@`, `:` or `/` are fine, the entrypoint URL-encodes them.
 
 ### Running the Application
 
@@ -370,7 +388,7 @@ DOCKER_GID=
 docker compose up -d --build
 ```
 
-This builds the images and starts the services. The API waits for the database healthcheck, and its entrypoint builds a URL-encoded `DATABASE_URL` from `SEGMENTRA_DB_HOST`/`PORT`/`USER`/`PASSWORD`/`NAME` (set by `docker-compose.yml` from `POSTGRES_PASSWORD`, `DB_USER`, `DB_NAME`; an explicit `DATABASE_URL` wins), validates `JWT_SECRET` / `SEGMENTRA_KEK_B64`, runs the database migrations and the seed (roles, system tags, initial admin) on **every start**, then launches the API. Set `SEGMENTRA_SKIP_MIGRATIONS=1` on `segmentra-app` to skip this. In production, when no user exists after the seed (no `SEGMENTRA_ADMIN_PASSWORD`) and `SEGMENTRA_BOOTSTRAP_TOKEN` is not set, the entrypoint stops with a `FATAL` message instead of starting an API nobody can log in to.
+This builds the images and starts the services. The API waits for the database healthcheck, and its entrypoint builds a URL-encoded `DATABASE_URL` from `SEGMENTRA_DB_HOST`/`PORT`/`USER`/`PASSWORD`/`NAME` (set by `docker-compose.yml` from `POSTGRES_PASSWORD`, `DB_USER`, `DB_NAME`; an explicit `DATABASE_URL` wins), validates `JWT_SECRET` / `SEGMENTRA_KEK_B64`, runs the database migrations and the seed (roles, system tags, initial admin) on **every start**, then launches the API. Set `SEGMENTRA_SKIP_MIGRATIONS=1` on `segmentra-app` to skip this. In production, when no user exists after the seed (no `SEGMENTRA_ADMIN_PASSWORD`) and `SEGMENTRA_BOOTSTRAP_TOKEN` is not set, the entrypoint stops with a `FATAL` message instead of starting an API nobody can log in to. Then, also with `SEGMENTRA_SKIP_MIGRATIONS=1`, it checks for accounts with a published password (active demo users are disabled; a local admin still on `admin123` gets `SEGMENTRA_ADMIN_PASSWORD`, or the start is refused, see [Moving from development to production](#moving-from-development-to-production)) and warns when the database password is empty or the development default `segmentra`. `SEGMENTRA_ADMIN_PASSWORD` is removed from the environment before the API starts.
 
 `segmentra-app` has a healthcheck on `/api/health` (which also checks the database; `503` when it is unreachable) and `segmentra-web` one on `/`. All services log through Docker's `json-file` driver with rotation (10 MB × 5 files). `segmentra-app` gets `stop_grace_period: 20s` so a running deployment can record its hosts on `docker compose stop`.
 
@@ -605,7 +623,7 @@ The full guide, including what is already hardened and the remaining gaps, is in
 - **Change the default admin password** immediately after first login
 - **Set a strong `JWT_SECRET`** (32+ random characters) — required in production; known defaults are refused
 - **Set `SEGMENTRA_KEK_B64`** before storing any secrets, and back it up — otherwise the key is derived from `JWT_SECRET`
-- **Set `POSTGRES_PASSWORD`** in `.env` (the compose default `segmentra` is for local development only; it only applies when the volume is first created)
+- **Set `POSTGRES_PASSWORD`** in `.env` (the compose default `segmentra` is for local development only; it only applies when the volume is first created, see [Changing the database password](#changing-the-database-password); the API logs a warning in production while it is `segmentra`)
 - **PostgreSQL port** — published on `127.0.0.1:15432` only; remove the `ports` mapping entirely if you never need host access
 - **Docker socket mount** — `/var/run/docker.sock` is root-equivalent and only required for the Ansible executor; if using SSH Direct only, remove the mount and `group_add`. Treat the API container as high-trust when the socket is mounted.
 - **SSH host key verification** — trust-on-first-use (`StrictHostKeyChecking=accept-new`) for both the SSH executor (known_hosts at `SEGMENTRA_KNOWN_HOSTS`, persisted in the `segmentra_ssh_known_hosts` volume) and the Ansible runner (`segmentra_ansible_ssh` volume). A host whose key changes is rejected; remove its old entry from known_hosts after a legitimate re-key.

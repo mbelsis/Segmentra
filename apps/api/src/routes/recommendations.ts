@@ -135,7 +135,7 @@ recommendationsRouter.post('/:id/apply', requireRole('operator', 'admin'), async
     const result = await applyRecommendation(req.params.id, userId, parsed.data.policySetId);
     res.status(201).json(result);
   } catch (e: any) {
-    if (e instanceof RecommendationError) return res.status(e.status).json({ error: e.code, message: e.message });
+    if (e instanceof RecommendationError) return res.status(e.status).json({ error: e.code, message: e.message, ...(e.details ?? {}) });
     throw e;
   }
 });

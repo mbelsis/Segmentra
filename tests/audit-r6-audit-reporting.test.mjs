@@ -178,9 +178,10 @@ test('config secrets: a new destination host needs the secrets re-entered', () =
   const r = configSecrets.secretsKeptForNewDestination('notification_channel', existing, moved, merged);
   assert.equal(r.changed, true);
   assert.deepEqual(r.keptSecrets.sort(), ['authHeader', 'customHeaders.X-Token']);
-  // Same host, new path: fine. New host with the secret re-entered or cleared: fine.
+  // (audit r8) Same host, new path: a new destination too, the secrets must be re-entered. New host with the secret
+  // re-entered or cleared: fine.
   const samehost = { url: 'https://hooks.example.com/b' };
-  assert.deepEqual(configSecrets.secretsKeptForNewDestination('notification_channel', existing, samehost, configSecrets.mergeChannelConfig(existing, samehost)).keptSecrets, []);
+  assert.deepEqual(configSecrets.secretsKeptForNewDestination('notification_channel', existing, samehost, configSecrets.mergeChannelConfig(existing, samehost)).keptSecrets, ['authHeader'], 'an omitted customHeaders object is dropped, not kept');
   const reentered = { url: 'http://new.example/x', authHeader: 'Bearer NEW' };
   assert.deepEqual(configSecrets.secretsKeptForNewDestination('notification_channel', existing, reentered, configSecrets.mergeChannelConfig(existing, reentered)).keptSecrets, []);
   const cleared = { url: 'http://new.example/x', authHeader: '' };

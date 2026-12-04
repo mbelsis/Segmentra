@@ -187,7 +187,8 @@ test('compliance report CSV: refused when integrity fails, marked verified/legac
   let olderKeyed = false;
   stubPool(t, (sql) => {
     if (sql.includes('SELECT * FROM compliance_reports')) return { rows: [row] };
-    if (sql.includes('has_older_hmac')) return { rows: [{ has_older_hmac: olderKeyed }] };
+    // (audit r8: a report without HMAC is legacy only when migration 056 recorded it in compliance_reports_legacy)
+    if (sql.includes('compliance_reports_legacy')) return { rows: [{ genuine: !olderKeyed }] };
     return undefined;
   });
   const fetch = async (format) => {

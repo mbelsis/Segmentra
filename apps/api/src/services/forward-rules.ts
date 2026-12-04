@@ -1,5 +1,5 @@
 import { pool } from '../db/pool.js';
-import { isValidCidr, normalizeDestinationAddress, parseCidr } from './ip-utils.js';
+import { cidrContains, isValidCidr, normalizeDestinationAddress, parseCidr } from './ip-utils.js';
 
 /**
  * FORWARD rules (traffic routed THROUGH a host, e.g. an IoT/OT gateway) and the devices a
@@ -167,18 +167,29 @@ export async function getProtectedDestinations(hostId: string): Promise<string[]
   return out;
 }
 
-/** Gateways (host ids) protecting an IP address, i.e. enabled IoT assets with that address. */
+/**
+ * Gateways (host ids) protecting an IP address, i.e. enabled IoT assets whose address is that IP or a network containing
+ * it. Compared as addresses, not text (another spelling of an IPv6 address matches), with the same normalization as
+ * getProtectedDestinations (a legacy 192.168.10.5/24 is that single device); values that are not addresses are skipped.
+ */
 export async function gatewaysProtecting(ip: string): Promise<Array<{ id: string; hostname: string; mgmt_ip: string | null; asset_id: string; asset_name: string }>> {
+  const target = String(ip ?? '').trim().split('/')[0];
+  if (!parseCidr(target)) return [];
+  // Text column (legacy rows may hold anything): compared in code, so an invalid value cannot fail the query.
   const { rows } = await pool.query(
-    `SELECT h.id, h.hostname, h.mgmt_ip, ia.id AS asset_id, ia.name AS asset_name
+    `SELECT h.id, h.hostname, h.mgmt_ip, ia.id AS asset_id, ia.name AS asset_name, ia.ip_address
        FROM iot_assets ia
        JOIN iot_asset_gateways g ON g.asset_id = ia.id
        JOIN hosts h ON h.id = g.host_id
-      WHERE ia.enabled = true AND split_part(btrim(ia.ip_address), '/', 1) = $1
-      ORDER BY h.hostname`,
-    [ip]
+      WHERE ia.enabled = true AND ia.ip_address IS NOT NULL AND btrim(ia.ip_address) <> ''
+      ORDER BY h.hostname`
   );
-  return rows;
+  return rows
+    .filter((r: any) => {
+      const addr = normalizeDestinationAddress(r.ip_address);
+      return addr !== null && cidrContains(addr, target);
+    })
+    .map(({ ip_address: _a, ...r }: any) => r);
 }
 
 /** For non-CIDR destinations: does the referenced tag / vlan / host / IoT asset exist? */

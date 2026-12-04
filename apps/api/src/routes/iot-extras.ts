@@ -4,6 +4,7 @@ import { runSshCommand } from '@segmentra/executor';
 
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { tryAcquireHostLock } from '../services/host-lock.js';
 import { computeIotCoverage } from '../services/iot-coverage.js';
 import {
   NEIGHBOR_COMMAND, buildSweepCommand, isLocallyAdministered, normalizeMac, ouiPrefix, parseNeighbors, parseOuiList, parseSweepCidr, suggestAssetType,
@@ -119,6 +120,28 @@ iotExtrasRouter.post('/discover', requireRole('operator', 'admin'), async (req, 
   const gw = await loadGateway(parsed.data.gatewayId);
   if (!gw) return res.status(404).json({ error: 'gateway_not_found', message: 'The host does not exist or does not carry the iot-gateway tag' });
   if (!gw.mgmt_ip) return res.status(409).json({ error: 'no_management_ip', message: 'The gateway has no management IP' });
+  // A disabled host (for example one inserted by discovery and not reviewed yet) is not contacted with stored credentials.
+  if (!gw.enabled) return res.status(409).json({ error: 'gateway_disabled', message: 'The gateway host is disabled; enable it first.' });
+  // The active probe runs from the gateway: only into networks the gateway is recorded as being attached to (admins may
+  // probe any /24 or smaller, e.g. before the interfaces are recorded).
+  if (sweep && !req.auth?.roles?.includes('admin')) {
+    const { rows: attached } = await pool.query(
+      `SELECT 1 FROM host_interfaces
+        WHERE host_id = $1 AND enabled = true AND ip_address IS NOT NULL AND family(ip_address) = 4
+          AND set_masklen(ip_address, COALESCE(cidr, masklen(ip_address)))::cidr >>= $2::cidr
+        LIMIT 1`,
+      [gw.id, sweep.cidr]
+    );
+    if (!attached[0]) {
+      return res.status(403).json({
+        error: 'sweep_outside_gateway_networks',
+        message: `${sweep.cidr} is not within a network of the gateway's recorded interfaces. Record the interface first, or ask an admin to run the probe.`
+      });
+    }
+  }
+  // One SSH session per gateway at a time, and none while a deployment or firewall session holds the host.
+  const release = await tryAcquireHostLock(gw.id);
+  if (!release) return res.status(409).json({ error: 'host_busy', message: 'A deployment, firewall session or discovery is currently using this gateway. Try again when it has finished.' });
 
   let cred: MaterializedSshCredential | null = null;
   try {
@@ -158,6 +181,7 @@ iotExtrasRouter.post('/discover', requireRole('operator', 'admin'), async (req, 
     throw e;
   } finally {
     cred?.cleanup();
+    await release();
   }
 });
 

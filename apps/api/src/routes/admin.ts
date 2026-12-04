@@ -9,6 +9,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { createSecret } from '../services/secrets.js';
 import { hashPassword, verifyPassword, passwordSchema, firstIssueMessage } from '../services/password.js';
 import { auditIpFromRequest, createAuditEvent } from '../services/audit.js';
+import { rateLimitKey } from '../lib/client-key.js';
 
 export const adminRouter = Router();
 
@@ -41,7 +42,8 @@ const bootstrapSchema = z.object({
 // Bootstrap for fresh installs and admin recovery: creates a local admin user when NO active local admin
 // exists (fresh database, every local admin deactivated, or only directory admins left during a directory
 // outage). Disable by omitting SEGMENTRA_BOOTSTRAP_TOKEN.
-// Rate limited: 3 attempts per IP per 15 minutes to prevent brute-force of the token.
+// Rate limited: 3 attempts per client per 15 minutes to prevent brute-force of the token (keyed like the login
+// limits, lib/client-key.ts: an IPv6 client counts as its /64). The token itself is at least 16 characters (env.ts).
 const bootstrapAttempts = new Map<string, { count: number; resetAt: number }>();
 setInterval(() => {
   const now = Date.now();
@@ -53,7 +55,7 @@ adminRouter.post('/bootstrap', async (req, res) => {
   if (!env.SEGMENTRA_BOOTSTRAP_TOKEN) return res.status(404).json({ error: 'not_enabled' });
 
   // Rate limiting
-  const ip = req.ip || 'unknown';
+  const ip = rateLimitKey(req.ip || req.socket?.remoteAddress);
   const now = Date.now();
   const entry = bootstrapAttempts.get(ip);
   if (entry && entry.resetAt > now && entry.count >= 3) {
@@ -204,18 +206,22 @@ adminRouter.put('/ldap-settings', requireAuth, requireRole('admin'), async (req,
             (bind_password_secret_id IS NOT NULL) AS has_bind_password, (tls_ca_cert_secret_id IS NOT NULL) AS has_ca_cert
      FROM ldap_settings ORDER BY created_at DESC LIMIT 1`
   );
-  // The stored bind password never follows a new destination: a changed URL host/port/scheme, or a downgrade from
-  // LDAPS / StartTLS to an unencrypted connection, needs the bind password re-entered in the same request.
+  // The stored bind password never follows a new destination: a changed URL host/port/scheme, a downgrade from
+  // LDAPS / StartTLS to an unencrypted connection, or a different CA certificate (replaced, added or removed: it
+  // decides which server is accepted as the directory) needs the bind password re-entered in the same request.
   const prev = previous.rows[0];
   if (prev?.has_bind_password && (s.bindPassword === undefined || s.bindPassword === '')) {
     const destinationChanged = ldapDestination(prev.url) !== ldapDestination(s.url);
     const tlsDowngraded = (ldapTlsOn(prev.url, prev.start_tls) && !ldapTlsOn(s.url, s.startTls)) || (prev.use_ldaps === true && !s.useLdaps);
-    if (destinationChanged || tlsDowngraded) {
+    const caChanged = (s.caCert === null && prev.has_ca_cert === true) || (typeof s.caCert === 'string' && s.caCert !== '');
+    if (destinationChanged || tlsDowngraded || caChanged) {
       return res.status(400).json({
         error: 'bind_password_required_for_new_destination',
         message: destinationChanged
           ? `The directory changed (${ldapDestination(prev.url)} -> ${ldapDestination(s.url)}): enter the bind password again (or send null to clear it). The stored bind password is never sent to a new destination.`
-          : 'LDAPS / StartTLS was turned off: enter the bind password again (or send null to clear it). The stored bind password is never sent over a connection with weaker protection without being re-entered.',
+          : tlsDowngraded
+            ? 'LDAPS / StartTLS was turned off: enter the bind password again (or send null to clear it). The stored bind password is never sent over a connection with weaker protection without being re-entered.'
+            : 'The CA certificate was replaced or removed, which changes which server is trusted as the directory: enter the bind password again (or send null to clear it).',
       });
     }
   }
@@ -472,15 +478,41 @@ async function lockAdminChanges(client: Queryable) {
   await client.query(`SELECT pg_advisory_xact_lock(hashtext('segmentra:admin-users'))`);
 }
 
-async function countActiveAdmins(client: Queryable): Promise<number> {
+/**
+ * Active admins: all of them, and the local ones (with a password). A directory (LDAP) admin may no longer be able to
+ * sign in (removed from its group, directory down), and bootstrap counts only local admins, so the last-admin guard
+ * keeps at least one active LOCAL admin.
+ */
+async function countActiveAdmins(client: Queryable): Promise<{ all: number; local: number }> {
   const { rows } = await client.query(
-    `SELECT COUNT(DISTINCT u.id)::int AS c
+    `SELECT COUNT(DISTINCT u.id)::int AS c,
+            COUNT(DISTINCT u.id) FILTER (WHERE u.password_hash IS NOT NULL)::int AS local
      FROM users u
      JOIN user_roles ur ON ur.user_id = u.id
      JOIN roles r ON r.id = ur.role_id
      WHERE r.name = 'admin' AND u.is_active = true`
   );
-  return rows[0]?.c ?? 0;
+  return { all: rows[0]?.c ?? 0, local: rows[0]?.local ?? 0 };
+}
+
+/**
+ * The change (already made in the transaction) left no admin, or removed the last active local admin. When there was
+ * no local admin before either (only directory admins), only "no admin at all" is refused, so such installations can
+ * still be administered.
+ */
+export function lastAdminRefusal(before: { all: number; local: number }, after: { all: number; local: number }): { error: string; message: string } | null {
+  if (after.all === 0 || (after.local === 0 && before.local > 0)) {
+    return {
+      error: 'last_admin',
+      message: 'This change would leave no active local admin (an admin account with a password, which can sign in when the directory cannot). Create or activate another local admin first.'
+    };
+  }
+  return null;
+}
+
+/** User ids are compared case-insensitively (PostgreSQL accepts upper-case UUIDs). */
+function sameUserId(a: string | null | undefined, b: string | null | undefined): boolean {
+  return !!a && !!b && a.toLowerCase() === b.toLowerCase();
 }
 
 // List all users with their roles
@@ -496,6 +528,7 @@ adminRouter.get('/users', requireAuth, requireRole('admin'), async (_req, res) =
 
 // Get single user
 adminRouter.get('/users/:id', requireAuth, requireRole('admin'), async (req, res) => {
+  if (!z.string().guid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
   const { rows } = await pool.query(
     `SELECT u.id, u.username, u.display_name, u.email, u.is_active, u.created_at, u.last_login_at,
        (SELECT array_agg(r.name ORDER BY r.name) FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = u.id) as roles,
@@ -590,8 +623,9 @@ adminRouter.put('/users/:id', requireAuth, requireRole('admin'), async (req, res
   const parsed = updateUserSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
+  if (!z.string().guid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
 
-  const isSelf = req.auth!.userId === req.params.id;
+  const isSelf = sameUserId(req.auth!.userId, req.params.id);
   if (isSelf && b.isActive === false) {
     return res.status(409).json({ error: 'cannot_deactivate_self', message: 'You cannot deactivate your own account.' });
   }
@@ -603,6 +637,7 @@ adminRouter.put('/users/:id', requireAuth, requireRole('admin'), async (req, res
   try {
     await client.query('BEGIN');
     await lockAdminChanges(client);
+    const adminsBefore = await countActiveAdmins(client);
 
     // email: omitted = keep, null = clear
     const { rows } = await client.query(
@@ -631,9 +666,12 @@ adminRouter.put('/users/:id', requireAuth, requireRole('admin'), async (req, res
       );
     }
 
-    if ((b.isActive === false || b.roles) && (await countActiveAdmins(client)) === 0) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'last_admin', message: 'This change would leave no active admin. Promote or activate another admin first.' });
+    if (b.isActive === false || b.roles) {
+      const refusal = lastAdminRefusal(adminsBefore, await countActiveAdmins(client));
+      if (refusal) {
+        await client.query('ROLLBACK');
+        return res.status(409).json(refusal);
+      }
     }
 
     await createAuditEvent({
@@ -725,7 +763,7 @@ async function userReferenceChecks(client: Queryable): Promise<{ ref: string; sq
 adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), async (req, res) => {
   if (!z.string().guid().safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_id' });
   // Prevent self-deletion
-  if (req.auth!.userId === req.params.id) {
+  if (sameUserId(req.auth!.userId, req.params.id)) {
     return res.status(400).json({ error: 'cannot_delete_self', message: 'You cannot delete your own account.' });
   }
 
@@ -733,6 +771,7 @@ adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), async (req, 
   try {
     await client.query('BEGIN');
     await lockAdminChanges(client);
+    const adminsBefore = await countActiveAdmins(client);
 
     // Lock the row first: a concurrent insert referencing this user waits for us (FK check) and fails after
     // the delete, while everything committed before is seen by the checks below.
@@ -762,9 +801,10 @@ adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), async (req, 
       return res.status(404).json({ error: 'not_found' });
     }
 
-    if ((await countActiveAdmins(client)) === 0) {
+    const refusal = lastAdminRefusal(adminsBefore, await countActiveAdmins(client));
+    if (refusal) {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'last_admin', message: 'You cannot delete the last active admin.' });
+      return res.status(409).json(refusal);
     }
 
     await createAuditEvent({

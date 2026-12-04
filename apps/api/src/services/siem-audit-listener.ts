@@ -30,8 +30,13 @@
  *    per gap occurrence. A gap is open from its first report until a sweep finds no newly aged-out
  *    events; events aging out meanwhile are counted in the log only. Across restarts the newest
  *    timestamp of the last SIEM_FORWARDING_GAP event marks what was already reported. Only events
- *    created while a SIEM integration existed and was enabled are considered (approximated by the
- *    creation time of the oldest enabled SIEM integration).
+ *    created after SIEM forwarding was first active are considered: the system_settings row
+ *    siem_forwarding_since (migration 056; written when an enabled SIEM integration is created or
+ *    enabled, and by the sweep; never cleared), else the creation time of the oldest enabled SIEM
+ *    integration. Because the marker outlives the integrations, the check also runs while no SIEM is
+ *    enabled: deleting or disabling forwarding, acting, and re-creating it later is reported as a gap.
+ *  - Disabling, deleting or retargeting a SIEM integration first sends a farewell event to the previous
+ *    destination (routes/integrations.ts, sendSiemFarewell; best effort, bounded).
  *  - UDP: a datagram send "succeeds" whether or not a collector receives it, so over UDP events lost
  *    in the network are recorded as forwarded. TCP is the transport with delivery feedback.
  *  - The LISTEN connection is health-checked every minute and reconnected with exponential
@@ -47,7 +52,7 @@ import pg from 'pg';
 
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
-import { forwardAuditToSiem, getEnabledSiemConfigs } from './siem-forwarder.js';
+import { SIEM_FORWARDING_SINCE_KEY, forwardAuditToSiem, getEnabledSiemConfigs, markSiemForwardingStarted } from './siem-forwarder.js';
 
 const CHANNEL = 'segmentra_audit';
 /** How far back the catch-up sweep looks for events that were never forwarded (SEGMENTRA_SIEM_CATCHUP_MINUTES, default 24 h). */
@@ -76,6 +81,8 @@ let stopping = false;
 let collectorsDownSince: number | null = null;
 /** An open forwarding gap (already reported by one SIEM_FORWARDING_GAP event). */
 let openGap: { newest: Date; count: number; lastLogAt: number } | null = null;
+/** markSiemForwardingStarted() already ran in this process. */
+let forwardingMarked = false;
 
 function log(msg: string, err?: unknown): void {
   // eslint-disable-next-line no-console
@@ -97,6 +104,7 @@ export function resetSiemListenerStateForTests(): void {
   openGap = null;
   sweeping = false;
   stopping = false;
+  forwardingMarked = false;
 }
 
 /** Claim one audit event and forward it. Returns true when this process sent it. */
@@ -170,15 +178,24 @@ export async function checkForwardingGap(): Promise<void> {
     const persisted = last.rows[0]?.newest ? new Date(String(last.rows[0].newest)) : null;
     const after = [openGap?.newest, persisted].filter((d): d is Date => !!d && !Number.isNaN(d.getTime()))
       .reduce<Date | null>((a, d) => (!a || d > a ? d : a), null);
+    // From when forwarding was first active (persisted marker, see the header); without one, the oldest enabled
+    // SIEM integration. No start (forwarding never active): the one-time filter skips the scan.
     const { rows } = await pool.query(
-      `SELECT count(*)::int AS n, min(timestamp) AS oldest, max(timestamp) AS newest
+      `WITH since AS (
+         SELECT COALESCE(
+           (SELECT value::timestamptz FROM system_settings WHERE key = $4),
+           (SELECT min(created_at) FROM integrations WHERE type = 'siem' AND enabled = true)
+         ) AS t
+       )
+       SELECT count(*)::int AS n, min(timestamp) AS oldest, max(timestamp) AS newest
          FROM audit_events
-        WHERE siem_forwarded_at IS NULL
+        WHERE (SELECT t FROM since) IS NOT NULL
+          AND siem_forwarded_at IS NULL
           AND timestamp <= now() - make_interval(mins => $1)
           AND ($2::timestamptz IS NULL OR timestamp > $2::timestamptz)
-          AND timestamp >= (SELECT min(created_at) FROM integrations WHERE type = 'siem' AND enabled = true)
+          AND timestamp >= (SELECT t FROM since)
           AND action <> $3`,
-      [SIEM_CATCHUP_MINUTES, after ? after.toISOString() : null, SIEM_GAP_ACTION]
+      [SIEM_CATCHUP_MINUTES, after ? after.toISOString() : null, SIEM_GAP_ACTION, SIEM_FORWARDING_SINCE_KEY]
     );
     const n = Number(rows[0]?.n ?? 0);
     if (n === 0) {
@@ -216,7 +233,15 @@ export async function sweepPendingAuditEvents(): Promise<number> {
   if (sweeping || stopping) return 0;
   sweeping = true;
   try {
-    if ((await getEnabledSiemConfigs()).length === 0) return 0;
+    if ((await getEnabledSiemConfigs()).length === 0) {
+      // Nothing to send to, but events may be aging out unforwarded after forwarding was active (see the header).
+      await checkForwardingGap();
+      return 0;
+    }
+    if (!forwardingMarked) {
+      await markSiemForwardingStarted();
+      forwardingMarked = true;
+    }
     const { rows } = await pool.query(
       `SELECT id FROM audit_events
         WHERE siem_forwarded_at IS NULL

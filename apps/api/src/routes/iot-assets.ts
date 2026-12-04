@@ -135,6 +135,56 @@ export async function iotAddressReferences(db: Db, assetId: string): Promise<App
   );
 }
 
+/**
+ * FORWARD rules of approved / pending versions on a VLAN WITHOUT a subnet: such a VLAN resolves to the addresses of its
+ * members (hosts and IoT assets, services/forward-rules.ts), so putting an asset into it, or taking one out, changes
+ * what those rules allow just like changing the asset's address does. VLANs with a subnet resolve to the subnet.
+ */
+export async function subnetlessVlanReferences(db: Db, vlanIds: Array<string | null | undefined>): Promise<ApprovedReferences> {
+  const ids = [...new Set(vlanIds.filter((x): x is string => !!x).map((x) => String(x).toLowerCase()))];
+  if (ids.length === 0) return { rules: 0, policySets: [] };
+  const { rows } = await db.query(
+    `SELECT id::text AS id FROM vlans WHERE id = ANY($1::uuid[]) AND (subnet IS NULL OR btrim(subnet) = '')`,
+    [ids]
+  );
+  return approvedRuleReferences(db, 'VLAN', rows.map((r: any) => r.id), { forwardOnly: true });
+}
+
+const iotVlanForbiddenBody = (refs: ApprovedReferences) => ({
+  error: 'iot_vlan_in_approved_policy',
+  message: `${refs.rules} FORWARD rule(s) of approved or pending policy versions (policy set(s) ${policySetList(refs.policySets)}) apply to the members of this VLAN (it has no subnet). Only admins can add an IoT asset to it or take one out.`,
+  policySets: refs.policySets
+});
+
+/**
+ * Gateways of the asset that enforce its protection right now: enabled hosts with a successful deployment whose rules
+ * are still on the host. Taking the asset away from them (removing the gateway, disabling or deleting the asset) drops
+ * the device's default deny at the gateway's next deployment, without any approval. Admin-only.
+ */
+async function enforcingGateways(db: Db, assetId: string, hostId?: string): Promise<string[]> {
+  const { rows } = await db.query(
+    `SELECT h.hostname
+       FROM iot_asset_gateways iag
+       JOIN iot_assets ia ON ia.id = iag.asset_id
+       JOIN hosts h ON h.id = iag.host_id
+      WHERE iag.asset_id = $1 AND ($2::uuid IS NULL OR iag.host_id = $2::uuid)
+        AND ia.enabled = true AND ia.ip_address IS NOT NULL AND btrim(ia.ip_address) <> ''
+        AND EXISTS (SELECT 1 FROM deployment_hosts dh
+                     WHERE dh.host_id = h.id AND dh.status = 'SUCCEEDED' AND dh.expiry_status IS DISTINCT FROM 'REMOVED')
+      ORDER BY h.hostname`,
+    [assetId, hostId ?? null]
+  );
+  return rows.map((r: any) => String(r.hostname));
+}
+
+const iotProtectionForbiddenBody = (hostnames: string[]) => ({
+  error: 'iot_protection_in_effect',
+  message: `Gateway(s) ${hostnames.join(', ')} enforce the default deny for this device. Removing it from them (or disabling / deleting the asset) drops that protection at their next deployment. Only admins can do that.`,
+  gateways: hostnames
+});
+
+const isUuid = (v: unknown) => z.string().guid().safeParse(v).success;
+
 /** MAC address: stored as lowercase colon form (aa:bb:cc:dd:ee:ff) whatever separator was typed; '' = none. */
 export const iotMacAddress = z
   .string()
@@ -173,6 +223,15 @@ iotAssetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+
+    // A new member of a subnet-less VLAN that approved FORWARD rules use widens those rules. Admin-only.
+    if (b.vlanId && !isAdmin(req)) {
+      const refs = await subnetlessVlanReferences(client, [b.vlanId]);
+      if (refs.rules > 0) {
+        await client.query('ROLLBACK');
+        return res.status(403).json(iotVlanForbiddenBody(refs));
+      }
+    }
 
     const { rows } = await client.query(
       `INSERT INTO iot_assets (name, description, asset_type, vendor, model, firmware_version, mac_address, ip_address, vlan_id, zone, criticality, fingerprint, discovered_by, enabled)
@@ -217,41 +276,76 @@ iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
-  // The address of an asset that approved / pending rules resolve (directly, through its tags or its subnet-less
-  // VLAN) decides what those rules allow: changing it widens what the approver reviewed. Admin-only.
-  if (b.ipAddress !== undefined && !isAdmin(req)) {
-    // A missing asset is answered by the UPDATE (404).
-    const { rows: cur } = await pool.query(`SELECT ip_address FROM iot_assets WHERE id = $1`, [req.params.id]);
-    // COALESCE below: '' is stored as '' (no address); compare normalized forms so a resent legacy value is no change.
-    const before = cur[0]?.ip_address ? (normalizeIotAddress(cur[0].ip_address) ?? String(cur[0].ip_address).trim()) : '';
-    if (cur[0] && b.ipAddress !== before) {
-      const refs = await iotAddressReferences(pool, req.params.id);
-      if (refs.rules > 0) {
-        return res.status(403).json({
-          error: 'iot_address_in_approved_policy',
-          message: `${refs.rules} rule(s) of approved or pending policy versions (policy set(s) ${policySetList(refs.policySets)}) apply to this IoT asset's address. Only admins can change it.`,
-          policySets: refs.policySets
-        });
+  if (!isUuid(req.params.id)) return res.status(404).json({ error: 'not_found' });
+
+  const client = await pool.connect();
+  let rows: any[];
+  try {
+    await client.query('BEGIN');
+    // Checks and write in one transaction, on the locked row: two requests cannot each pass a check the other
+    // invalidates. A missing asset is answered by the UPDATE (404).
+    const { rows: cur } = await client.query(`SELECT ip_address, vlan_id::text AS vlan_id, enabled FROM iot_assets WHERE id = $1 FOR UPDATE`, [req.params.id]);
+    if (cur[0] && !isAdmin(req)) {
+      // The address of an asset that approved / pending rules resolve (directly, through its tags or its subnet-less
+      // VLAN) decides what those rules allow: changing it widens what the approver reviewed. So does switching the
+      // asset on or off (only enabled assets are resolved). Admin-only.
+      // COALESCE below: '' is stored as '' (no address); compare normalized forms so a resent legacy value is no change.
+      const before = cur[0].ip_address ? (normalizeIotAddress(cur[0].ip_address) ?? String(cur[0].ip_address).trim()) : '';
+      const addressChanged = b.ipAddress !== undefined && b.ipAddress !== before;
+      const enabledChanged = b.enabled !== undefined && b.enabled !== Boolean(cur[0].enabled);
+      if (addressChanged || enabledChanged) {
+        const refs = await iotAddressReferences(client, req.params.id);
+        if (refs.rules > 0) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({
+            error: 'iot_address_in_approved_policy',
+            message: `${refs.rules} rule(s) of approved or pending policy versions (policy set(s) ${policySetList(refs.policySets)}) apply to this IoT asset's address. Only admins can change it${enabledChanged && !addressChanged ? ' or enable / disable the asset' : ''}.`,
+            policySets: refs.policySets
+          });
+        }
+      }
+      // Moving the asset into or out of a subnet-less VLAN that approved FORWARD rules use changes those rules.
+      const newVlan = b.vlanId ? String(b.vlanId).toLowerCase() : null;
+      if (newVlan && newVlan !== (cur[0].vlan_id ?? null)) {
+        const refs = await subnetlessVlanReferences(client, [newVlan, cur[0].vlan_id]);
+        if (refs.rules > 0) {
+          await client.query('ROLLBACK');
+          return res.status(403).json(iotVlanForbiddenBody(refs));
+        }
+      }
+      // Disabling the asset drops its default deny on the gateways that enforce it.
+      if (b.enabled === false && cur[0].enabled) {
+        const gateways = await enforcingGateways(client, req.params.id);
+        if (gateways.length) {
+          await client.query('ROLLBACK');
+          return res.status(403).json(iotProtectionForbiddenBody(gateways));
+        }
       }
     }
-  }
 
-  const { rows } = await pool.query(
-    `UPDATE iot_assets
-     SET name = COALESCE($2, name), description = COALESCE($3, description),
-         asset_type = COALESCE($4, asset_type), vendor = COALESCE($5, vendor),
-         model = COALESCE($6, model), firmware_version = COALESCE($7, firmware_version),
-         mac_address = COALESCE($8, mac_address), ip_address = COALESCE($9, ip_address),
-         vlan_id = COALESCE($10, vlan_id), zone = COALESCE($11, zone),
-         criticality = COALESCE($12, criticality),
-         fingerprint = COALESCE($13, fingerprint), enabled = COALESCE($14, enabled),
-         updated_at = now()
-     WHERE id = $1 RETURNING *`,
-    [req.params.id, b.name ?? null, b.description ?? null, b.assetType ?? null,
-     b.vendor ?? null, b.model ?? null, b.firmwareVersion ?? null, b.macAddress ?? null,
-     b.ipAddress ?? null, b.vlanId ?? null, b.zone ?? null, b.criticality ?? null,
-     b.fingerprint ? JSON.stringify(b.fingerprint) : null, b.enabled ?? null]
-  );
+    ({ rows } = await client.query(
+      `UPDATE iot_assets
+       SET name = COALESCE($2, name), description = COALESCE($3, description),
+           asset_type = COALESCE($4, asset_type), vendor = COALESCE($5, vendor),
+           model = COALESCE($6, model), firmware_version = COALESCE($7, firmware_version),
+           mac_address = COALESCE($8, mac_address), ip_address = COALESCE($9, ip_address),
+           vlan_id = COALESCE($10, vlan_id), zone = COALESCE($11, zone),
+           criticality = COALESCE($12, criticality),
+           fingerprint = COALESCE($13, fingerprint), enabled = COALESCE($14, enabled),
+           updated_at = now()
+       WHERE id = $1 RETURNING *`,
+      [req.params.id, b.name ?? null, b.description ?? null, b.assetType ?? null,
+       b.vendor ?? null, b.model ?? null, b.firmwareVersion ?? null, b.macAddress ?? null,
+       b.ipAddress ?? null, b.vlanId ?? null, b.zone ?? null, b.criticality ?? null,
+       b.fingerprint ? JSON.stringify(b.fingerprint) : null, b.enabled ?? null]
+    ));
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
 
   await pool.query(
@@ -266,6 +360,7 @@ iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
 // Delete IoT asset
 iotAssetsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res) => {
   // Rules store the asset id without a foreign key: deleting it would silently empty their destination set.
+  if (!isUuid(req.params.id)) return res.status(404).json({ error: 'not_found' });
   const refs = await countRuleReferences('IOT_ASSET', req.params.id);
   if (refs.total > 0) {
     return res.status(409).json({
@@ -273,6 +368,20 @@ iotAssetsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res
       message: `IoT asset is used as a source or destination by ${refs.policyRules} policy rule(s) and ${refs.templateRules} template rule(s). Change those rules first.`,
       usage: refs
     });
+  }
+  if (!isAdmin(req)) {
+    // Through its tags or its subnet-less VLAN the asset's address is part of what approved FORWARD rules allow, and
+    // its gateways enforce a default deny for it: deleting it changes both without an approval.
+    const approved = await iotAddressReferences(pool, req.params.id);
+    if (approved.rules > 0) {
+      return res.status(403).json({
+        error: 'iot_address_in_approved_policy',
+        message: `${approved.rules} rule(s) of approved or pending policy versions (policy set(s) ${policySetList(approved.policySets)}) apply to this IoT asset's address. Only admins can delete it.`,
+        policySets: approved.policySets
+      });
+    }
+    const gateways = await enforcingGateways(pool, req.params.id);
+    if (gateways.length) return res.status(403).json(iotProtectionForbiddenBody(gateways));
   }
   const { rowCount } = await pool.query(`DELETE FROM iot_assets WHERE id = $1`, [req.params.id]);
   if (!rowCount) return res.status(404).json({ error: 'not_found' });
@@ -292,9 +401,23 @@ iotAssetsRouter.post('/bulk-import', requireRole('operator', 'admin'), async (re
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
+  // Same rule as a single create: a non-admin cannot add members to a subnet-less VLAN that approved FORWARD rules use.
+  const guardedVlans = new Map<string, string>();
+  if (!isAdmin(req)) {
+    for (const vlanId of new Set(parsed.data.assets.map((a) => a.vlanId).filter((x): x is string => !!x).map((x) => x.toLowerCase()))) {
+      const refs = await subnetlessVlanReferences(pool, [vlanId]);
+      if (refs.rules > 0) guardedVlans.set(vlanId, iotVlanForbiddenBody(refs).message);
+    }
+  }
+
   let imported = 0;
   const failures: Array<{ index: number; name: string; error: string }> = [];
   for (const [index, asset] of parsed.data.assets.entries()) {
+    const refused = asset.vlanId ? guardedVlans.get(asset.vlanId.toLowerCase()) : undefined;
+    if (refused) {
+      failures.push({ index, name: asset.name, error: refused });
+      continue;
+    }
     try {
       await pool.query(
         `INSERT INTO iot_assets (name, asset_type, vendor, model, mac_address, ip_address, vlan_id, zone, criticality, fingerprint, enabled)
@@ -342,6 +465,11 @@ iotAssetsRouter.post('/:id/gateways', requireRole('operator', 'admin'), async (r
 
 // Remove gateway from IoT asset
 iotAssetsRouter.delete('/:id/gateways/:hostId', requireRole('operator', 'admin'), async (req, res) => {
+  if (!isUuid(req.params.id) || !isUuid(req.params.hostId)) return res.status(404).json({ error: 'not_found' });
+  if (!isAdmin(req)) {
+    const gateways = await enforcingGateways(pool, req.params.id, req.params.hostId);
+    if (gateways.length) return res.status(403).json(iotProtectionForbiddenBody(gateways));
+  }
   const r = await pool.query(
     `DELETE FROM iot_asset_gateways WHERE asset_id = $1 AND host_id = $2`,
     [req.params.id, req.params.hostId]

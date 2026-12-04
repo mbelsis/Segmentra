@@ -115,6 +115,13 @@ export function HostFirewallLogsPanel({ hostId, hostname, onClose }: Props) {
             </div>
           )}
 
+          {logs?.success && logs.unverified && (
+            <div role="note" className="firewall-logs-note">
+              Unverified: these lines come from a general syslog file (/var/log/messages or /var/log/syslog) because the host has no
+              kernel-only log source. Local users can write lines into that file, so entries may not have been logged by the kernel.
+            </div>
+          )}
+
           {logs?.success && logs.source !== 'none' && (
             <>
               <div className="firewall-logs-filter" role="group" aria-label="Filter by action">

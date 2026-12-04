@@ -58,6 +58,8 @@ export interface ExecResult {
    * stream): only its beginning is returned. Output that must be complete (rulesets to hash) is then not usable.
    */
   outputTruncated?: boolean;
+  /** sshDownloadCapped: the remote file was larger than the cap; the local file holds its first `maxBytes` bytes only. */
+  capped?: boolean;
 }
 
 /** Bytes of stdout and of stderr a child process may return (the rest is discarded); see ExecResult.outputTruncated. */
@@ -251,7 +253,14 @@ const CLOSE_GRACE_MS = 2_000;
 export function spawnWithTimeout(
   cmd: string,
   args: string[],
-  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; input?: string; detached?: boolean; maxOutputBytes?: number } = {}
+  opts: {
+    env?: NodeJS.ProcessEnv; timeoutMs?: number; input?: string; detached?: boolean; maxOutputBytes?: number;
+    /**
+     * Write stdout to this file (0600, replaced) instead of returning it, at most `maxBytes` bytes: when the child
+     * sends more, it is killed and the result has `capped` (exit code 0, the file holds the first `maxBytes` bytes).
+     */
+    stdoutFile?: { path: string; maxBytes: number };
+  } = {}
 ): Promise<ExecResult> {
   const timeoutMs = opts.timeoutMs ?? defaultTimeout();
   const limit = opts.maxOutputBytes ?? maxOutputBytes();
@@ -268,6 +277,18 @@ export function spawnWithTimeout(
       s.bytes += part.length;
     };
     const text = (s: typeof out) => Buffer.concat(s.chunks).toString('utf8');
+    const sink = opts.stdoutFile ? { fd: null as number | null, bytes: 0, capped: false, error: null as Error | null, max: Math.max(0, Math.floor(opts.stdoutFile.maxBytes)) } : null;
+    const closeSink = () => {
+      if (sink && sink.fd !== null) { try { fs.closeSync(sink.fd); } catch { /* already closed */ } sink.fd = null; }
+    };
+    if (sink) {
+      try {
+        sink.fd = fs.openSync(opts.stdoutFile!.path, 'w', 0o600);
+      } catch (e: any) {
+        resolve({ exitCode: 1, stdout: '', stderr: `cannot write ${opts.stdoutFile!.path}: ${e?.message ?? e}` });
+        return;
+      }
+    }
     let settled = false;
     let timedOut = false;
     let exitCode: number | null | undefined;
@@ -282,6 +303,9 @@ export function spawnWithTimeout(
       if (graceTimer) clearTimeout(graceTimer);
       child.stdout?.destroy();
       child.stderr?.destroy();
+      closeSink();
+      if (sink?.capped) { resolve({ ...r, exitCode: 0, capped: true, timedOut: undefined }); return; }
+      if (sink?.error) { resolve({ ...r, exitCode: r.exitCode || 1, stderr: `${r.stderr}\nwriting the download failed: ${sink.error.message}\n` }); return; }
       resolve(r);
     };
     const output = (): { stdout: string; stderr: string; outputTruncated?: boolean } => {
@@ -315,7 +339,24 @@ export function spawnWithTimeout(
       killTimer = setTimeout(() => kill('SIGKILL'), 5000);
     }, timeoutMs);
 
-    child.stdout?.on('data', (d: Buffer) => collect(out, d));
+    // Synchronous writes: nothing is buffered in memory, and not one byte past the cap reaches the disk.
+    const toFile = (d: Buffer) => {
+      if (!sink || sink.fd === null || sink.capped || sink.error) return;
+      const part = sink.bytes + d.length > sink.max ? d.subarray(0, sink.max - sink.bytes) : d;
+      try {
+        if (part.length > 0) fs.writeSync(sink.fd, part);
+        sink.bytes += part.length;
+      } catch (e: any) {
+        sink.error = e instanceof Error ? e : new Error(String(e));
+        kill('SIGKILL');
+        return;
+      }
+      if (part.length < d.length) {
+        sink.capped = true;
+        kill('SIGKILL');
+      }
+    };
+    child.stdout?.on('data', (d: Buffer) => (sink ? toFile(d) : collect(out, d)));
     child.stderr?.on('data', (d: Buffer) => collect(err, d));
     child.on('error', (e) => { const o = output(); finish({ exitCode: 1, ...o, stderr: o.stderr + e.message, timedOut }); });
     child.on('exit', (code) => {
@@ -433,7 +474,8 @@ async function withPasswordRetry(host: SshTarget, fn: () => Promise<ExecResult>)
 export function runSshCommand(
   host: SshTarget,
   command: string,
-  opts: SshConnectionOptions & { input?: string } = {}
+  /** maxOutputBytes: per-stream cap on the collected output (default maxOutputBytes()); see ExecResult.outputTruncated. */
+  opts: SshConnectionOptions & { input?: string; maxOutputBytes?: number } = {}
 ): Promise<ExecResult> {
   let args: string[];
   try {
@@ -447,7 +489,7 @@ export function runSshCommand(
   const t = sshCommandTransport(`${REMOTE_PATH_PREFIX}${command}`, opts.input);
   const w = withAuth(host, 'ssh', [...args, t.remote]);
   return withPasswordRetry(host, () =>
-    spawnWithTimeout(w.cmd, w.args, { env: w.env, timeoutMs: opts.timeoutMs, input: t.input, detached: w.detached })
+    spawnWithTimeout(w.cmd, w.args, { env: w.env, timeoutMs: opts.timeoutMs, input: t.input, detached: w.detached, maxOutputBytes: opts.maxOutputBytes })
   ).then((r) => scrubResult(host, r));
 }
 
@@ -503,6 +545,36 @@ export function scpDownload(host: SshTarget, remotePath: string, localPath: stri
   return withPasswordRetry(host, () =>
     spawnWithTimeout(w.cmd, w.args, { env: w.env, timeoutMs: opts.timeoutMs, detached: w.detached })
   ).then((r) => scrubResult(host, r));
+}
+
+/**
+ * Download a remote file by streaming `cat` over ssh into `localPath`, writing at most `maxBytes` bytes. Unlike scp,
+ * the size limit is enforced here and not by the host: a file that is larger (or sparse, or still growing) is cut at
+ * `maxBytes` and the transfer is stopped (`capped`). `remotePath` is relative to the SSH user's home unless absolute.
+ * The local file is removed when the download fails.
+ */
+export function sshDownloadCapped(
+  host: SshTarget,
+  remotePath: string,
+  localPath: string,
+  maxBytes: number,
+  opts: SshConnectionOptions = {}
+): Promise<ExecResult> {
+  let args: string[];
+  try {
+    args = buildSshArgs(host, opts.knownHostsPath);
+  } catch (e: any) {
+    return Promise.resolve({ exitCode: 1, stdout: '', stderr: e.message });
+  }
+  const w = withAuth(host, 'ssh', [...args, `cat -- ${shq(remotePath)}`]);
+  return withPasswordRetry(host, () =>
+    spawnWithTimeout(w.cmd, w.args, { env: w.env, timeoutMs: opts.timeoutMs, detached: w.detached, stdoutFile: { path: localPath, maxBytes } })
+  ).then((r) => {
+    if (r.exitCode !== 0) {
+      try { fs.rmSync(localPath, { force: true }); } catch { /* best effort */ }
+    }
+    return scrubResult(host, r);
+  });
 }
 
 /**
@@ -577,12 +649,12 @@ export function sudoErrorMessage(kind: SudoErrorKind, username: string): string 
 export async function runSshSudo(
   host: SshTarget,
   script: string,
-  opts: SshConnectionOptions & { input?: string; args?: string[]; keepStdin?: boolean } = {}
+  opts: SshConnectionOptions & { input?: string; args?: string[]; keepStdin?: boolean; maxOutputBytes?: number } = {}
 ): Promise<ExecResult> {
   const passwordMode = usesSudoPassword(host);
   const input = passwordMode ? `${host.sudoPassword}\n${opts.input ?? ''}` : opts.input;
   const command = sudoCommand(host, script, { args: opts.args, keepStdin: opts.keepStdin ?? opts.input !== undefined });
-  const r = await runSshCommand(host, command, { knownHostsPath: opts.knownHostsPath, timeoutMs: opts.timeoutMs, input });
+  const r = await runSshCommand(host, command, { knownHostsPath: opts.knownHostsPath, timeoutMs: opts.timeoutMs, input, maxOutputBytes: opts.maxOutputBytes });
   if (r.exitCode === 0 || r.exitCode === 255 || r.timedOut) return r;
   const kind = classifySudoError(r.stderr, passwordMode);
   if (!kind) return r;

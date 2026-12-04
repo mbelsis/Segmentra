@@ -81,6 +81,9 @@ function Set-DevJwtSecret {
         $bytes = New-Object byte[] 32
         [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
         $hex = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+        # Created empty and restricted to this user before the secret goes in.
+        Set-Content -Path $secretFile -Value "" -NoNewline
+        Set-OwnerOnlyAcl $secretFile
         Set-Content -Path $secretFile -Value $hex -NoNewline
         Write-Host "  Generated development JWT secret in .dev-jwt-secret"
     }

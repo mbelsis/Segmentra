@@ -8,7 +8,7 @@ import { generatePoliciesFromTopology, autoDiscoverTopology, TopologyValidationE
 import { isValidCidr, isValidPortSpec } from '../services/ip-utils.js';
 import { auditRequest } from '../services/audit.js';
 import { rejectNulBodies } from '../lib/policy-editors.js';
-import { normalizePorts } from '../lib/rule-validation.js';
+import { normalizePorts, normalizeReferenceValue } from '../lib/rule-validation.js';
 
 export const topologyRouter = Router();
 topologyRouter.use(requireAuth);
@@ -153,38 +153,72 @@ topologyRouter.post('/views/:id/flows', requireRole('operator', 'admin'), async 
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.flatten() });
   const b = parsed.data;
 
-  const viewRes = await pool.query(`SELECT 1 FROM topology_views WHERE id = $1`, [req.params.id]);
-  if (!viewRes.rows[0]) return res.status(404).json({ error: 'not_found' });
-
-  const { rows } = await pool.query(
-    `INSERT INTO topology_flows
-      (topology_view_id, source_type, source_value, target_type, target_value, direction, action, protocol, ports, comment)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
-    [req.params.id, b.sourceType, b.sourceValue, b.targetType, b.targetValue,
-     b.direction, b.action, b.protocol, b.ports ? normalizePorts(b.ports) : null, b.comment ?? null]
-  );
-  await auditRequest(req, {
-    action: 'TOPOLOGY_FLOW_CREATE', entityType: 'topology_view', entityId: req.params.id,
-    metadata: {
-      viewId: req.params.id, flowId: rows[0].id, sourceType: rows[0].source_type, sourceValue: rows[0].source_value,
-      targetType: rows[0].target_type, targetValue: rows[0].target_value, direction: rows[0].direction,
-      action: rows[0].action, protocol: rows[0].protocol, ports: rows[0].ports
+  // The flow and its audit event (which records the author) are written in one transaction, under a lock on the view
+  // row: generate-policies reads the flows and their authors under the same lock (separation of duties).
+  const client = await pool.connect();
+  let rows: any[] = [];
+  try {
+    await client.query('BEGIN');
+    const viewRes = await client.query(`SELECT 1 FROM topology_views WHERE id = $1 FOR UPDATE`, [req.params.id]);
+    if (!viewRes.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
     }
-  });
+
+    ({ rows } = await client.query(
+      `INSERT INTO topology_flows
+        (topology_view_id, source_type, source_value, target_type, target_value, direction, action, protocol, ports, comment)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+      [req.params.id, b.sourceType, normalizeReferenceValue(b.sourceType, b.sourceValue),
+       b.targetType, normalizeReferenceValue(b.targetType, b.targetValue),
+       b.direction, b.action, b.protocol, b.ports ? normalizePorts(b.ports) : null, b.comment ?? null]
+    ));
+    await auditRequest(req, {
+      action: 'TOPOLOGY_FLOW_CREATE', entityType: 'topology_view', entityId: req.params.id,
+      metadata: {
+        viewId: req.params.id, flowId: rows[0].id, sourceType: rows[0].source_type, sourceValue: rows[0].source_value,
+        targetType: rows[0].target_type, targetValue: rows[0].target_value, direction: rows[0].direction,
+        action: rows[0].action, protocol: rows[0].protocol, ports: rows[0].ports
+      }
+    }, client);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
   res.status(201).json({ flow: rows[0] });
 });
 
 topologyRouter.delete('/flows/:flowId', requireRole('operator', 'admin'), async (req, res) => {
-  const { rows } = await pool.query(`DELETE FROM topology_flows WHERE id = $1 RETURNING *`, [req.params.flowId]);
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
-  await auditRequest(req, {
-    action: 'TOPOLOGY_FLOW_DELETE', entityType: 'topology_view', entityId: rows[0].topology_view_id,
-    metadata: {
-      viewId: rows[0].topology_view_id, flowId: rows[0].id, sourceType: rows[0].source_type, sourceValue: rows[0].source_value,
-      targetType: rows[0].target_type, targetValue: rows[0].target_value, direction: rows[0].direction,
-      action: rows[0].action, protocol: rows[0].protocol, ports: rows[0].ports
+  // Removing a flow changes what the view generates too, so the deletion and its audit event (whose actor counts as
+  // an author, topologyFlowAuthors) are written together under the view lock, like a flow create.
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const owner = await client.query(`SELECT topology_view_id FROM topology_flows WHERE id = $1`, [req.params.flowId]);
+    if (owner.rows[0]) await client.query(`SELECT 1 FROM topology_views WHERE id = $1 FOR UPDATE`, [owner.rows[0].topology_view_id]);
+    const { rows } = await client.query(`DELETE FROM topology_flows WHERE id = $1 RETURNING *`, [req.params.flowId]);
+    if (!rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
     }
-  });
+    await auditRequest(req, {
+      action: 'TOPOLOGY_FLOW_DELETE', entityType: 'topology_view', entityId: rows[0].topology_view_id,
+      metadata: {
+        viewId: rows[0].topology_view_id, flowId: rows[0].id, sourceType: rows[0].source_type, sourceValue: rows[0].source_value,
+        targetType: rows[0].target_type, targetValue: rows[0].target_value, direction: rows[0].direction,
+        action: rows[0].action, protocol: rows[0].protocol, ports: rows[0].ports
+      }
+    }, client);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
   res.json({ ok: true });
 });
 

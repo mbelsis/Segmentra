@@ -129,6 +129,14 @@ export class RegexMatcher {
   private memo = new Map<string, Map<string, boolean>>();
   private poisoned = new Set<string>();
   readonly problems: string[] = [];
+  /**
+   * True once a pattern could not be evaluated for a reason that depends on time or load (the evaluation's budget ran
+   * out, one batch timed out, the regex worker was unavailable) rather than on the pattern itself. The results are then
+   * not the rules' real results: callers must not act on them (reconciliation changes nothing, the credential-scope
+   * guard refuses). Patterns refused by the static check or invalid ones match nothing on every run, so they do not
+   * make an evaluation incomplete.
+   */
+  incomplete = false;
   /** Wall-clock time spent waiting for regex batches so far. */
   private spentMs = 0;
   private budgetReported = false;
@@ -144,6 +152,7 @@ export class RegexMatcher {
   }
 
   private budgetExhausted(pattern: string, why: string) {
+    this.incomplete = true;
     this.poisoned.add(pattern);
     this.memo.delete(pattern);
     if (this.budgetReported) return;
@@ -177,6 +186,7 @@ export class RegexMatcher {
     const r = regexTestBatch(pattern, todo, Math.min(REGEX_TIME_BUDGET_MS + todo.length, remaining));
     this.spentMs += Date.now() - started;
     if (!r.ok) {
+      if (r.reason !== 'invalid') this.incomplete = true;
       this.poison(pattern, r.reason === 'timeout' ? 'regex exceeded its time budget' : r.reason === 'invalid' ? 'invalid regex' : 'regex engine unavailable');
       return;
     }
@@ -751,7 +761,30 @@ type ReconcileResult = {
   hostsEvaluated: number;
   rulesEvaluated: number;
   assigned: Array<{ hostId: string; tagId: string; ruleId: string }>;
+  /** The regex budget ran out: nothing was changed, the existing rule-assigned tags were kept. */
+  incomplete?: boolean;
+  problems?: string[];
 };
+
+/** Regex budget of one CSV import's credential-scope checks, shared by all its rows (see createSharedRuleMatcher). */
+export const IMPORT_REGEX_BUDGET_MS = 5000;
+
+/**
+ * One matcher for many guard evaluations of the same request (a CSV import checks every row): results are memoised
+ * across rows and the total regex time of the request is bounded, instead of up to REGEX_EVALUATION_BUDGET_MS per
+ * evaluation (the regex batches block the event loop while they run).
+ */
+export function createSharedRuleMatcher(totalBudgetMs = IMPORT_REGEX_BUDGET_MS): RegexMatcher {
+  return new RegexMatcher(totalBudgetMs);
+}
+
+export const TAG_RULE_EVALUATION_INCOMPLETE = {
+  error: 'tag_rule_evaluation_incomplete',
+  message:
+    'Tag rules could not be fully evaluated (their regular expressions used up the time budget), so Segmentra cannot ' +
+    'check whether this change would move a host into or out of an SSH credential scope. Simplify or disable the slow ' +
+    'tag rule conditions, or ask an admin to make the change.'
+} as const;
 
 export type EvalRule = { id: string; tag_id: string; criteria: TagRuleCriteria; enabled: boolean; name?: string };
 
@@ -838,13 +871,15 @@ async function loadEvaluationState(db: Pick<PoolClient, 'query'>, hostIds?: stri
   return { rules, disabledIds, hosts, tagNameById, fingerprint };
 }
 
-function evaluateState(state: EvaluationState) {
-  const matcher = new RegexMatcher();
+function evaluateState(state: EvaluationState, shared?: RegexMatcher) {
+  const matcher = shared ?? new RegexMatcher();
+  const problemsBefore = matcher.problems.length;
   primeMatcher(matcher, state.rules.map((r) => r.criteria), state.hosts, [...state.tagNameById.values()]);
-  const result = computeRuleMatches(state.rules, state.hosts, state.tagNameById, matcher);
-  if (matcher.problems.length) {
+  const matches = computeRuleMatches(state.rules, state.hosts, state.tagNameById, matcher);
+  const result = { ...matches, incomplete: matcher.incomplete, problems: matcher.problems.slice() };
+  if (matcher.problems.length > problemsBefore) {
     // eslint-disable-next-line no-console
-    console.warn('[tag-rules] regex problems:', matcher.problems.join('; '));
+    console.warn('[tag-rules] regex problems:', matcher.problems.slice(problemsBefore).join('; '));
   }
   if (result.unconverged.length) {
     // eslint-disable-next-line no-console
@@ -885,8 +920,17 @@ async function reconcileRuleTagsNow(opts: { hostId?: string } = {}): Promise<Rec
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('segmentra_tag_rule_reconcile'))`);
 
     const state = await loadEvaluationState(client, hostIds);
-    const { matchedByRule } = state.fingerprint === pre.fingerprint ? preResult : evaluateState(state);
+    const evaluation = state.fingerprint === pre.fingerprint ? preResult : evaluateState(state);
     const { rules: enabledRules, disabledIds, hosts } = state;
+    if (evaluation.incomplete) {
+      // Results of patterns that were never evaluated are "no match": acting on them would remove rule-assigned tags
+      // (and with them TAG-scoped SSH credentials and TAG policy sources) that the rules really assign. Keep everything.
+      await client.query('ROLLBACK');
+      // eslint-disable-next-line no-console
+      console.warn('[tag-rules] evaluation incomplete (regex budget used up): rule-assigned tags left unchanged');
+      return { perRule: new Map(), hostsEvaluated: hosts.length, rulesEvaluated: enabledRules.length, assigned: [], incomplete: true, problems: evaluation.problems };
+    }
+    const { matchedByRule } = evaluation;
     const evaluatedHostIds = hosts.map((h) => h.id);
 
     const perRule = new Map<string, number>();
@@ -1065,11 +1109,30 @@ export function computePendingRuleTagChanges(
  * `hostIds`), evaluated on `db` (e.g. inside the caller's transaction, so uncommitted writes are seen). No writes.
  */
 export async function pendingRuleTagChanges(db: Pick<PoolClient, 'query'>, opts: { hostIds?: string[] } = {}): Promise<RuleTagChange[]> {
-  if (opts.hostIds && opts.hostIds.length === 0) return [];
+  return (await evaluatePendingRuleTagChanges(db, opts)).changes;
+}
+
+/** pendingRuleTagChanges, plus whether the evaluation was complete (see RegexMatcher.incomplete). */
+async function evaluatePendingRuleTagChanges(
+  db: Pick<PoolClient, 'query'>,
+  opts: { hostIds?: string[] },
+  matcher?: RegexMatcher
+): Promise<{ changes: RuleTagChange[]; incomplete: boolean }> {
+  if (opts.hostIds && opts.hostIds.length === 0) return { changes: [], incomplete: false };
   const state = await loadEvaluationState(db, opts.hostIds ? [...new Set(opts.hostIds.map(String))] : undefined);
-  if (state.hosts.length === 0) return [];
-  const { matchedByRule } = evaluateState(state);
-  return computePendingRuleTagChanges(state.rules, state.hosts, state.tagNameById, matchedByRule);
+  if (state.hosts.length === 0) return { changes: [], incomplete: false };
+  const { matchedByRule, incomplete } = evaluateState(state, matcher);
+  return { changes: computePendingRuleTagChanges(state.rules, state.hosts, state.tagNameById, matchedByRule), incomplete };
+}
+
+/**
+ * Transaction-level lock that serialises the guarded (non-admin) inventory writes. Without it two writes that are each
+ * harmless alone (enable a host / give it a tag) can run concurrently, each guard evaluating without seeing the other's
+ * uncommitted change, and together make a rule assign a credential-scoped tag. Routes that lock host rows take this
+ * lock FIRST (right after BEGIN), so the lock order is always guard lock, then rows.
+ */
+export async function acquireRuleGuardLock(db: Pick<PoolClient, 'query'>): Promise<void> {
+  await db.query(`SELECT pg_advisory_xact_lock(hashtext('segmentra_tag_rule_scope_guard'))`);
 }
 
 const changeKey = (c: RuleTagChange) => `${c.hostId}|${c.tagId}|${c.change}`;
@@ -1103,11 +1166,18 @@ export function ruleDrivenScopeChangeBody(c: RuleTagChange): { error: string; me
  */
 export async function ruleTagScopeGuard(
   db: Pick<PoolClient, 'query'>,
-  opts: { hostIds?: string[] } = {}
-): Promise<(after?: { hostIds?: string[] }) => Promise<ReturnType<typeof ruleDrivenScopeChangeBody> | null>> {
-  const before = await pendingRuleTagChanges(db, opts);
+  opts: { hostIds?: string[] } = {},
+  guardOpts: { matcher?: RegexMatcher } = {}
+): Promise<(after?: { hostIds?: string[] }) => Promise<{ error: string; message: string } | null>> {
+  await acquireRuleGuardLock(db);
+  const before = await evaluatePendingRuleTagChanges(db, opts, guardOpts.matcher);
   return async (after) => {
-    const fresh = newRuleTagChanges(before, await pendingRuleTagChanges(db, after ?? opts));
+    // Fail closed: with an incomplete evaluation the comparison below cannot be trusted (unevaluated conditions count
+    // as "no match" in both runs and hide what the write changes).
+    if (before.incomplete) return { ...TAG_RULE_EVALUATION_INCOMPLETE };
+    const afterEval = await evaluatePendingRuleTagChanges(db, after ?? opts, guardOpts.matcher);
+    if (afterEval.incomplete) return { ...TAG_RULE_EVALUATION_INCOMPLETE };
+    const fresh = newRuleTagChanges(before.changes, afterEval.changes);
     if (fresh.length === 0) return null;
     const scoped = await credentialScopedIds('TAG', fresh.map((c) => c.tagId), db);
     const hit = fresh.find((c) => scoped.has(c.tagId));
@@ -1115,18 +1185,21 @@ export async function ruleTagScopeGuard(
   };
 }
 
-export async function evaluateRule(ruleId: string): Promise<{ matched: number; total: number; enabled: boolean }> {
+export async function evaluateRule(ruleId: string): Promise<{ matched: number; total: number; enabled: boolean; incomplete?: boolean; problems?: string[] }> {
   const { rows: rules } = await pool.query(`SELECT id, enabled FROM tag_rules WHERE id = $1`, [ruleId]);
   if (!rules[0]) throw new Error('Tag rule not found');
   const result = await reconcileRuleTags();
-  return { matched: result.perRule.get(ruleId) ?? 0, total: result.hostsEvaluated, enabled: !!rules[0].enabled };
+  return {
+    matched: result.perRule.get(ruleId) ?? 0, total: result.hostsEvaluated, enabled: !!rules[0].enabled,
+    ...(result.incomplete ? { incomplete: true, problems: result.problems ?? [] } : {})
+  };
 }
 
-export async function evaluateAllRules(): Promise<{ rulesEvaluated: number; totalMatches: number }> {
+export async function evaluateAllRules(): Promise<{ rulesEvaluated: number; totalMatches: number; incomplete?: boolean; problems?: string[] }> {
   const result = await reconcileRuleTags();
   let totalMatches = 0;
   for (const n of result.perRule.values()) totalMatches += n;
-  return { rulesEvaluated: result.rulesEvaluated, totalMatches };
+  return { rulesEvaluated: result.rulesEvaluated, totalMatches, ...(result.incomplete ? { incomplete: true, problems: result.problems ?? [] } : {}) };
 }
 
 /** Re-evaluate one host (a disabled host is not evaluated: its tags stay as they are until it is enabled). */

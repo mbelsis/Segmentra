@@ -290,6 +290,18 @@ notificationsRouter.post('/channels/:id/test', requireRole('admin'), async (req,
   const { rows } = await pool.query(`SELECT * FROM notification_channels WHERE id = $1`, [req.params.id]);
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
 
+  // The test sends the stored secrets (auth header, webhook token): audited with the outcome, like the Kubernetes
+  // test-connection. The destination is shown without path or query.
+  const auditTest = (ok: boolean, error?: string) => auditRequest(req, {
+    action: 'NOTIFICATION_CHANNEL_TEST',
+    entityType: 'notification_channel',
+    entityId: req.params.id,
+    metadata: {
+      name: rows[0].name, type: rows[0].type, ok,
+      destination: configDestination('notification_channel', maskChannelConfig(rows[0].config)),
+      ...(error ? { error: String(error).slice(0, 300) } : {}),
+    },
+  });
   try {
     await sendTestToChannel({
       id: rows[0].id,
@@ -297,8 +309,10 @@ notificationsRouter.post('/channels/:id/test', requireRole('admin'), async (req,
       config: await loadFullConfig(rows[0]),
       name: rows[0].name,
     });
+    await auditTest(true);
     res.json({ success: true, message: `Test notification sent to ${rows[0].name} (${rows[0].type})` });
   } catch (e: any) {
+    await auditTest(false, e.message);
     res.status(502).json({ success: false, error: 'test_failed', message: `Failed to send to ${rows[0].name}: ${e.message}` });
   }
 });

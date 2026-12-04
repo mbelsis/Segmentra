@@ -509,9 +509,10 @@ const hexEqual = (a: string, b: string) => {
 };
 
 /**
- * Re-check a stored report. `hmacRequired`: the caller found a report WITH an HMAC created no later than this one,
- * so this report was created after keyed integrity was introduced (migration 049) and a missing HMAC means the row
- * was tampered with (HMAC removed to downgrade to the recomputable SHA-256), not a genuinely old report.
+ * Re-check a stored report. `hmacRequired`: this report is not one of the genuine legacy reports (those recorded in
+ * compliance_reports_legacy by migration 056, i.e. created without an HMAC before keyed integrity existed), so a
+ * missing HMAC means the row was forged or tampered with (inserted or altered without the HMAC to downgrade to the
+ * recomputable SHA-256), not a genuinely old report.
  */
 export function verifyReportIntegrity(
   row: { content_sha256: string; content_hmac?: string | null },
@@ -564,6 +565,34 @@ export function toCsv(columns: string[], rows: Array<Record<string, unknown>>): 
 
 export const AUDIT_CSV_MAX_ROWS = 20000;
 export const CSV_DATASETS = ['controls', 'metrics', 'hosts', 'changes', 'deployment_failures', 'users_inactive', 'credentials', 'iot_assets', 'iot_coverage', 'audit_events'] as const;
+/** Datasets with account and SSH credential details: admins only (the metrics and control statuses stay visible to all). */
+export const ADMIN_ONLY_DATASETS: readonly string[] = ['users_inactive', 'credentials'];
+
+/** Placeholder for a detail section that is shown to admins only. */
+const REDACTED_ROWS = { rows: [] as unknown[], truncated: false, redacted: true };
+
+/**
+ * The report content as a non-admin sees it: account details (inactive accounts with roles and last login, role
+ * counts) and SSH credential details (name, method, scope, secret age) are removed; counts in the metrics and the
+ * control statuses stay. Applied on read to a copy: the stored snapshot and its SHA-256 / HMAC are unchanged (the
+ * integrity check runs on the stored content before this).
+ */
+export function redactReportContent(content: any, isAdmin: boolean): any {
+  if (isAdmin || !content?.evidence) return content;
+  const copy = JSON.parse(JSON.stringify(content));
+  const ev = copy.evidence;
+  if (ev.access) {
+    ev.access.inactive = { ...REDACTED_ROWS };
+    ev.access.roleCounts = {};
+    ev.access.redacted = true;
+  }
+  if (ev.credentials) {
+    ev.credentials.older = { ...REDACTED_ROWS };
+    ev.credentials.all = { ...REDACTED_ROWS };
+    ev.credentials.redacted = true;
+  }
+  return copy;
+}
 
 export async function csvDataset(content: any, dataset: string, reportRow: { period_from: Date; period_to: Date }): Promise<string | null> {
   const ev = content.evidence;
@@ -679,9 +708,9 @@ ${table([['Zone', (z) => z.zone], ['Assets', (z) => z.assets], ['Protected', (z)
 ${table([['Asset', (a) => a.name], ['Type', (a) => a.type], ['Criticality', (a) => a.criticality], ['Zone', (a) => a.zone], ['IP', (a) => a.ip], ['State', (a) => a.state], ['Gateways', (a) => a.gateways]], ev.iot.coverageRows.rows.filter((a: any) => a.state !== 'PROTECTED'), 50, ev.iot.assets === 0 ? '' : 'Every enabled IoT asset is protected.')}
 ${ev.iot.coverageRows.rows.some((a: any) => a.cleartext) ? `<p class="muted">Assets that allow cleartext protocols (no encryption or authentication by design):</p>${table([['Asset', (a) => a.name], ['Zone', (a) => a.zone], ['Cleartext protocols allowed', (a) => a.cleartext]], ev.iot.coverageRows.rows.filter((a: any) => a.cleartext), 50)}` : ''}
 <h2>Access and credentials</h2>
-<p class="muted">${ev.access.active} active accounts (${Object.entries(ev.access.roleCounts).map(([k, v]) => `${esc(k)}: ${v}`).join(', ')}); directory login ${ev.access.ldapEnabled ? 'enabled' : 'not enabled'}; ${ev.credentials.ssh} SSH credentials.</p>
-${table([['Account', (u) => u.username], ['Roles', (u) => (u.roles ?? []).join(', ')], ['Last login', (u) => (u.neverLoggedIn ? 'never' : fmtDate(u.lastLoginAt))], ['Days', (u) => u.ageDays]], ev.access.inactive.rows, 30, `No active account is inactive for more than ${content.parameters.inactiveUserDays} days.`)}
-${table([['SSH credential', (c) => c.name], ['Method', (c) => c.auth], ['Scope', (c) => c.scope], ['Secret age (days)', (c) => c.ageDays]], ev.credentials.older.rows, 30, `No SSH credential is older than ${content.parameters.credentialMaxAgeDays} days.`)}
+<p class="muted">${ev.access.active} active accounts${ev.access.redacted ? '' : ` (${Object.entries(ev.access.roleCounts).map(([k, v]) => `${esc(k)}: ${v}`).join(', ')})`}; directory login ${ev.access.ldapEnabled ? 'enabled' : 'not enabled'}; ${ev.credentials.ssh} SSH credentials.</p>
+${ev.access.redacted || ev.credentials.redacted ? '<p class="muted">Account and SSH credential details are shown to administrators only; the counts are in the measurements above.</p>' : `${table([['Account', (u) => u.username], ['Roles', (u) => (u.roles ?? []).join(', ')], ['Last login', (u) => (u.neverLoggedIn ? 'never' : fmtDate(u.lastLoginAt))], ['Days', (u) => u.ageDays]], ev.access.inactive.rows, 30, `No active account is inactive for more than ${content.parameters.inactiveUserDays} days.`)}
+${table([['SSH credential', (c) => c.name], ['Method', (c) => c.auth], ['Scope', (c) => c.scope], ['Secret age (days)', (c) => c.ageDays]], ev.credentials.older.rows, 30, `No SSH credential is older than ${content.parameters.credentialMaxAgeDays} days.`)}`}
 <h2>Kubernetes and Docker Swarm</h2>
 <p class="muted">${ev.kubernetes.clusters} Kubernetes clusters (${ev.kubernetes.withCredentials} with stored credentials, ${ev.kubernetes.tlsNotVerified} with TLS verification disabled, ${ev.kubernetes.cniUnknown} with an unknown CNI); policies: ${Object.entries(ev.kubernetes.policiesByStatus).map(([k, v]) => `${esc(k)} ${v}`).join(', ') || 'none'}; ${ev.kubernetes.driftedPolicies} drifted at the last check.<br>
 ${ev.swarm.nodes} Docker Swarm nodes${ev.swarm.nodes ? ` (${ev.swarm.withPublishedPortEnforcement} enforcing policy on published ports)` : ''}.</p>

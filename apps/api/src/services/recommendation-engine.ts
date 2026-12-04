@@ -160,7 +160,7 @@ function ruleKey(r: { direction: string; protocol: string; ports: string | null;
 }
 
 export class RecommendationError extends Error {
-  constructor(public code: string, message: string, public status = 400) {
+  constructor(public code: string, message: string, public status = 400, public details?: Record<string, unknown>) {
     super(message);
     this.name = 'RecommendationError';
   }
@@ -346,35 +346,50 @@ export async function generateRecommendations(
   }
 }
 
-/**
- * Pick the policy set a recommendation should extend, deterministically:
- *  1. HOST_LIST sets containing the host (fewest member hosts first, then oldest)
- *  2. TAG sets scoped to one of the host's tags (ordered by tag name, then oldest)
- *  3. otherwise null (caller creates a dedicated HOST_LIST set)
- */
-async function findTargetPolicySet(client: import('pg').PoolClient, hostId: string): Promise<string | null> {
-  const { rows: hostList } = await client.query(
-    `SELECT ps.id
-       FROM policy_sets ps
-       JOIN policy_set_hosts psh ON psh.policy_set_id = ps.id AND psh.host_id = $1
-      WHERE ps.scope_type = 'HOST_LIST'
-      ORDER BY (SELECT COUNT(*) FROM policy_set_hosts x WHERE x.policy_set_id = ps.id) ASC, ps.created_at ASC, ps.id ASC
-      LIMIT 1`,
-    [hostId]
-  );
-  if (hostList[0]) return hostList[0].id;
+export type RecommendationTargetCandidate = { id: string; name: string; scopeType: string; hostCount: number };
 
-  const { rows: tagSets } = await client.query(
-    `SELECT ps.id
-       FROM policy_sets ps
-       JOIN host_tags ht ON ht.tag_id = ps.scope_tag_id AND ht.host_id = $1
-       JOIN tags t ON t.id = ps.scope_tag_id
-      WHERE ps.scope_type = 'TAG'
-      ORDER BY t.name ASC, ps.created_at ASC, ps.id ASC
-      LIMIT 1`,
+/**
+ * Decide where a recommendation goes when the caller named no policy set. Its rules were observed on ONE host (and
+ * that host's log is all the evidence there is), so they are never added on their own to a policy set that also
+ * applies to other hosts:
+ *  - a HOST_LIST set whose only member is the host: use it (oldest first, the order of `candidates`)
+ *  - no policy set covers the host: create a dedicated HOST_LIST set (`create`)
+ *  - otherwise the host is only covered by sets shared with other hosts: the caller must choose (`required`).
+ *    A dedicated set is not created silently in that case, because deploying it would replace the rules the host
+ *    gets from the shared set.
+ */
+export function chooseRecommendationTarget(
+  candidates: RecommendationTargetCandidate[]
+): { use: string } | { create: true } | { required: RecommendationTargetCandidate[] } {
+  const dedicated = candidates.find((c) => c.scopeType === 'HOST_LIST' && c.hostCount === 1);
+  if (dedicated) return { use: dedicated.id };
+  if (candidates.length === 0) return { create: true };
+  return { required: candidates };
+}
+
+const POLICY_SET_COVERAGE_SQL = `
+  SELECT ps.id, ps.name, ps.scope_type,
+         CASE ps.scope_type
+           WHEN 'HOST_LIST' THEN (SELECT COUNT(*) FROM policy_set_hosts x WHERE x.policy_set_id = ps.id)
+           WHEN 'TAG' THEN (SELECT COUNT(*) FROM host_tags ht WHERE ht.tag_id = ps.scope_tag_id)
+           WHEN 'VLAN' THEN (SELECT COUNT(*) FROM hosts h WHERE h.vlan_id = ps.scope_vlan_id)
+           ELSE 0
+         END::int AS host_count,
+         CASE ps.scope_type
+           WHEN 'HOST_LIST' THEN EXISTS (SELECT 1 FROM policy_set_hosts x WHERE x.policy_set_id = ps.id AND x.host_id = $1)
+           WHEN 'TAG' THEN EXISTS (SELECT 1 FROM host_tags ht WHERE ht.tag_id = ps.scope_tag_id AND ht.host_id = $1)
+           WHEN 'VLAN' THEN EXISTS (SELECT 1 FROM hosts h WHERE h.vlan_id = ps.scope_vlan_id AND h.id = $1)
+           ELSE false
+         END AS covers_host
+    FROM policy_sets ps`;
+
+/** Policy sets whose scope contains the host (HOST_LIST, TAG, VLAN), with how many hosts each applies to; oldest first. */
+async function policySetsCoveringHost(client: import('pg').PoolClient, hostId: string): Promise<RecommendationTargetCandidate[]> {
+  const { rows } = await client.query(
+    `SELECT c.* FROM (${POLICY_SET_COVERAGE_SQL}) c JOIN policy_sets o ON o.id = c.id WHERE c.covers_host ORDER BY o.created_at ASC, c.id ASC`,
     [hostId]
   );
-  return tagSets[0]?.id ?? null;
+  return rows.map((r: any) => ({ id: r.id, name: r.name, scopeType: r.scope_type, hostCount: Number(r.host_count) }));
 }
 
 /**
@@ -427,12 +442,28 @@ export async function applyRecommendation(
       );
     }
 
-    let targetPolicySetId = policySetId ?? (await findTargetPolicySet(client, rec.host_id));
+    const { rows: hostInfo } = await client.query(`SELECT hostname, host(mgmt_ip) AS mgmt_ip FROM hosts WHERE id = $1`, [rec.host_id]);
+    const hostname = hostInfo[0]?.hostname ?? 'Unknown';
+    const observedOn = `host ${hostname}${hostInfo[0]?.mgmt_ip ? ` (${hostInfo[0].mgmt_ip})` : ''}`;
+
+    let targetPolicySetId = policySetId ?? null;
+    if (!targetPolicySetId) {
+      const choice = chooseRecommendationTarget(await policySetsCoveringHost(client, rec.host_id));
+      if ('required' in choice) {
+        const list = choice.required.map((c) => `"${c.name}" (${c.scopeType}, ${c.hostCount} host${c.hostCount === 1 ? '' : 's'}, id ${c.id})`).join('; ');
+        throw new RecommendationError(
+          'policy_set_required',
+          `These rules were observed on ${observedOn} only, and every policy set that covers it also applies to other hosts: ${list}. ` +
+            'Send policySetId to choose the policy set the rules go into (they will then apply to all of its hosts).',
+          409,
+          { hostId: rec.host_id, candidates: choice.required }
+        );
+      }
+      if ('use' in choice) targetPolicySetId = choice.use;
+    }
 
     if (!targetPolicySetId) {
       // Create a new HOST_LIST policy set dedicated to this host
-      const { rows: hostInfo } = await client.query(`SELECT hostname FROM hosts WHERE id = $1`, [rec.host_id]);
-      const hostname = hostInfo[0]?.hostname ?? 'Unknown';
       const { rows: ps } = await client.query(
         `INSERT INTO policy_sets (name, description, scope_type, created_by)
          VALUES ($1, $2, 'HOST_LIST', $3) RETURNING id`,
@@ -459,12 +490,24 @@ export async function applyRecommendation(
     );
     const toAppend = rules.filter((r) => !existingKeys.has(ruleKey(r)));
 
+    // The rules come from one host's log; say so, and how far they reach in this policy set.
+    const { rows: coverage } = await client.query(`SELECT c.* FROM (${POLICY_SET_COVERAGE_SQL}) c WHERE c.id = $2`, [rec.host_id, targetPolicySetId]);
+    const setHostCount = Number(coverage[0]?.host_count ?? 0);
+    const coversHost = coverage[0]?.covers_host === true;
+    const reach = !coversHost
+      ? `this policy set does not cover that host and applies to ${setHostCount} other host(s)`
+      : setHostCount > 1
+        ? `this policy set applies to ${setHostCount} hosts, so the rule(s) will apply to all of them`
+        : 'this policy set applies to that host only';
+
+    // carriesBaseRules: when the base was never approved, its authors become editors of this version too.
     const versionId = await createDraftVersion(client, {
       policySetId: targetPolicySetId,
       versionNumber: nextVersionNumber,
       base,
-      changeSummary: `Audit recommendation: ${toAppend.length} rule(s) appended to v${base?.version_number ?? 0} — review rule order before submitting`,
+      changeSummary: `Audit recommendation: ${toAppend.length} rule(s) observed on ${observedOn} appended to v${base?.version_number ?? 0}; ${reach} — review rule order before submitting`,
       createdBy: userId,
+      carriesBaseRules: true,
     });
     await recordPolicyVersionEditor(client, versionId, userId);
 
@@ -496,7 +539,10 @@ export async function applyRecommendation(
       [userId, recommendationId, JSON.stringify({
         versionId,
         policySetId: targetPolicySetId,
+        observedOnHostId: rec.host_id,
+        policySetHostCount: setHostCount,
         baseVersionId: base?.id ?? null,
+        baseVersionStatus: base?.status ?? null,
         rulesCreated: toAppend.length,
         rulesCarriedOver: existingRules.length,
         skippedInvalid: skippedInvalid.length,

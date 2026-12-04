@@ -20,7 +20,9 @@ export async function approvedRuleReferences(
   ids: Array<string | null | undefined>,
   opts: { forwardOnly?: boolean } = {}
 ): Promise<ApprovedReferences> {
-  const list = [...new Set(ids.filter((x): x is string => !!x).map(String))];
+  // Lower case on both sides: the columns are text, and PostgreSQL accepts a uuid in any case everywhere else, so an
+  // id sent in upper case (or a rule stored that way) must not make the references invisible.
+  const list = [...new Set(ids.filter((x): x is string => !!x).map((x) => String(x).trim().toLowerCase()))];
   if (list.length === 0) return { rules: 0, policySets: [] };
   const { rows } = await db.query(
     `SELECT COUNT(*)::int AS rules,
@@ -29,8 +31,8 @@ export async function approvedRuleReferences(
        JOIN policy_versions pv ON pv.id = pr.policy_version_id
        JOIN policy_sets ps ON ps.id = pv.policy_set_id
       WHERE pv.status = ANY($3::text[])
-        AND ((pr.source_type = $1 AND pr.source_value = ANY($2::text[]))
-             OR (pr.destination_type = $1 AND pr.destination_value = ANY($2::text[])))
+        AND ((pr.source_type = $1 AND lower(btrim(pr.source_value)) = ANY($2::text[]))
+             OR (pr.destination_type = $1 AND lower(btrim(pr.destination_value)) = ANY($2::text[])))
         ${opts.forwardOnly ? `AND pr.direction = 'FORWARD'` : ''}`,
     [type, list, [...APPROVED_VERSION_STATUSES]]
   );

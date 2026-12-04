@@ -9,13 +9,25 @@ import { pool } from '../db/pool.js';
  * - Opening management/administrative access beyond the management VLAN
  * - Big "any/any" style rules
  * - FORWARD allows from a very broad source to devices behind a gateway (IoT/OT)
+ * - FORWARD between two broad networks, the destination resolved when it is a VLAN / TAG / HOST / IoT asset
+ * Sensitive ports are SENSITIVE_PORTS plus the SSH ports hosts are managed on (`extraSensitivePorts`).
  */
 export async function isPolicyVersionHighRisk(params: {
   policyVersionId: string;
   // Optional: how many hosts this will target (deployment target_count)
   targetCount?: number;
   /** Run the queries on this client (e.g. inside the caller's transaction) instead of the pool. */
-  db?: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> };
+  db?: RiskDb;
+  /**
+   * Ports that count as sensitive next to SENSITIVE_PORTS: the ssh_port values of the hosts the version targets.
+   * Omitted = the distinct ssh_port values of all enabled hosts (read here), which covers every possible target.
+   */
+  extraSensitivePorts?: number[];
+  /**
+   * Addresses of non-CIDR FORWARD destinations, keyed by forwardDestinationKey(type, value). Omitted = resolved
+   * here with `db` (resolveForwardDestinationsForRisk).
+   */
+  forwardDestinations?: Map<string, string[]>;
 }): Promise<boolean> {
   const { policyVersionId, targetCount } = params;
   const db = params.db ?? pool;
@@ -49,17 +61,8 @@ export async function isPolicyVersionHighRisk(params: {
     return true;
   }
 
-  // Helper: parse ports into ranges
-  function isWidePortRange(ports: string | null): boolean {
-    if (!ports) return false;
-    const p = ports.trim();
-    if (!p) return false;
-    // quick checks – you can tighten this later
-    if (p === '1-65535' || p === '0-65535') return true;
-    // multiple entries: "22,80,443" or "1-65535,8080"
-    const parts = p.split(',').map(x => x.trim());
-    return parts.some(part => part === '1-65535' || part === '0-65535');
-  }
+  const extraSensitivePorts = params.extraSensitivePorts ?? (await enabledHostSshPorts(db));
+  const forwardDestinations = params.forwardDestinations ?? (await resolveForwardDestinationsForRisk(db, rules));
 
   // "Internet-wide" sources: the address list (normalised, see parseCidrForRisk) covers at least as much as a /8
   // (IPv4) or a /16 (IPv6), in total, so 0.0.0.0/000 or two /9 halves count like 0.0.0.0/0.
@@ -69,7 +72,7 @@ export async function isPolicyVersionHighRisk(params: {
 
   // "sensitive" ports to watch (you can expand/tune)
   function allowsSensitivePort(ports: string | null): boolean {
-    return explicitPortsIncludeSensitive(ports);
+    return explicitPortsIncludeSensitive(ports, extraSensitivePorts);
   }
 
   // Get management VLAN CIDRs for SSH access check
@@ -161,33 +164,136 @@ export async function isPolicyVersionHighRisk(params: {
     }
 
     // (d) FORWARD between broad networks: a source of at least a /16 (IPv4) or /48 (IPv6) routed to "any" or to a
-    //     destination CIDR of at least that size, whatever the ports (the gateway opens one large network to another).
-    if (
-      r.direction === 'FORWARD' &&
-      sourceType === 'CIDR' && isBroadForwardCidr(sourceValue) &&
-      r.destination_type === 'CIDR' && isBroadForwardCidr(String(r.destination_value ?? ''))
-    ) {
-      return true;
+    //     destination of at least that size, whatever the ports (the gateway opens one large network to another).
+    //     A VLAN / TAG / HOST / IoT asset destination counts by the addresses it resolves to (a VLAN's subnet).
+    if (r.direction === 'FORWARD' && sourceType === 'CIDR' && isBroadForwardCidr(sourceValue)) {
+      const destination = r.destination_type === 'CIDR'
+        ? String(r.destination_value ?? '')
+        : (forwardDestinations.get(forwardDestinationKey(r.destination_type, r.destination_value)) ?? []).join(',');
+      if (isBroadForwardCidr(destination)) return true;
     }
   }
 
   return false;
 }
 
+type RiskDb = { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> };
+
 /** Ports whose exposure beyond the management VLAN makes a version high-risk (SSH, databases, RDP). */
 export const SENSITIVE_PORTS = [22, 5432, 3306, 1433, 3389];
 
-/** True when an explicit port list ("22", "20-25,80") includes a sensitive port. Null/empty = no explicit list = false. */
-export function explicitPortsIncludeSensitive(ports: string | null | undefined): boolean {
-  if (!ports) return false;
-  const parts = String(ports).split(',').map((x) => x.trim()).filter(Boolean);
-  for (const p of parts) {
+/** A port list covering more than this many ports counts as "every port" (wide), however it is written. */
+export const WIDE_PORT_COUNT = 10000;
+
+/** Ranges of an explicit port list ("22", "20-25,80"); parts that are not a port or range are ignored. */
+function portRanges(ports: string | null | undefined): Array<[number, number]> {
+  if (!ports) return [];
+  const out: Array<[number, number]> = [];
+  for (const p of String(ports).split(',').map((x) => x.trim()).filter(Boolean)) {
     const [a, b] = p.split('-').map((x) => parseInt(x.trim(), 10));
     if (Number.isNaN(a)) continue;
     const end = b === undefined || Number.isNaN(b) ? a : b;
-    if (SENSITIVE_PORTS.some((s) => s >= a && s <= end)) return true;
+    out.push([Math.max(0, Math.min(a, end)), Math.min(65535, Math.max(a, end))]);
   }
-  return false;
+  return out;
+}
+
+/** How many distinct ports (0-65535) an explicit port list covers; overlapping ranges count once. */
+export function coveredPortCount(ports: string | null | undefined): number {
+  const ranges = portRanges(ports).sort((x, y) => x[0] - y[0]);
+  let total = 0;
+  let end = -1;
+  for (const [a, b] of ranges) {
+    if (b <= end) continue;
+    total += b - Math.max(a, end + 1) + 1;
+    end = b;
+  }
+  return total;
+}
+
+/**
+ * True when an explicit port list covers more than WIDE_PORT_COUNT ports in total: "1-65535", and equally
+ * "1-21,23-65535" or any other list that leaves out a few ports. Null/empty = no explicit list = false.
+ */
+export function isWidePortRange(ports: string | null | undefined): boolean {
+  return coveredPortCount(ports) > WIDE_PORT_COUNT;
+}
+
+/**
+ * True when an explicit port list ("22", "20-25,80") includes a sensitive port: SENSITIVE_PORTS or one of
+ * `extraSensitivePorts` (the SSH ports of the hosts concerned). Null/empty = no explicit list = false.
+ */
+export function explicitPortsIncludeSensitive(ports: string | null | undefined, extraSensitivePorts: readonly number[] = []): boolean {
+  const sensitive = [...SENSITIVE_PORTS, ...extraSensitivePorts.map(Number).filter((n) => Number.isInteger(n) && n > 0 && n <= 65535)];
+  return portRanges(ports).some(([a, end]) => sensitive.some((s) => s >= a && s <= end));
+}
+
+/** The distinct SSH ports enabled hosts are managed on (opening one of them is opening management access). */
+export async function enabledHostSshPorts(db: RiskDb = pool): Promise<number[]> {
+  const { rows } = await db.query(`SELECT DISTINCT ssh_port FROM hosts WHERE enabled = true AND ssh_port IS NOT NULL`);
+  return rows.map((r: any) => Number(r.ssh_port)).filter((n: number) => Number.isInteger(n) && n > 0 && n <= 65535);
+}
+
+/** The SSH ports of the given hosts (deployment targets), for `extraSensitivePorts`. */
+export async function hostSshPorts(hostIds: string[], db: RiskDb = pool): Promise<number[]> {
+  if (hostIds.length === 0) return [];
+  const { rows } = await db.query(`SELECT DISTINCT ssh_port FROM hosts WHERE id = ANY($1::uuid[]) AND ssh_port IS NOT NULL`, [hostIds]);
+  return rows.map((r: any) => Number(r.ssh_port)).filter((n: number) => Number.isInteger(n) && n > 0 && n <= 65535);
+}
+
+export function forwardDestinationKey(type: string | null | undefined, value: string | null | undefined): string {
+  return `${String(type ?? '').toUpperCase()}:${String(value ?? '').trim().toLowerCase()}`;
+}
+
+/**
+ * Addresses of the non-CIDR FORWARD destinations of `rules`, with the semantics of services/forward-rules.ts
+ * (VLAN: its subnet, else its enabled hosts and IoT assets; TAG: enabled hosts and IoT assets carrying it; HOST:
+ * mgmt_ip; IOT_ASSET: its address), read through `db` so rows written in the caller's transaction are seen.
+ * A reference that is not a uuid or no longer exists resolves to nothing.
+ */
+export async function resolveForwardDestinationsForRisk(
+  db: RiskDb,
+  rules: Array<{ direction?: string | null; destination_type?: string | null; destination_value?: string | null }>
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  for (const r of rules) {
+    const type = String(r.destination_type ?? '').toUpperCase();
+    if (r.direction !== 'FORWARD' || !type || type === 'CIDR') continue;
+    const key = forwardDestinationKey(type, r.destination_value);
+    if (out.has(key)) continue;
+    const id = String(r.destination_value ?? '').trim();
+    let addresses: unknown[] = [];
+    if (uuid.test(id)) {
+      if (type === 'VLAN') {
+        const v = await db.query(`SELECT subnet FROM vlans WHERE id = $1::uuid`, [id]);
+        if (v.rows[0]?.subnet) addresses = [v.rows[0].subnet];
+        else {
+          addresses = (await db.query(
+            `SELECT host(mgmt_ip) AS ip FROM hosts WHERE vlan_id = $1::uuid AND mgmt_ip IS NOT NULL AND enabled = true
+             UNION ALL
+             SELECT ip_address AS ip FROM iot_assets WHERE vlan_id = $1::uuid AND ip_address IS NOT NULL AND enabled = true`,
+            [id]
+          )).rows.map((x: any) => x.ip);
+        }
+      } else if (type === 'TAG') {
+        addresses = (await db.query(
+          `SELECT host(h.mgmt_ip) AS ip FROM hosts h JOIN host_tags ht ON ht.host_id = h.id
+            WHERE ht.tag_id = $1::uuid AND h.mgmt_ip IS NOT NULL AND h.enabled = true
+           UNION ALL
+           SELECT ia.ip_address AS ip FROM iot_assets ia JOIN iot_asset_tags iat ON iat.asset_id = ia.id
+            WHERE iat.tag_id = $1::uuid AND ia.ip_address IS NOT NULL AND ia.enabled = true`,
+          [id]
+        )).rows.map((x: any) => x.ip);
+      } else if (type === 'HOST') {
+        addresses = (await db.query(`SELECT host(mgmt_ip) AS ip FROM hosts WHERE id = $1::uuid AND mgmt_ip IS NOT NULL`, [id])).rows.map((x: any) => x.ip);
+      } else if (type === 'IOT_ASSET') {
+        addresses = (await db.query(`SELECT ip_address AS ip FROM iot_assets WHERE id = $1::uuid AND ip_address IS NOT NULL`, [id])).rows.map((x: any) => x.ip);
+      }
+    }
+    out.set(key, addresses.map((a) => String(a ?? '').trim()).filter((a) => parseCidrForRisk(a) !== null));
+  }
+  return out;
 }
 
 /**

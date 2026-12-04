@@ -19,6 +19,7 @@ import {
   sourceTypeSchema,
   destinationTypeSchema,
   directionSchema,
+  normalizeReferenceValue,
   validateRuleSemantics
 } from '../../lib/rule-validation.js';
 
@@ -112,30 +113,39 @@ templatesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
 
-  const { rows } = await pool.query(
-    `UPDATE policy_templates
-     SET name = COALESCE($2, name),
-         description = COALESCE($3, description),
-         category = COALESCE($4, category),
-         target_tag_id = COALESCE($5, target_tag_id),
-         auto_apply = COALESCE($6, auto_apply),
-         interface_scope_type = COALESCE($7, interface_scope_type),
-         interface_scope_roles = COALESCE($8, interface_scope_roles),
-         interface_scope_names = COALESCE($9, interface_scope_names),
-         updated_at = now(),
-         updated_by = COALESCE($10, updated_by)
-     WHERE id = $1 RETURNING *`,
-    [req.params.id, b.name ?? null, b.description ?? null, b.category ?? null,
-     b.targetTagId ?? null, b.autoApply ?? null, b.interfaceScopeType ?? null,
-     b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null, req.auth!.userId ?? null]
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  // Nullable fields use "key present" flags: an explicit null clears the value (targetTagId: null removes the target
+  // tag), a missing key leaves it alone. COALESCE alone cannot tell the two apart.
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const has = (k: string) => Object.prototype.hasOwnProperty.call(body, k) && body[k] !== undefined;
+  // The change, updated_by and the audit event commit together (instantiateTemplate derives editors from both).
+  const rows = await inTransaction(async (client) => {
+    const { rows } = await client.query(
+      `UPDATE policy_templates
+       SET name = COALESCE($2, name),
+           description = COALESCE($3, description),
+           category = COALESCE($4, category),
+           target_tag_id = CASE WHEN $11::boolean THEN $5::uuid ELSE target_tag_id END,
+           auto_apply = COALESCE($6, auto_apply),
+           interface_scope_type = COALESCE($7, interface_scope_type),
+           interface_scope_roles = COALESCE($8, interface_scope_roles),
+           interface_scope_names = COALESCE($9, interface_scope_names),
+           updated_at = now(),
+           updated_by = COALESCE($10, updated_by)
+       WHERE id = $1 RETURNING *`,
+      [req.params.id, b.name ?? null, b.description ?? null, b.category ?? null,
+       b.targetTagId ?? null, b.autoApply ?? null, b.interfaceScopeType ?? null,
+       b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null, req.auth!.userId ?? null, has('targetTagId')]
+    );
+    if (!rows[0]) return rows;
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-    [req.auth!.username, 'TEMPLATE_UPDATE', 'policy_template', req.params.id, JSON.stringify({ name: rows[0].name })]
-  );
+    await client.query(
+      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+       VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
+      [req.auth!.username, 'TEMPLATE_UPDATE', 'policy_template', req.params.id, JSON.stringify({ name: rows[0].name })]
+    );
+    return rows;
+  });
+  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
 
   res.json({ template: rows[0] });
 });
@@ -216,13 +226,46 @@ function templateRuleSnapshot(r: any): Record<string, unknown> {
   return out;
 }
 
-/** The template's rules changed: remember who (recorded as an editor of versions instantiated from it). */
-async function touchTemplate(templateId: string, userId: string | null | undefined) {
-  await pool.query(`UPDATE policy_templates SET updated_at = now(), updated_by = COALESCE($2, updated_by) WHERE id = $1`, [templateId, userId ?? null]);
+type Db = { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> };
+
+/**
+ * The template's rules are about to change: lock the template row (instantiateTemplate reads rules and editors under
+ * a lock on it) and remember who (recorded as an editor of versions instantiated from it). Runs in the caller's
+ * transaction, BEFORE the rule write, together with the audit event. Returns false when the template is gone.
+ */
+async function touchTemplate(db: Db, templateId: string, userId: string | null | undefined): Promise<boolean> {
+  const { rows } = await db.query(
+    `UPDATE policy_templates SET updated_at = now(), updated_by = COALESCE($2, updated_by) WHERE id = $1 RETURNING id`,
+    [templateId, userId ?? null]
+  );
+  return rows.length > 0;
+}
+
+/** Run a template rule write in one transaction: the rule change, updated_by and the audit event commit together. */
+async function inTransaction<T>(fn: (client: import('pg').PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await fn(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/** A template rule write refused after its transaction began (rolled back by inTransaction). */
+class TemplateRuleRefusal extends Error {
+  constructor(readonly status: number, readonly body: Record<string, unknown>) {
+    super(String(body.error ?? 'refused'));
+  }
 }
 
 /** Validate stored template rules (DB rows) before they are instantiated into a policy. */
-function validateStoredTemplateRules(rules: any[]): string[] {
+export function validateStoredTemplateRules(rules: any[]): string[] {
   const problems: string[] = [];
   for (const r of rules) {
     const label = `Rule #${r.order_index}`;
@@ -279,27 +322,28 @@ templatesRouter.post('/:id/rules', requireRole('operator', 'admin'), async (req,
   });
   if (problems.length) return res.status(400).json({ error: 'invalid_rule', message: problems.join('; '), details: problems });
   const isForward = b.direction === 'FORWARD';
-  const tpl = await pool.query(`SELECT id FROM policy_templates WHERE id = $1`, [req.params.id]);
-  if (!tpl.rows[0]) return res.status(404).json({ error: 'not_found' });
-
-  const { rows } = await pool.query(
-    `INSERT INTO policy_template_rules
-      (policy_template_id, order_index, direction, action, protocol, ports, source_type, source_value,
-       log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-       destination_type, destination_value)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
-    [req.params.id, b.orderIndex, b.direction, b.action, b.protocol, b.ports || null,
-     b.sourceType, b.sourceValue, b.logMode, b.comment ?? null,
-     b.usePolicyInterfaceScope, b.interfaceScopeType ?? null,
-     b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null,
-     isForward ? b.destinationType : null, isForward ? b.destinationValue : null]
-  );
-  await touchTemplate(req.params.id, req.auth!.userId);
-  await auditRequest(req, {
-    action: 'TEMPLATE_RULE_CREATE', entityType: 'policy_template', entityId: req.params.id,
-    metadata: { templateId: req.params.id, ruleId: rows[0].id, ...templateRuleSnapshot(rows[0]) }
+  const rule = await inTransaction(async (client) => {
+    if (!(await touchTemplate(client, req.params.id, req.auth!.userId))) return null;
+    const { rows } = await client.query(
+      `INSERT INTO policy_template_rules
+        (policy_template_id, order_index, direction, action, protocol, ports, source_type, source_value,
+         log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
+         destination_type, destination_value)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
+      [req.params.id, b.orderIndex, b.direction, b.action, b.protocol, b.ports || null,
+       b.sourceType, normalizeReferenceValue(b.sourceType, b.sourceValue), b.logMode, b.comment ?? null,
+       b.usePolicyInterfaceScope, b.interfaceScopeType ?? null,
+       b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null,
+       isForward ? b.destinationType : null, isForward ? normalizeReferenceValue(b.destinationType, b.destinationValue) : null]
+    );
+    await auditRequest(req, {
+      action: 'TEMPLATE_RULE_CREATE', entityType: 'policy_template', entityId: req.params.id,
+      metadata: { templateId: req.params.id, ruleId: rows[0].id, ...templateRuleSnapshot(rows[0]) }
+    }, client);
+    return rows[0];
   });
-  res.status(201).json({ rule: rows[0] });
+  if (!rule) return res.status(404).json({ error: 'not_found' });
+  res.status(201).json({ rule });
 });
 
 templatesRouter.put('/rules/:ruleId', requireRole('operator', 'admin'), async (req, res) => {
@@ -314,59 +358,83 @@ templatesRouter.put('/rules/:ruleId', requireRole('operator', 'admin'), async (r
     }
   }
 
-  const existing = await pool.query(`SELECT * FROM policy_template_rules WHERE id = $1`, [req.params.ruleId]);
-  const cur = existing.rows[0];
-  if (!cur) return res.status(404).json({ error: 'not_found' });
-
-  const problems = validateRuleSemantics({
-    protocol: (presentKeys.includes('protocol') ? b.protocol : cur.protocol) as string,
-    ports: (presentKeys.includes('ports') ? b.ports : cur.ports) as string | null,
-    sourceType: (presentKeys.includes('sourceType') ? b.sourceType : cur.source_type) as string,
-    sourceValue: (presentKeys.includes('sourceValue') ? b.sourceValue : cur.source_value) as string,
-    direction: (presentKeys.includes('direction') ? b.direction : cur.direction ?? 'IN') as string,
-    destinationType: (presentKeys.includes('destinationType') ? b.destinationType : cur.destination_type) as string | null,
-    destinationValue: (presentKeys.includes('destinationValue') ? b.destinationValue : cur.destination_value) as string | null
-  });
-  if (problems.length) return res.status(400).json({ error: 'invalid_rule', message: problems.join('; '), details: problems });
-
-  if (presentKeys.length === 0) return res.json({ rule: cur });
-
-  const sets: string[] = [];
-  const params: unknown[] = [req.params.ruleId];
-  for (const k of presentKeys) {
-    let value = b[k];
-    if (k === 'ports' && value === '') value = null;
-    params.push(value);
-    sets.push(`${TEMPLATE_RULE_COLUMNS[k].column} = $${params.length}`);
-  }
-  const { rows } = await pool.query(
-    `UPDATE policy_template_rules SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
-    params
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
-  await touchTemplate(rows[0].policy_template_id, req.auth!.userId);
-  const before = templateRuleSnapshot(cur);
-  const after = templateRuleSnapshot(rows[0]);
-  const changed = Object.keys(after).filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
-  await auditRequest(req, {
-    action: 'TEMPLATE_RULE_UPDATE', entityType: 'policy_template', entityId: rows[0].policy_template_id,
-    metadata: {
-      templateId: rows[0].policy_template_id, ruleId: rows[0].id, fields: presentKeys,
-      old: Object.fromEntries(changed.map((k) => [k, before[k]])),
-      new: Object.fromEntries(changed.map((k) => [k, after[k]]))
+  // Validation reads the stored rule, so everything from here runs in one transaction with the template row locked:
+  // the rule change, updated_by and the audit event commit together, and an instantiation sees all of them or none.
+  const outcome = await inTransaction(async (client): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const owner = await client.query(`SELECT policy_template_id FROM policy_template_rules WHERE id = $1`, [req.params.ruleId]);
+    if (!owner.rows[0]) return { status: 404, body: { error: 'not_found' } };
+    if (presentKeys.length > 0 && !(await touchTemplate(client, owner.rows[0].policy_template_id, req.auth!.userId))) {
+      return { status: 404, body: { error: 'not_found' } };
     }
+    const existing = await client.query(`SELECT * FROM policy_template_rules WHERE id = $1 FOR UPDATE`, [req.params.ruleId]);
+    const cur = existing.rows[0];
+    if (!cur) return { status: 404, body: { error: 'not_found' } };
+
+    const problems = validateRuleSemantics({
+      protocol: (presentKeys.includes('protocol') ? b.protocol : cur.protocol) as string,
+      ports: (presentKeys.includes('ports') ? b.ports : cur.ports) as string | null,
+      sourceType: (presentKeys.includes('sourceType') ? b.sourceType : cur.source_type) as string,
+      sourceValue: (presentKeys.includes('sourceValue') ? b.sourceValue : cur.source_value) as string,
+      direction: (presentKeys.includes('direction') ? b.direction : cur.direction ?? 'IN') as string,
+      destinationType: (presentKeys.includes('destinationType') ? b.destinationType : cur.destination_type) as string | null,
+      destinationValue: (presentKeys.includes('destinationValue') ? b.destinationValue : cur.destination_value) as string | null
+    });
+    if (problems.length) throw new TemplateRuleRefusal(400, { error: 'invalid_rule', message: problems.join('; '), details: problems });
+
+    if (presentKeys.length === 0) return { status: 200, body: { rule: cur } };
+
+    const sets: string[] = [];
+    const params: unknown[] = [req.params.ruleId];
+    for (const k of presentKeys) {
+      let value = b[k];
+      if (k === 'ports' && value === '') value = null;
+      // Reference ids (TAG / VLAN / HOST / IOT_ASSET) are stored lower-case.
+      if (k === 'sourceValue') value = normalizeReferenceValue((presentKeys.includes('sourceType') ? b.sourceType : cur.source_type) as string, value as string);
+      if (k === 'destinationValue') value = normalizeReferenceValue((presentKeys.includes('destinationType') ? b.destinationType : cur.destination_type) as string | null, value as string | null);
+      params.push(value);
+      sets.push(`${TEMPLATE_RULE_COLUMNS[k].column} = $${params.length}`);
+    }
+    const { rows } = await client.query(
+      `UPDATE policy_template_rules SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
+      params
+    );
+    if (!rows[0]) throw new TemplateRuleRefusal(404, { error: 'not_found' });
+    const before = templateRuleSnapshot(cur);
+    const after = templateRuleSnapshot(rows[0]);
+    const changed = Object.keys(after).filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+    await auditRequest(req, {
+      action: 'TEMPLATE_RULE_UPDATE', entityType: 'policy_template', entityId: rows[0].policy_template_id,
+      metadata: {
+        templateId: rows[0].policy_template_id, ruleId: rows[0].id, fields: presentKeys,
+        old: Object.fromEntries(changed.map((k) => [k, before[k]])),
+        new: Object.fromEntries(changed.map((k) => [k, after[k]]))
+      }
+    }, client);
+    return { status: 200, body: { rule: rows[0] } };
+  }).catch((e) => {
+    // A refusal after the template was touched: the transaction is rolled back, nothing is recorded.
+    if (e instanceof TemplateRuleRefusal) return { status: e.status, body: e.body };
+    throw e;
   });
-  res.json({ rule: rows[0] });
+  res.status(outcome.status).json(outcome.body);
 });
 
 templatesRouter.delete('/rules/:ruleId', requireRole('operator', 'admin'), async (req, res) => {
-  const { rows } = await pool.query(`DELETE FROM policy_template_rules WHERE id = $1 RETURNING *`, [req.params.ruleId]);
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
-  await touchTemplate(rows[0].policy_template_id, req.auth!.userId);
-  await auditRequest(req, {
-    action: 'TEMPLATE_RULE_DELETE', entityType: 'policy_template', entityId: rows[0].policy_template_id,
-    metadata: { templateId: rows[0].policy_template_id, ruleId: rows[0].id, old: templateRuleSnapshot(rows[0]) }
+  const deleted = await inTransaction(async (client) => {
+    const owner = await client.query(`SELECT policy_template_id FROM policy_template_rules WHERE id = $1`, [req.params.ruleId]);
+    if (!owner.rows[0] || !(await touchTemplate(client, owner.rows[0].policy_template_id, req.auth!.userId))) return false;
+    const { rows } = await client.query(`DELETE FROM policy_template_rules WHERE id = $1 RETURNING *`, [req.params.ruleId]);
+    if (!rows[0]) throw new TemplateRuleRefusal(404, { error: 'not_found' });
+    await auditRequest(req, {
+      action: 'TEMPLATE_RULE_DELETE', entityType: 'policy_template', entityId: rows[0].policy_template_id,
+      metadata: { templateId: rows[0].policy_template_id, ruleId: rows[0].id, old: templateRuleSnapshot(rows[0]) }
+    }, client);
+    return true;
+  }).catch((e) => {
+    if (e instanceof TemplateRuleRefusal) return false;
+    throw e;
   });
+  if (!deleted) return res.status(404).json({ error: 'not_found' });
   res.json({ ok: true });
 });
 
@@ -384,27 +452,25 @@ templatesRouter.post('/:id/instantiate', requireRole('operator', 'admin'), async
 
   const userId = req.auth!.userId;
 
-  // Validate the template's rules before turning them into a policy (template-engine copies them verbatim)
-  const tpl = await pool.query(`SELECT id FROM policy_templates WHERE id = $1`, [req.params.id]);
-  if (!tpl.rows[0]) return res.status(404).json({ error: 'not_found' });
-  const { rows: tplRules } = await pool.query(
-    `SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
-    [req.params.id]
-  );
-  const problems = validateStoredTemplateRules(tplRules);
-  if (problems.length) {
-    return res.status(400).json({ error: 'invalid_template_rules', message: `Template contains invalid rules: ${problems.join('; ')}`, details: problems });
-  }
-
+  // The template's rules are validated inside instantiateTemplate, on the rows it copies (read under the template
+  // lock), not on an earlier read.
   try {
-    const result = await instantiateTemplate(req.params.id, userId, parsed.data);
+    const result = await instantiateTemplate(req.params.id, userId, {
+      ...parsed.data,
+      validateRules: (rules) => {
+        const problems = validateStoredTemplateRules(rules);
+        if (problems.length) {
+          throw new TemplateInstantiateError(400, 'invalid_template_rules', `Template contains invalid rules: ${problems.join('; ')}`, problems);
+        }
+      }
+    });
     res.status(201).json(result);
   } catch (e: any) {
     // Known validation problems only; anything else (incl. PostgreSQL errors) goes to the global handler, which
     // never returns raw database text.
     if (e instanceof ScopeError) return res.status(400).json({ error: e.code, message: e.message });
     if (e instanceof PolicySetNameTakenError) return res.status(409).json({ error: e.code, message: e.message });
-    if (e instanceof TemplateInstantiateError) return res.status(e.status).json({ error: e.code, message: e.message });
+    if (e instanceof TemplateInstantiateError) return res.status(e.status).json({ error: e.code, message: e.message, ...(e.details ? { details: e.details } : {}) });
     throw e;
   }
 });

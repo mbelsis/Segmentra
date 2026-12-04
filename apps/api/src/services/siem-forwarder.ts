@@ -189,6 +189,52 @@ export async function testSiemIntegration(integrationId: string, event: SiemAudi
   await sendEventToSiem(await loadFullConfig(rows[0]), event);
 }
 
+/** How long the farewell event to a SIEM that is being disabled, deleted or retargeted may take. */
+export const SIEM_FAREWELL_TIMEOUT_MS = 5_000;
+
+/**
+ * Best effort, bounded: tell a SIEM destination that it stops receiving Segmentra's audit events (the integration is
+ * disabled, deleted or pointed elsewhere) BEFORE the change takes effect. The audit event of the change itself is
+ * written afterwards and therefore only reaches the new configuration (if any), so without this the old collector
+ * would simply go quiet. Never throws; returns what happened, for the audit event of the change.
+ */
+export async function sendSiemFarewell(rawConfig: unknown, event: SiemAuditEvent, timeoutMs = SIEM_FAREWELL_TIMEOUT_MS): Promise<{ sent: boolean; error?: string }> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      sendEventToSiem(rawConfig, { ...event, timestamp: event.timestamp ?? new Date() }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer within ${timeoutMs} ms`)), timeoutMs); timer.unref?.(); }),
+    ]);
+    return { sent: true };
+  } catch (e: any) {
+    return { sent: false, error: String(e?.message ?? e).slice(0, 200) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** system_settings key: when SIEM forwarding was first active (never cleared; the forwarding-gap check counts from it). */
+export const SIEM_FORWARDING_SINCE_KEY = 'siem_forwarding_since';
+
+/**
+ * Record (once) that SIEM forwarding is active. Called when a SIEM integration is created or updated enabled and by
+ * the catch-up sweep. The marker survives deleting or disabling every SIEM integration, so a period without forwarding
+ * after one existed is reported as SIEM_FORWARDING_GAP. Never throws.
+ */
+export async function markSiemForwardingStarted(db: { query: (sql: string, params?: any[]) => Promise<any> } = pool): Promise<void> {
+  try {
+    await db.query(
+      `INSERT INTO system_settings (key, value, description, updated_at)
+       VALUES ($1, now()::text, 'First time an enabled SIEM integration existed (audit forwarding gap check)', now())
+       ON CONFLICT (key) DO NOTHING`,
+      [SIEM_FORWARDING_SINCE_KEY]
+    );
+  } catch (e: any) {
+    // eslint-disable-next-line no-console
+    console.error(`[SIEM] Cannot record that forwarding is active: ${e?.message ?? e}`);
+  }
+}
+
 const ENABLED_CACHE_MS = 10_000;
 let enabledCache: { at: number; configs: Partial<SyslogConfig>[] } | null = null;
 

@@ -150,22 +150,42 @@ export async function discoverHostOverSsh(target: SshTarget, opts: SshConnection
     if (f.failure === 'auth_failed' && target.keyPassphrase) f.message = 'auth failed (key rejected or wrong key passphrase)';
     return { ok: false, ...f };
   }
+  return { ok: true, facts: parseDiscoveryFacts(r.stdout) };
+}
+
+/** Longest values kept from a host's own answers (they are stored and shown; the host is not trusted). */
+const HOSTNAME_MAX_CHARS = 253;
+const OS_ID_MAX_CHARS = 64;
+const OS_PRETTY_MAX_CHARS = 200;
+
+/** Free text reported by the host: control characters and line/paragraph separators removed, whitespace collapsed, truncated. */
+function cleanFactText(value: string | undefined, maxChars: number): string {
+  const cleaned = (value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim();
+  return Array.from(cleaned).slice(0, maxChars).join('').trim();
+}
+
+/**
+ * Parse the discovery command's output (everything from the marker on). The values are self-reported by the device,
+ * so each one is bounded: `osId` to the os-release ID alphabet (lower-case a-z, 0-9, `.`, `_`, `-`; anything else makes
+ * it null), `osPrettyName` and `hostname` to printable text of limited length, the rest to fixed values.
+ */
+export function parseDiscoveryFacts(stdout: string): DiscoveredHostFacts {
   const kv = new Map<string, string>();
-  for (const line of r.stdout.slice(r.stdout.indexOf(MARKER)).split('\n')) {
-    const m = line.match(/^([A-Z_]+)=(.*)$/);
+  const at = stdout.indexOf(MARKER);
+  for (const line of (at >= 0 ? stdout.slice(at) : '').split('\n')) {
+    // [^\n], not ".": "." stops at \r, U+2028 and U+2029, which would drop the whole value instead of cleaning it.
+    const m = line.match(/^([A-Z_]+)=([^\n]*)$/);
     if (m && !kv.has(m[1])) kv.set(m[1], m[2].trim());
   }
   const sudo = kv.get('SUDO');
+  const osId = (kv.get('OS_ID') ?? '').toLowerCase();
   return {
-    ok: true,
-    facts: {
-      hostname: kv.get('HOSTNAME') ?? '',
-      osId: kv.get('OS_ID') || null,
-      osPrettyName: kv.get('OS_PRETTY') || null,
-      hasNft: kv.get('NFT') === '1',
-      hasIptablesRestore: kv.get('IPTR') === '1',
-      hasFirewallManager: kv.get('MANAGER') === '1',
-      sudo: DISCOVERY_SUDO_VALUES.includes(sudo as DiscoverySudo) ? (sudo as DiscoverySudo) : 'none'
-    }
+    hostname: cleanFactText(kv.get('HOSTNAME'), HOSTNAME_MAX_CHARS),
+    osId: osId.length <= OS_ID_MAX_CHARS && /^[a-z0-9._-]+$/.test(osId) ? osId : null,
+    osPrettyName: cleanFactText(kv.get('OS_PRETTY'), OS_PRETTY_MAX_CHARS) || null,
+    hasNft: kv.get('NFT') === '1',
+    hasIptablesRestore: kv.get('IPTR') === '1',
+    hasFirewallManager: kv.get('MANAGER') === '1',
+    sudo: DISCOVERY_SUDO_VALUES.includes(sudo as DiscoverySudo) ? (sudo as DiscoverySudo) : 'none'
   };
 }

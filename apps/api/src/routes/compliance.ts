@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { LIVE_HASH_VERSION_PREFIX, checkHostPersistence, readHostFirewallLogs, readHostFirewallRules, type SshHostInfo } from '@segmentra/executor';
+import {
+  LIVE_HASH_VERSION_PREFIX, UNVERIFIED_LOG_SOURCE_MESSAGE, checkHostPersistence, readHostFirewallLogs, readHostFirewallRules, type SshHostInfo
+} from '@segmentra/executor';
 import { activeFirewallSession } from '../services/host-lock.js';
 import { parseFirewallLogs, parseLogTimestamp, expandRuleLabel } from '../services/log-parser.js';
 import { pool } from '../db/pool.js';
@@ -68,9 +70,10 @@ function compareHashes(
 }
 
 /**
- * iptables: ACCEPT rules ahead of Segmentra's jump in INPUT/FORWARD bypass the whole Segmentra chain for what they
- * match, although Segmentra's own chains are unchanged (G-03 / D-07). read-rules reports them as `bypassRules`; any of
- * them makes the host `drifted` with reason `bypass_possible` (no new status value). nftables is not affected.
+ * iptables: rules ahead of Segmentra's jump in INPUT/FORWARD/OUTPUT that can accept traffic (ACCEPT, RETURN into an
+ * ACCEPT policy, jumps / gotos to chains that accept, NFQUEUE) bypass the whole Segmentra chain for what they match,
+ * although Segmentra's own chains are unchanged (G-03 / D-07). read-rules reports them as `bypassRules`; any of them
+ * makes the host `drifted` with reason `bypass_possible` (no new status value). nftables is not affected.
  */
 export function applyBypassCheck<T extends { status: ComplianceStatus; message?: string }>(
   cmp: T,
@@ -83,7 +86,7 @@ export function applyBypassCheck<T extends { status: ComplianceStatus; message?:
     status: 'drifted',
     reason: 'bypass_possible',
     bypassRules: bypass.slice(0, 50),
-    message: `${bypass.length} ACCEPT rule${bypass.length === 1 ? '' : 's'} ahead of the Segmentra jump${typeof readResult.jumpPosition === 'number' ? ` (the jump is rule ${readResult.jumpPosition})` : ''} can let traffic bypass the deployed policy: ${bypass.slice(0, 5).join(' | ')}${cmp.status === 'drifted' && cmp.message ? `; also: ${cmp.message}` : ''}`,
+    message: `${bypass.length} rule${bypass.length === 1 ? '' : 's'} ahead of the Segmentra jump that can accept traffic${typeof readResult.jumpPosition === 'number' ? ` (the jump is rule ${readResult.jumpPosition})` : ''} can let traffic bypass the deployed policy: ${bypass.slice(0, 5).join(' | ')}${cmp.status === 'drifted' && cmp.message ? `; also: ${cmp.message}` : ''}`,
   };
 }
 
@@ -115,7 +118,7 @@ async function lastDeployments(hostIds: string[]): Promise<Map<string, any>> {
        JOIN policy_versions pv ON pv.id = d.policy_version_id
        JOIN policy_sets ps ON ps.id = pv.policy_set_id
       WHERE dh.host_id = ANY($1::uuid[]) AND dh.status = 'SUCCEEDED'
-      ORDER BY dh.host_id, COALESCE(dh.finished_at, d.finished_at, d.created_at) DESC`,
+      ORDER BY dh.host_id, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC`,
     [hostIds]
   );
   return new Map(rows.map((r: any) => [r.host_id, r]));
@@ -332,6 +335,7 @@ complianceRouter.get('/hosts/:hostId/firewall-logs', async (req, res) => {
         LIMIT 500`,
       [host.id]
     );
+    // read.lines is bounded (count and length) by the executor, and the parser is linear and cuts lines itself.
     const entries = parseFirewallLogs(read.lines.join('\n'))
       .filter((e) => !e.loopback)
       .map((e) => ({
@@ -357,6 +361,9 @@ complianceRouter.get('/hosts/:hostId/firewall-logs', async (req, res) => {
       hostname: host.hostname,
       success: read.success,
       source: read.source,
+      // Lines from /var/log/messages or /var/log/syslog (no kernel-only source on the host): local users can forge them.
+      unverified: !!read.unverified,
+      ...(read.unverified ? { warning: `Unverified: ${UNVERIFIED_LOG_SOURCE_MESSAGE}` } : {}),
       activeSession: active?.kind ?? null,
       entries,
       error: read.success ? null : (read.error ?? 'read failed'),

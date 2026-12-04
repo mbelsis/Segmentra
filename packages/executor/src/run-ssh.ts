@@ -69,6 +69,11 @@ export interface SshExecutionResult {
    */
   rolledBack?: boolean;
   /**
+   * True once the apply command (step 7) was sent to the host. A failure with applyAttempted and without rolledBack may
+   * have left the new policy on the host (outcome unknown: the API records the host as may_be_applied).
+   */
+  applyAttempted?: boolean;
+  /**
    * "v2:"-prefixed sha256 of Segmentra's own live state (nft table / SEGMENTRA chains +
    * jumps) read back after a successful apply; identical to readHostFirewallRules().rulesHash
    * (see hashLiveRuleset).
@@ -260,6 +265,9 @@ export function revertCancelledFile(marker: string): string {
  * neither scheduled nor fired); 9 = it already fired or is firing (the revert's own marker is present, or the
  * transient .service is active); 10 (REVERT_CANCEL_GONE_EXIT, watchdog only) = the watchdog is gone without having fired
  * and no cancel of ours ran (e.g. lost in a reboot); anything else = cancel failed.
+ * Watchdog: a pid is only signalled while its command line (/proc/<pid>/cmdline, else `ps -o args=`) names `marker` (the
+ * watchdog runs `<marker>.sh`): after a reboot or once the watchdog ended, the pid may belong to an unrelated process,
+ * which is then treated like a vanished watchdog and never killed.
  * A running restore is never stopped half-way (that could leave a partial ruleset); the caller
  * waits for it to finish instead (see awaitRevertSettled).
  */
@@ -296,19 +304,39 @@ export function revertCancelScript(token: string, marker: string): string {
   return [
     `pid=${token.slice(4)}`,
     `if [ -e ${m} ]; then exit 9; fi`,
-    'if ! kill -0 "$pid" 2>/dev/null; then',
-    // The watchdog is gone and the revert's marker is absent: it never fired. Cancelled by an earlier run of this
-    // script (marker written before the kill), or lost (reboot) - then nothing protects the host any more.
+    watchdogPidCheck(marker),
+    'if ! seg_ours; then',
+    // The watchdog is gone (or the pid now belongs to another process) and the revert's marker is absent: it never fired.
+    // Cancelled by an earlier run of this script (marker written before the kill), or lost (reboot) - then nothing
+    // protects the host any more.
     `  if [ -e ${cancelled} ]; then rm -f ${shq(revertScriptFile(marker))}; exit 0; fi`,
     `  exit ${REVERT_CANCEL_GONE_EXIT}`,
     'fi',
     `touch ${cancelled} || exit 1`,
     'kill "$pid" 2>/dev/null',
     'sleep 1',
-    'if kill -0 "$pid" 2>/dev/null; then exit 1; fi',
+    'if seg_ours; then exit 1; fi',
     `if [ -e ${m} ]; then exit 9; fi`,
     `rm -f ${shq(revertScriptFile(marker))}`,
     'exit 0'
+  ].join('\n');
+}
+
+/**
+ * Shell function `seg_ours` (needs $pid): true while process $pid is alive AND its command line contains `marker`.
+ * Same text as the nohup cancel in infra/ansible-runner/playbooks/apply-firewall.yml.
+ */
+export function watchdogPidCheck(marker: string): string {
+  const m = shq(marker);
+  return [
+    'seg_ours() {',
+    '  kill -0 "$pid" 2>/dev/null || return 1',
+    '  if [ -r "/proc/$pid/cmdline" ]; then',
+    `    tr '\\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- ${m}`,
+    '  else',
+    `    ps -o args= -p "$pid" 2>/dev/null | grep -qF -- ${m}`,
+    '  fi',
+    '}'
   ].join('\n');
 }
 
@@ -431,6 +459,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
 
   let stdout = '';
   let stderr = '';
+  let applyAttempted = false;
   const add = (r: ExecResult) => { stdout += r.stdout; stderr += r.stderr; };
   const fail = (exitCode: number, msg: string, extra: Partial<SshExecutionResult> = {}): SshExecutionResult => ({
     hostname: host.hostname,
@@ -438,6 +467,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     exitCode: exitCode || 1,
     stdout,
     stderr: stderr + `\n${msg}\n`,
+    applyAttempted,
     ...extra
   });
 
@@ -614,6 +644,8 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     // Bounded on the host as well, ending before the local SSH timeout: a timed-out apply must
     // not keep changing the firewall while the rollback below restores the backup.
     const localTimeoutMs = opts.timeoutMs ?? defaultTimeout();
+    // From here on a failure may leave the new policy on the host unless a rollback is confirmed.
+    applyAttempted = true;
     const applyResult = await sudo(remoteTimeoutWrap(applyScript, Math.min(localTimeoutMs / 1000 - 15, delay - 15)));
     add(applyResult);
 
@@ -748,7 +780,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
       stderr += `Warning: could not read back live ruleset: ${live.stdout.trim()} ${live.stderr.trim()}\n`;
     }
 
-    return { hostname: host.hostname, success: true, exitCode: 0, stdout, stderr, backupPath, liveRulesHash, persistence };
+    return { hostname: host.hostname, success: true, exitCode: 0, stdout, stderr, backupPath, liveRulesHash, persistence, applyAttempted };
   } catch (error: any) {
     return fail(1, `Exception: ${error.message}`);
   }

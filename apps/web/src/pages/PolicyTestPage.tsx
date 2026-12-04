@@ -384,6 +384,7 @@ export function PolicyTestPage() {
               if (rawLogData?.restoreSkipped) notes.push({ text: typeof rawLogData.restoreSkipped === 'string' ? rawLogData.restoreSkipped : 'Restore skipped: a deployment succeeded on the host after the test started, so its rules were kept.' });
               if (rawLogData?.truncated) notes.push({ text: 'The collected log was larger than the download limit: only its first part was analyzed.' });
               if (rawLogData?.flowsTruncated) notes.push({ text: 'Too many distinct flows: only the busiest ones were kept.' });
+              if (selectedSession.restricted) notes.push({ text: 'Captured traffic is only shown to operators, approvers and admins.' });
               if (rawLogData?.rulesChangedSinceTest) notes.push({ text: "The version's rules changed after this test started: the analysis compares the traffic with the current rules." });
               if (notes.length === 0) return null;
               return (

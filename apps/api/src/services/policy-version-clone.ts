@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 
-import { RULE_ORDER_SQL, lockPolicySetNextVersionNumber } from '../lib/policy-editors.js';
+import { RULE_ORDER_SQL, inheritVersionEditors, lockPolicySetNextVersionNumber } from '../lib/policy-editors.js';
+import { normalizeReferenceValue } from '../lib/rule-validation.js';
 
 /**
  * Helpers for creating a new policy version that builds on an existing one instead of
@@ -14,6 +15,8 @@ export type BaseVersion = {
   interface_scope_type: string;
   interface_scope_roles: string[] | null;
   interface_scope_names: string[] | null;
+  /** Set for versions read from the database; decides whether the base's authors are inherited (isReviewedVersion). */
+  approved_by?: string | null;
 };
 
 /**
@@ -31,7 +34,7 @@ export async function lockPolicySetAndGetBase(
   if (nextVersionNumber === null) return null;
 
   const { rows: baseRows } = await client.query(
-    `SELECT id, version_number, status, interface_scope_type, interface_scope_roles, interface_scope_names
+    `SELECT id, version_number, status, approved_by, interface_scope_type, interface_scope_roles, interface_scope_names
        FROM policy_versions
       WHERE policy_set_id = $1
       ORDER BY (status IN ('DEPLOYED', 'APPROVED')) DESC, version_number DESC
@@ -39,7 +42,19 @@ export async function lockPolicySetAndGetBase(
     [policySetId]
   );
 
-  return { base: (baseRows[0] as BaseVersion) ?? null, nextVersionNumber };
+  let base = (baseRows[0] as BaseVersion) ?? null;
+  if (base) {
+    // Lock the base against rule edits and status changes until the caller's transaction ends (rule writers take
+    // FOR UPDATE on the version row), so the rules the caller copies and the authors it inherits belong together.
+    const { rows: lockedRows } = await client.query(
+      `SELECT id, version_number, status, approved_by, interface_scope_type, interface_scope_roles, interface_scope_names
+         FROM policy_versions WHERE id = $1 FOR SHARE`,
+      [base.id]
+    );
+    base = (lockedRows[0] as BaseVersion) ?? null;
+  }
+
+  return { base, nextVersionNumber };
 }
 
 /** Load every rule (all columns) of a version in rule order (order_index, then id). */
@@ -87,7 +102,7 @@ export async function insertRule(
       rule.protocol,
       rule.ports ?? null,
       rule.source_type,
-      rule.source_value,
+      normalizeReferenceValue(rule.source_type, rule.source_value),
       rule.log_mode ?? 'NONE',
       rule.comment ?? null,
       rule.use_policy_interface_scope ?? true,
@@ -95,12 +110,16 @@ export async function insertRule(
       rule.interface_scope_roles ?? null,
       rule.interface_scope_names ?? null,
       rule.direction === 'FORWARD' ? rule.destination_type ?? null : null,
-      rule.direction === 'FORWARD' ? rule.destination_value ?? null : null,
+      rule.direction === 'FORWARD' ? normalizeReferenceValue(rule.destination_type, rule.destination_value ?? null) : null,
     ]
   );
 }
 
-/** Create a DRAFT version that inherits the interface scope of `base` (or ALL_INTERFACES). */
+/**
+ * Create a DRAFT version that inherits the interface scope of `base` (or ALL_INTERFACES). With `carriesBaseRules`
+ * (the caller copies the base's rules into it) the authors of a never-approved base become editors of the new
+ * version (inheritVersionEditors). lockPolicySetAndGetBase already holds the base row against rule edits.
+ */
 export async function createDraftVersion(
   client: PoolClient,
   params: {
@@ -109,6 +128,7 @@ export async function createDraftVersion(
     base: BaseVersion | null;
     changeSummary: string;
     createdBy: string | null;
+    carriesBaseRules?: boolean;
   }
 ): Promise<string> {
   const { rows } = await client.query(
@@ -126,5 +146,6 @@ export async function createDraftVersion(
       params.base?.interface_scope_names ?? null,
     ]
   );
+  if (params.carriesBaseRules && params.base?.id) await inheritVersionEditors(client, params.base.id, rows[0].id);
   return rows[0].id;
 }

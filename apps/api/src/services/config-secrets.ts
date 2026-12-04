@@ -43,13 +43,34 @@ export function parseConfigValue(raw: unknown): Record<string, any> {
 // ---- Masking (display copies) --------------------------------------------------------------
 
 const CHANNEL_URL_KEYS = ['url', 'webhookUrl'] as const;
+/** Integration keys that may hold a URL (a bare SIEM `host` is not a URL and stays as it is). */
+const INTEGRATION_URL_KEYS = ['url', 'webhookUrl', 'baseUrl', 'endpoint', 'apiUrl'] as const;
+const URL_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
-/** Display copy of an integration config: sensitive keys masked. */
-export function maskIntegrationConfig(config: unknown): Record<string, any> {
-  return maskConfigSecrets(parseConfigValue(config));
+/** URL-valued keys: shown as scheme://host[:port]/•••• only (maskUrlSecrets). */
+function maskUrlKeys(c: Record<string, any>, keys: readonly string[]): Record<string, any> {
+  for (const k of keys) {
+    if (typeof c[k] === 'string' && URL_RE.test(c[k].trim())) c[k] = maskUrlSecrets(c[k]);
+  }
+  return c;
 }
 
-/** Display copy of a channel config: authHeader/tokens, secrets in webhook URLs and custom header values masked. */
+/** A URL sent back in its masked display form keeps the stored URL. */
+function keepMaskedUrls(merged: Record<string, any>, existing: Record<string, any>, incoming: Record<string, any>, keys: readonly string[]) {
+  for (const k of keys) {
+    if (typeof incoming[k] === 'string' && typeof existing[k] === 'string' && incoming[k] !== existing[k]
+        && incoming[k] === maskUrlSecrets(existing[k])) {
+      merged[k] = existing[k];
+    }
+  }
+}
+
+/** Display copy of an integration config: sensitive keys and everything after the authority of URL keys masked. */
+export function maskIntegrationConfig(config: unknown): Record<string, any> {
+  return maskUrlKeys(maskConfigSecrets(parseConfigValue(config)), INTEGRATION_URL_KEYS);
+}
+
+/** Display copy of a channel config: authHeader/tokens, webhook URLs (all but scheme, host, port) and custom header values masked. */
 export function maskChannelConfig(config: unknown): Record<string, any> {
   const c = maskConfigSecrets(parseConfigValue(config));
   for (const k of CHANNEL_URL_KEYS) {
@@ -74,12 +95,7 @@ export function maskConfigFor(kind: ConfigKind, config: unknown): Record<string,
  */
 export function mergeChannelConfig(existing: Record<string, any>, incoming: Record<string, any>): Record<string, any> {
   const merged = mergeConfigSecrets(existing, incoming) as Record<string, any>;
-  for (const k of CHANNEL_URL_KEYS) {
-    if (typeof incoming[k] === 'string' && typeof existing[k] === 'string' && incoming[k] !== existing[k]
-        && incoming[k] === maskUrlSecrets(existing[k])) {
-      merged[k] = existing[k];
-    }
-  }
+  keepMaskedUrls(merged, existing, incoming, CHANNEL_URL_KEYS);
   if (incoming.customHeaders && typeof incoming.customHeaders === 'object') {
     const prev = existing.customHeaders && typeof existing.customHeaders === 'object' ? existing.customHeaders : {};
     merged.customHeaders = Object.fromEntries(
@@ -94,7 +110,9 @@ export function mergeChannelConfig(existing: Record<string, any>, incoming: Reco
 }
 
 export function mergeIntegrationConfig(existing: Record<string, any>, incoming: Record<string, any>): Record<string, any> {
-  return mergeConfigSecrets(existing, incoming) as Record<string, any>;
+  const merged = mergeConfigSecrets(existing, incoming) as Record<string, any>;
+  keepMaskedUrls(merged, existing, incoming, INTEGRATION_URL_KEYS);
+  return merged;
 }
 
 // ---- Encrypted storage ---------------------------------------------------------------------
@@ -143,8 +161,8 @@ export async function deleteConfigSecret(secretId: string | null | undefined): P
  * migration 031 (rows with config_secret_id IS NULL and a non-empty config) and replace the
  * plain column with the masked copy. Safe with several API replicas (row lock + SKIP LOCKED).
  */
-export async function migratePlaintextConfigs(): Promise<{ integrations: number; channels: number }> {
-  const result = { integrations: 0, channels: 0 };
+export async function migratePlaintextConfigs(): Promise<{ integrations: number; channels: number; remasked: number }> {
+  const result = { integrations: 0, channels: 0, remasked: 0 };
   for (const kind of ['integration', 'notification_channel'] as ConfigKind[]) {
     const table = TABLE[kind];
     for (;;) {
@@ -179,6 +197,17 @@ export async function migratePlaintextConfigs(): Promise<{ integrations: number;
         else result.channels++;
       }
     }
+    // Display copies written by older versions may still show secrets that their masking missed (a webhook token
+    // in an ordinary path segment or query parameter): rewrite them with the current masking. Idempotent.
+    const { rows: shown } = await pool.query(`SELECT id, config FROM ${table} WHERE config_secret_id IS NOT NULL`);
+    for (const row of shown) {
+      const current = parseConfigValue(row.config);
+      const remasked = maskConfigFor(kind, current);
+      if (JSON.stringify(remasked) !== JSON.stringify(current)) {
+        await pool.query(`UPDATE ${table} SET config = $2::jsonb WHERE id = $1 AND config_secret_id IS NOT NULL`, [row.id, JSON.stringify(remasked)]);
+        result.remasked++;
+      }
+    }
   }
   return result;
 }
@@ -190,32 +219,79 @@ const DESTINATION_KEYS: Record<ConfigKind, readonly string[]> = {
   integration: ['host', 'url', 'webhookUrl', 'baseUrl', 'endpoint', 'apiUrl'],
 };
 
-function destinationHostOf(value: unknown): string | null {
+const DEFAULT_PORTS: Record<string, string> = { 'http:': '80', 'https:': '443' };
+
+/**
+ * Where a destination value sends data. `display`: scheme://host:port (or host[:port] for a bare host such as the
+ * SIEM `host` with its separate `port` field), safe for audit events and messages. `key`: what is compared to decide
+ * whether the destination changed: for a URL also the path (another path on the same server can be another
+ * receiver), never the query (it may carry the very secrets that are being protected).
+ */
+function destinationOf(value: unknown, port: unknown): { display: string; key: string } | null {
   if (typeof value !== 'string' || !value.trim()) return null;
   const v = value.trim();
-  try {
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) return new URL(v).hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
-  } catch {
-    return v.toLowerCase();
+  if (URL_RE.test(v)) {
+    try {
+      const u = new URL(v);
+      const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+      const effectivePort = u.port || DEFAULT_PORTS[u.protocol] || '';
+      const authority = `${u.protocol}//${host.includes(':') ? `[${host}]` : host}${effectivePort ? `:${effectivePort}` : ''}`;
+      return { display: authority, key: `${authority}${u.pathname.replace(/\/+$/, '') || ''}` };
+    } catch {
+      return { display: '(invalid URL)', key: v.toLowerCase() };
+    }
   }
-  return v.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  const host = v.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  const p = port === undefined || port === null || port === '' ? '' : `:${String(port).trim()}`;
+  return { display: `${host}${p}`, key: `${host}${p}` };
 }
 
-/** The destination hosts of a config ("url=hooks.example.com"), or null when it has none. */
-export function configDestination(kind: ConfigKind, config: Record<string, any> | null | undefined): string | null {
-  const parts: string[] = [];
+function destinationParts(kind: ConfigKind, config: Record<string, any> | null | undefined): { display: string; key: string } | null {
+  const display: string[] = [];
+  const key: string[] = [];
   for (const k of DESTINATION_KEYS[kind]) {
-    const h = destinationHostOf(config?.[k]);
-    if (h) parts.push(`${k}=${h}`);
+    // The separate port field belongs to the bare host (SIEM); URLs carry their own.
+    const d = destinationOf(config?.[k], k === 'host' ? config?.port : undefined);
+    if (d) {
+      display.push(`${k}=${d.display}`);
+      key.push(`${k}=${d.key}`);
+    }
   }
-  return parts.length ? parts.join(' ') : null;
+  return display.length ? { display: display.join(' '), key: key.join(' ') } : null;
+}
+
+/** The destinations of a config ("url=https://hooks.example.com:443"), or null when it has none. Never a path or query. */
+export function configDestination(kind: ConfigKind, config: Record<string, any> | null | undefined): string | null {
+  return destinationParts(kind, config)?.display ?? null;
 }
 
 /**
- * When an update sends a config to a different destination host, secrets that the update did not re-enter
- * (omitted or sent back masked) must not follow it: an admin who only sees masked values could otherwise point
- * the channel at a server of their choice and receive the stored Authorization header or API key.
- * Returns the secret keys that would be kept for the new destination (empty: fine) and the old/new destination.
+ * Sensitive values (dotted paths) of `merged` that are the stored ones and were not re-entered in `incoming`:
+ * omitted or sent back masked, at any depth.
+ */
+function keptSensitivePaths(existing: unknown, incoming: unknown, merged: unknown, prefix: string, out: string[]) {
+  if (!merged || typeof merged !== 'object') return;
+  const ex = (existing && typeof existing === 'object' ? existing : {}) as Record<string, any>;
+  const inc = (incoming && typeof incoming === 'object' ? incoming : null) as Record<string, any> | null;
+  for (const [k, v] of Object.entries(merged as Record<string, any>)) {
+    if (prefix === '' && k === 'customHeaders') continue; // header values are checked below (their names need not look secret)
+    const path = prefix ? `${prefix}.${k}` : k;
+    if (isSensitiveKey(k) && (typeof v === 'string' || typeof v === 'number') && v !== '') {
+      const reEntered = inc !== null && k in inc && !isMaskedValue(inc[k]);
+      if (!reEntered && ex[k] === v) out.push(path);
+    } else if (v && typeof v === 'object') {
+      keptSensitivePaths(ex[k], inc ? inc[k] : undefined, v, path, out);
+    }
+  }
+}
+
+/**
+ * When an update sends a config to a different destination (scheme, host, effective port, or the path of a URL),
+ * secrets that the update did not re-enter (omitted or sent back masked, also in nested objects) must not follow
+ * it: an admin who only sees masked values could otherwise point the channel at a server of their choice and
+ * receive the stored Authorization header or API key.
+ * Returns the secret keys that would be kept for the new destination (empty: fine) and the old/new destination
+ * (display form, without path or query).
  */
 export function secretsKeptForNewDestination(
   kind: ConfigKind,
@@ -223,16 +299,14 @@ export function secretsKeptForNewDestination(
   incoming: Record<string, any>,
   merged: Record<string, any>
 ): { from: string | null; to: string | null; changed: boolean; keptSecrets: string[] } {
-  const from = configDestination(kind, existing);
-  const to = configDestination(kind, merged);
-  const changed = from !== null && from !== to;
+  const before = destinationParts(kind, existing);
+  const after = destinationParts(kind, merged);
+  const from = before?.display ?? null;
+  const to = after?.display ?? null;
+  const changed = before !== null && before.key !== (after?.key ?? null);
   const keptSecrets: string[] = [];
   if (!changed) return { from, to, changed, keptSecrets };
-  for (const [k, v] of Object.entries(merged)) {
-    if (!isSensitiveKey(k) || v === undefined || v === null || v === '') continue;
-    const reEntered = k in incoming && !isMaskedValue(incoming[k]);
-    if (!reEntered && existing[k] === v) keptSecrets.push(k);
-  }
+  keptSensitivePaths(existing, incoming, merged, '', keptSecrets);
   const prevHeaders = existing.customHeaders && typeof existing.customHeaders === 'object' ? existing.customHeaders : {};
   const inHeaders = incoming.customHeaders && typeof incoming.customHeaders === 'object' ? incoming.customHeaders : null;
   const mergedHeaders = merged.customHeaders && typeof merged.customHeaders === 'object' ? merged.customHeaders : {};

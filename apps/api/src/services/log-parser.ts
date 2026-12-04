@@ -91,15 +91,29 @@ export function parseLogTimestamp(ts: string, now: Date = new Date()): number | 
   return null;
 }
 
+/** Longest log line that is parsed; the rest of a longer line is ignored (a kernel netfilter line is far shorter). */
+export const MAX_LOG_LINE_LENGTH = 4096;
+/** Lines parseFirewallLogs reads at most. */
+const MAX_PARSE_LINES = 50_000;
+
 /**
  * Parse firewall log text into entries. For small inputs only (a few hundred lines read from a host); session logs go
  * through aggregateFirewallLogFile, which never holds the whole file or every entry in memory.
  */
-export function parseFirewallLogs(logContent: string): ParsedLogEntry[] {
-  const lines = logContent.split('\n').filter(line => line.trim().length > 0);
+export function parseFirewallLogs(logContent: string, maxLines = MAX_PARSE_LINES): ParsedLogEntry[] {
   const entries: ParsedLogEntry[] = [];
 
-  for (const line of lines) {
+  // Lines are taken one by one (never a split of the whole text) and at most `maxLines` of them are read: the text
+  // comes from a managed host, which decides how much it prints.
+  let seen = 0;
+  for (let start = 0; start < logContent.length && seen < maxLines; ) {
+    const nl = logContent.indexOf('\n', start);
+    const end = nl < 0 ? logContent.length : nl;
+    // An over-long line is cut here already, so no step below ever works on more than MAX_LOG_LINE_LENGTH characters.
+    const line = logContent.slice(start, Math.min(end, start + MAX_LOG_LINE_LENGTH));
+    start = end + 1;
+    if (line.trim().length === 0) continue;
+    seen++;
     try {
       const entry = parseLogLine(line);
       if (entry) {
@@ -117,15 +131,76 @@ export function parseFirewallLogs(logContent: string): ParsedLogEntry[] {
 const IPV4 = String.raw`\d{1,3}(?:\.\d{1,3}){3}`;
 const IPV6 = String.raw`[0-9a-fA-F:]*:[0-9a-fA-F:.]+`;
 
-function lastMatch(text: string, re: RegExp): RegExpExecArray | null {
-  const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
-  let m: RegExpExecArray | null;
-  let last: RegExpExecArray | null = null;
-  while ((m = g.exec(text)) !== null) {
-    last = m;
-    if (m[0].length === 0) g.lastIndex++;
+const isSpace = (c: number) => c === 32 || (c >= 9 && c <= 13) || c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+const isWord = (c: number) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+
+/**
+ * The last `IN=<if> OUT=<if>` pair of a line: what a global /\bIN=(\S*)\s+OUT=(\S*)/ finds last, as a single pass
+ * over the text. The regex backtracks over every run of non-space characters for every "IN=" in it (quadratic on a
+ * crafted line); here a run that did not match is skipped as a whole, because every other "IN=" inside it ends at the
+ * same place and fails the same way.
+ */
+export function lastInterfacePair(text: string): { index: number; inIf: string; outIf: string } | null {
+  let last: { index: number; inIf: string; outIf: string } | null = null;
+  const n = text.length;
+  let pos = 0;
+  for (;;) {
+    const idx = text.indexOf('IN=', pos);
+    if (idx < 0) break;
+    if (idx > 0 && isWord(text.charCodeAt(idx - 1))) { pos = idx + 1; continue; } // \b
+    let e = idx + 3;
+    while (e < n && !isSpace(text.charCodeAt(e))) e++;
+    let w = e;
+    while (w < n && isSpace(text.charCodeAt(w))) w++;
+    if (w === e || !text.startsWith('OUT=', w)) { pos = Math.max(e, idx + 1); continue; }
+    let f = w + 4;
+    while (f < n && !isSpace(text.charCodeAt(f))) f++;
+    last = { index: idx, inIf: text.slice(idx + 3, e), outIf: text.slice(w + 4, f) };
+    pos = f;
   }
   return last;
+}
+
+/**
+ * Action and rule label of a log prefix, as /^(?:FW-AUDIT|SEGMENTRA):\s*(ALLOW|ACCEPT|DENY|DROP)\b:?\s*(.*?):\s*(?=IN=|$)/
+ * reads them, without the lazy group (it re-scans the rest of the line for every colon: quadratic on a crafted line).
+ * The label ends at the first colon that is followed, after optional spaces, by "IN=" or the end of the line.
+ */
+export function parseLogPrefix(afterPrefix: string): { action: string; label: string } | null {
+  const head = /^(?:FW-AUDIT|SEGMENTRA):\s*(ALLOW|ACCEPT|DENY|DROP)\b/.exec(afterPrefix);
+  if (!head) return null;
+  const n = afterPrefix.length;
+  const from = head[0].length;
+  const colonFirst = afterPrefix.charCodeAt(from) === 58;
+  const endsLabel = (i: number) => {
+    let j = i + 1;
+    while (j < n && isSpace(afterPrefix.charCodeAt(j))) j++;
+    return j === n || afterPrefix.startsWith('IN=', j);
+  };
+  // The label (the lazy group) cannot cross a line terminator ("." does not match one); the spaces before it may.
+  let s = colonFirst ? from + 1 : from;
+  while (s < n && isSpace(afterPrefix.charCodeAt(s))) s++;
+  const term = afterPrefix.slice(s).search(/[\n\r\u2028\u2029]/);
+  const stop = term < 0 ? n : s + term;
+  // The optional colon after the action belongs to the prefix when a later colon can end the label.
+  for (let i = afterPrefix.indexOf(':', colonFirst ? from + 1 : from); i >= 0 && i < stop; i = afterPrefix.indexOf(':', i + 1)) {
+    if (endsLabel(i)) return { action: head[1], label: afterPrefix.slice(colonFirst ? from + 1 : from, i) };
+  }
+  if (colonFirst && endsLabel(from)) return { action: head[1], label: '' };
+  return null;
+}
+
+/** text.replace(/\[[^\]]*\]/g, ' ') in one pass (the regex rescans to the end of the line for every unclosed "["). */
+export function stripBracketed(text: string): string {
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    const open = text.indexOf('[', pos);
+    const close = open < 0 ? -1 : text.indexOf(']', open + 1);
+    if (close < 0) return out + text.slice(pos);
+    out += text.slice(pos, open) + ' ';
+    pos = close + 1;
+  }
 }
 
 /**
@@ -152,7 +227,9 @@ export function isKernelLogPreamble(pre: string): boolean {
   return /^(?:\S+ )?kernel:$/.test(rest);
 }
 
-function parseLogLine(line: string): ParsedLogEntry | null {
+function parseLogLine(rawLine: string): ParsedLogEntry | null {
+  // Never more than MAX_LOG_LINE_LENGTH characters of a line, whoever the caller is (the text comes from a host).
+  const line = rawLine.length > MAX_LOG_LINE_LENGTH ? rawLine.slice(0, MAX_LOG_LINE_LENGTH) : rawLine;
   // FW-AUDIT: log-only sessions. SEGMENTRA: enforced rules with logging on.
   const prefixIdx = line.search(/FW-AUDIT|SEGMENTRA:/);
   if (prefixIdx < 0) return null;
@@ -168,23 +245,23 @@ function parseLogLine(line: string): ParsedLogEntry | null {
   const logPrefix: ParsedLogEntry['logPrefix'] = afterPrefix.startsWith('FW-AUDIT') ? 'FW-AUDIT' : 'SEGMENTRA';
   let action = 'ALLOW';
   let ruleLabel: string | undefined;
-  const prefixMatch = afterPrefix.match(/^(?:FW-AUDIT|SEGMENTRA):\s*(ALLOW|ACCEPT|DENY|DROP)\b:?\s*(.*?):\s*(?=IN=|$)/);
+  const prefixMatch = parseLogPrefix(afterPrefix);
   if (prefixMatch) {
-    action = prefixMatch[1] === 'DENY' || prefixMatch[1] === 'DROP' ? 'DENY' : 'ALLOW';
-    ruleLabel = prefixMatch[2]?.trim() || undefined;
+    action = prefixMatch.action === 'DENY' || prefixMatch.action === 'DROP' ? 'DENY' : 'ALLOW';
+    ruleLabel = prefixMatch.label.trim() || undefined;
   } else if (/^(?:FW-AUDIT|SEGMENTRA):\s*(DENY|DROP)\b/.test(afterPrefix)) {
     action = 'DENY';
   }
 
   // Kernel fields follow the prefix; take the LAST IN=/OUT= pair so a rule comment can't spoof it.
-  const ifaceMatch = lastMatch(afterPrefix, /\bIN=(\S*)\s+OUT=(\S*)/);
+  const ifaceMatch = lastInterfacePair(afterPrefix);
   if (!ifaceMatch) return null; // not the kernel's field layout
-  const inIf = ifaceMatch[1];
-  const outIf = ifaceMatch[2];
+  const inIf = ifaceMatch.inIf;
+  const outIf = ifaceMatch.outIf;
   // ICMP error messages quote the offending packet's header in brackets
   // ("... PROTO=ICMP TYPE=3 CODE=3 [SRC=... PROTO=UDP SPT=53 DPT=40000 ...]"): those fields describe the
   // inner packet, not this one, so they are removed before any field is extracted.
-  const kernel = afterPrefix.slice(ifaceMatch.index).replace(/\[[^\]]*\]/g, ' ');
+  const kernel = stripBracketed(afterPrefix.slice(ifaceMatch.index));
 
   let direction: FlowDirection;
   if (inIf && !outIf) direction = 'IN';
@@ -340,7 +417,7 @@ export const SESSION_LOG_LIMITS = {
   /** Raw lines kept as a sample, each cut to maxLineLength. */
   maxSampleLines: 50,
   /** Longer lines are cut (a kernel netfilter line is far shorter). */
-  maxLineLength: 4096,
+  maxLineLength: MAX_LOG_LINE_LENGTH,
 };
 
 export type SessionLogLimits = typeof SESSION_LOG_LIMITS;

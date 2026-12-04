@@ -488,10 +488,23 @@ elif [ "$MODE" = "production" ]; then
         echo "  Keep the data:  put the earlier install's .env in this folder, then run this again."
         echo "  Start over:     docker compose down -v     (DELETES all Segmentra data in that database)"
         ;;
+      *"refusing to start with an account that has a published password"*)
+        echo "An admin of this database still uses the development password admin123 and SEGMENTRA_ADMIN_PASSWORD"
+        echo "  in .env cannot replace it (see the message above). Set SEGMENTRA_ADMIN_PASSWORD (at least 12 characters)"
+        echo "  in .env, then run this again."
+        ;;
     esac
     exit 1
   fi
   echo "  API ready"
+  # The entrypoint's account check (packages/db/scripts/check-production-accounts.js) replaces an admin password that
+  # is still the development default with SEGMENTRA_ADMIN_PASSWORD and disables demo users; tell the operator.
+  ADMIN_ROTATED=0
+  if [ "$DB_EXISTS" = "1" ]; then
+    ACCOUNT_LOGS="$(docker compose logs --tail 400 segmentra-app 2>&1 || true)"
+    case "$ACCOUNT_LOGS" in *"The password was replaced with SEGMENTRA_ADMIN_PASSWORD"*) ADMIN_ROTATED=1 ;; esac
+    case "$ACCOUNT_LOGS" in *"SECURITY: disabled "*" demo user(s)"*) echo "  Demo users with the published demo password were disabled (see: docker compose logs segmentra-app)." ;; esac
+  fi
 
   echo "[6/6] Done."
   echo
@@ -513,6 +526,9 @@ elif [ "$MODE" = "production" ]; then
   echo "   Username: admin"
   if [ -n "$NEW_ADMIN_PASSWORD" ]; then
     echo "   Password: $NEW_ADMIN_PASSWORD   (stored in .env as SEGMENTRA_ADMIN_PASSWORD - change it after first login)"
+  elif [ "$ADMIN_ROTATED" = "1" ]; then
+    echo "   Password: $(env_value SEGMENTRA_ADMIN_PASSWORD "")   (SEGMENTRA_ADMIN_PASSWORD from .env; it replaced the development"
+    echo "             password admin123 - change it after first login)"
   elif [ "$DB_EXISTS" = "1" ]; then
     echo "   Password: unchanged, this database already existed"
   else
@@ -527,6 +543,12 @@ elif [ "$MODE" = "production" ]; then
     echo " Ansible executor. If you only use the SSH executor, use ./install.sh --production --hardened."
   fi
   echo " Back up .env: losing SEGMENTRA_KEK_B64 makes stored SSH/LDAP secrets unrecoverable."
+  case "$(env_value POSTGRES_PASSWORD "$(env_value DB_PASSWORD segmentra)")" in
+    segmentra|"")
+      echo " WARNING: the database still uses the development password \"segmentra\". Change it, see"
+      echo " \"Changing the database password\" in docs/installation.md."
+      ;;
+  esac
   echo
   echo " Manage services:"
   echo "   ./run.sh --start --production"

@@ -4,7 +4,7 @@ import { restoreAuditSession, type AuditLogSource, type AuditSshHost } from '@se
 
 import { pool } from '../db/pool.js';
 import {
-  cleanupSessionArtifacts, collectSessionLog, restoreBackoffMinutes, shouldNotifyRestoreFailure, systemAudit
+  cleanupSessionArtifacts, collectSessionLog, restoreBackoffMinutes, shouldNotifyRestoreFailure, systemAudit, withSessionBackend
 } from '../services/audit-scheduler.js';
 import { ACTIVE_TEST_SESSION_STATUSES, acquireHostLock, deploymentSucceededSince, tryAcquireHostLock, type HostLockRelease } from '../services/host-lock.js';
 import { sendNotification } from '../services/notifications.js';
@@ -13,13 +13,16 @@ import { getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential 
 /** Statuses of a policy test session that still own the host's firewall (defined with the learning ones in host-lock.ts). */
 export { ACTIVE_TEST_SESSION_STATUSES };
 
+/** Throws when the host has no management address (String(null) would make "null" the SSH target). */
 export function buildAuditHost(
   host: { hostname: string; mgmt_ip: unknown; ssh_port?: number | null; firewall_backend?: string | null },
   cred: MaterializedSshCredential
 ): AuditSshHost {
+  const ip = host.mgmt_ip ? String(host.mgmt_ip).trim().split('/')[0] : '';
+  if (!ip) throw new Error(`host ${host.hostname} has no management IP`);
   return {
     hostname: host.hostname,
-    ip: String(host.mgmt_ip),
+    ip,
     port: host.ssh_port || 22,
     ...sshAuthFields(cred),
     backend: firewallBackend(host.firewall_backend)
@@ -157,7 +160,8 @@ export async function restoreAndCollectSession(
 async function restoreLocked(session: any, expect: string[], onCred: (c: MaterializedSshCredential) => void): Promise<RestoreAndCollectResult> {
   const cred = await getSshCredentialForHost(session.host_id);
   onCred(cred);
-  const auditHost = buildAuditHost(session, cred);
+  // Restored with the backend the test started with (its backup's), even if the host's backend changed meanwhile.
+  const auditHost = buildAuditHost(withSessionBackend(session), cred);
 
   // A deployment that succeeded after the test started already replaced the test rules; the backup is older
   // than it, so restoring would silently undo that deployment.
@@ -173,6 +177,11 @@ async function restoreLocked(session: any, expect: string[], onCred: (c: Materia
 
   // The host's rules are restored (or a deployment replaced them). From here on the session is closed whatever
   // happens to the logs: a log problem is a warning, never a reason to stay RUNNING and restore again (G-01).
+  const startFailed = Boolean(session.raw_log_data?.start_failed);
+  // The log is collected BEFORE a skipped restore's cleanup, which deletes the log file from the host.
+  const collected = !startFailed && session.log_file_path
+    ? await collectSessionLog(auditHost, session.log_file_path, `policy-test-${session.id}`)
+    : null;
   const cleanupWarning = replacedByDeployment ? await cleanupSessionArtifacts(auditHost, session) : null;
   const restoreInfo = session.raw_log_data?.restore?.attempts
     ? { restore: { attempts: Number(session.raw_log_data.restore.attempts) + 1, succeededAt: new Date().toISOString() } }
@@ -181,7 +190,6 @@ async function restoreLocked(session: any, expect: string[], onCred: (c: Materia
     ? { restoreSkipped: 'Restore skipped: a deployment succeeded on this host after the test started and replaced the test rules; the original rules were not restored over it.' }
     : {};
 
-  const startFailed = Boolean(session.raw_log_data?.start_failed);
   if (startFailed) {
     // The test never started successfully; rules are now restored, so close it out as FAILED.
     await pool.query(
@@ -194,9 +202,6 @@ async function restoreLocked(session: any, expect: string[], onCred: (c: Materia
     return { ok: true, entryCount: 0, flowCount: 0, startFailed: true, restoreSkipped: replacedByDeployment };
   }
 
-  const collected = session.log_file_path
-    ? await collectSessionLog(auditHost, session.log_file_path, `policy-test-${session.id}`)
-    : null;
   const warnings = [collected?.warning, cleanupWarning].filter((w): w is string => !!w);
   const logData = {
     ...(collected?.log ?? { entries: [], entryCount: 0, flows: [], flowCount: 0 }),

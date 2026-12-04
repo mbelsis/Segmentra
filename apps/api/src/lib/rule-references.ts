@@ -13,10 +13,11 @@ export async function countRuleReferences(type: RuleReferenceType, id: string): 
     `SELECT
        (SELECT COUNT(*)::int FROM policy_rules pr JOIN policy_versions pv ON pv.id = pr.policy_version_id
          WHERE pv.status NOT IN ('ARCHIVED', 'REJECTED')
-           AND ((pr.source_type = $1 AND pr.source_value = $2) OR (pr.destination_type = $1 AND pr.destination_value = $2))) AS policy_rules,
+           AND ((pr.source_type = $1 AND lower(btrim(pr.source_value)) = $2) OR (pr.destination_type = $1 AND lower(btrim(pr.destination_value)) = $2))) AS policy_rules,
        (SELECT COUNT(*)::int FROM policy_template_rules tr
-         WHERE (tr.source_type = $1 AND tr.source_value = $2) OR (tr.destination_type = $1 AND tr.destination_value = $2)) AS template_rules`,
-    [type, id]
+         WHERE (tr.source_type = $1 AND lower(btrim(tr.source_value)) = $2) OR (tr.destination_type = $1 AND lower(btrim(tr.destination_value)) = $2)) AS template_rules`,
+    // Lower case on both sides: the columns are text, while every other query casts the id to uuid (any case).
+    [type, String(id).trim().toLowerCase()]
   );
   const policyRules = rows[0]?.policy_rules ?? 0;
   const templateRules = rows[0]?.template_rules ?? 0;

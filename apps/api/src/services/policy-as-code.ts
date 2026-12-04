@@ -489,9 +489,13 @@ async function writeScope(client: PoolClient, setId: string, scope: NormalizedSc
   for (const h of scope.hostIds) await client.query(`INSERT INTO policy_set_hosts (policy_set_id, host_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [setId, h]);
 }
 
+/** Statuses of a version an imported document may match (action unchanged): never ARCHIVED or REJECTED. */
+export const MATCHABLE_VERSION_STATUSES = ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'DEPLOYED'];
+
 /**
  * Apply a normalised policy inside the caller's transaction. Creates the policy set when it does not exist,
- * otherwise adds a DRAFT version unless the base version or an existing DRAFT already has the same content.
+ * otherwise adds a DRAFT version unless the base version (if not ARCHIVED / REJECTED) or an existing DRAFT /
+ * PENDING_APPROVAL version already has the same content.
  */
 export async function applyPolicy(
   client: PoolClient,
@@ -583,11 +587,14 @@ export async function applyPolicy(
     rules.length === policy.rules.length && rules.map(ruleKey).join('|') === policy.rules.map(ruleKey).join('|') && versionScopeKey(v) === desiredScopeKey;
 
   const diff = diffRules(baseRules, policy.rules, refs);
-  if (base && sameContent(baseRules, base)) return matched(base);
-  // Re-running the same document before the draft is approved must not create another draft.
+  // Only a live version counts as "already there": the base can be ARCHIVED or REJECTED (no approved version, the
+  // latest one of any status), and a document equal to a retired version still needs a new draft.
+  if (base && MATCHABLE_VERSION_STATUSES.includes(base.status) && sameContent(baseRules, base)) return matched(base);
+  // Re-running the same document before the draft is approved must not create another draft (nor one equal to a
+  // version that is waiting for approval).
   const drafts = (await client.query(
     `SELECT id, version_number, status, interface_scope_type, interface_scope_roles, interface_scope_names FROM policy_versions
-      WHERE policy_set_id = $1 AND status = 'DRAFT' ORDER BY version_number DESC`, [set.id]
+      WHERE policy_set_id = $1 AND status IN ('DRAFT', 'PENDING_APPROVAL') ORDER BY version_number DESC`, [set.id]
   )).rows;
   for (const d of drafts) {
     if (sameContent(await loadVersionRules(client, d.id), d)) return matched(d);

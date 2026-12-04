@@ -49,6 +49,23 @@ def atomic(path, text):
 def fw(*args, permanent=False, optional=False):
     return run('firewall-cmd', *(['--permanent'] if permanent else []), *args, optional=optional)
 
+def split_lines(text, keepends=False):
+    # Only "\n" ends a line for iptables-restore, ufw and firewall-cmd. str.splitlines() also splits on \x0b, \x0c,
+    # \x1c-\x1e, \x85, U+2028 and U+2029, which would turn part of a rule's comment into a line of its own.
+    parts = text.split('\n')
+    if keepends:
+        return [part + '\n' for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    return parts[:-1] if parts[-1] == '' else parts
+
+def check_owned_line(line):
+    # One compiled rule is one line of printable text with balanced quotes; anything else is refused before a file is written.
+    if re.search('[\x00-\x1f\x7f-\x9f\u2028\u2029]', line):
+        raise RuntimeError('Invalid UFW compiled fragment: control character or line separator in a Segmentra rule')
+    try:
+        shlex.split(line)
+    except ValueError:
+        raise RuntimeError('Invalid UFW compiled fragment: unbalanced quotes in a Segmentra rule')
+
 def block(text):
     if text.count(BEGIN) != text.count(END) or text.count(BEGIN) > 1:
         raise RuntimeError('Malformed or duplicate Segmentra UFW block')
@@ -62,7 +79,7 @@ def replace_block(text, replacement):
         text = text.replace(old, '', 1)
     if not replacement:
         return text
-    lines = text.splitlines(keepends=True)
+    lines = split_lines(text, keepends=True)
     start = next((i for i, line in enumerate(lines) if line.strip() == '*filter'), None)
     if start is None:
         raise RuntimeError('UFW before-rules file has no filter table')
@@ -74,10 +91,12 @@ def replace_block(text, replacement):
     return ''.join(lines)
 
 def ufw_block(fragment, ipv6=False):
-    lines = fragment.splitlines()
+    lines = split_lines(fragment)
     if '*filter' not in lines or 'COMMIT' not in lines:
         raise RuntimeError('Invalid UFW compiled fragment')
     owned = [line for line in lines if line.startswith(':SEGMENTRA-') or line.startswith('-A SEGMENTRA-')]
+    for line in owned:
+        check_owned_line(line)
     if not any(line.startswith(':SEGMENTRA-IN ') for line in owned):
         raise RuntimeError('UFW policy must contain SEGMENTRA-IN')
     prefix = 'ufw6' if ipv6 else 'ufw'
@@ -98,7 +117,7 @@ def fw_info(name, permanent=False):
     return normalize_info(value)
 
 def normalize_info(value):
-    lines = value.splitlines()
+    lines = split_lines(value)
     # CLI headers annotate runtime objects with "active" and "default" flags;
     # these are display metadata, not configuration differences.
     # A zone's interfaces are runtime bindings: NetworkManager adds them on every normal RHEL-family host, they are not
@@ -110,7 +129,7 @@ def kernel_state(backend):
         out = []
         for tool in ('iptables-save', 'ip6tables-save'):
             text = run(tool)
-            out.append([re.sub(r'\[\d+:\d+\]', '[0:0]', line) for line in text.splitlines() if line.startswith(':SEGMENTRA-') or
+            out.append([re.sub(r'\[\d+:\d+\]', '[0:0]', line) for line in split_lines(text) if line.startswith(':SEGMENTRA-') or
                 line.startswith('-A SEGMENTRA-') or re.search(r'-j SEGMENTRA-(IN|OUT|FWD)$', line)])
         return out
     # Only firewalld's Segmentra policy chains and jumps, ignoring unrelated tables/counters.
@@ -303,7 +322,7 @@ def persistence(backend):
                     chains.setdefault(name, []).append(normalize_iptables(line))
             return chains
         for path, live in zip(UFW_FILES, state['runtime']):
-            expected = grouped(saved[str(path)].splitlines())
+            expected = grouped(split_lines(saved[str(path)]))
             actual = grouped(live)
             if expected != actual:
                 synced = False

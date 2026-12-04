@@ -1,4 +1,6 @@
-import { Router } from 'express';
+import { createHmac } from 'node:crypto';
+
+import { Router, type Request, type Response } from 'express';
 
 import { z } from 'zod';
 
@@ -9,6 +11,7 @@ import { verifyPassword, hashPassword, burnPasswordCheck, needsRehash, passwordS
 import { auditIpFromRequest, auditRequest, createAuditEvent } from '../services/audit.js';
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
+import { rateLimitKey } from '../lib/client-key.js';
 
 export const authRouter = Router();
 
@@ -26,7 +29,9 @@ const NO_ENTITY = '00000000-0000-0000-0000-000000000000';
 //
 // 1. Per client IP (req.ip, which honours TRUST_PROXY): at most IP_MAX_ATTEMPTS attempts per 15-minute
 //    window. A successful login refunds its own attempt only, so a success never clears failures recorded
-//    against other usernames from the same address.
+//    against other usernames from the same address. "Client IP" is the limiter key of lib/client-key.ts in
+//    limits 1 and 2: an IPv6 client counts as its /64 (one machine can use any address of its /64, so a
+//    limit per full address would never trigger), an IPv4-mapped IPv6 address as the IPv4 address.
 // 2. Per (username, client IP) — the strict backoff: after USER_FREE_FAILURES failures every further attempt
 //    of that username FROM THAT ADDRESS waits an exponentially growing backoff (30 s, 1 min, ..., at most
 //    15 min). It is keyed by address so that an attacker elsewhere cannot lock the real user out: a wrong
@@ -39,6 +44,11 @@ const NO_ENTITY = '00000000-0000-0000-0000-000000000000';
 //    minutes after the oldest of them. A successful login refunds its own attempt.
 // Usernames are compared case-insensitively whether or not the account exists, so the answer reveals nothing.
 // All maps are bounded and pruned.
+//
+// Password checks (bcrypt, cost 12) of unauthenticated logins are also limited in number: at most
+// PASSWORD_CHECK_CONCURRENCY run at once and at most PASSWORD_CHECK_QUEUE_MAX wait; a login beyond that is
+// refused at once with 503 server_busy (and not counted against the address or the username), so a flood of
+// logins from many addresses cannot occupy the CPU and the thread pool without bound.
 // ---------------------------------------------------------------------------------------------------------
 export const IP_MAX_ATTEMPTS = 10;
 const IP_WINDOW_MS = 15 * 60 * 1000;
@@ -56,6 +66,35 @@ const ipAttempts = new Map<string, { count: number; resetAt: number }>();
 const pairFailures = new Map<string, { failures: number; last: number }>();
 /** Key: username; value: attempt timestamps within USER_WINDOW_MS, oldest first, at most USER_MAX_FAILURES. */
 const userWindow = new Map<string, number[]>();
+
+export const PASSWORD_CHECK_CONCURRENCY = 8;
+export const PASSWORD_CHECK_QUEUE_MAX = 64;
+let passwordChecksRunning = 0;
+const passwordCheckWaiters: Array<() => void> = [];
+
+/**
+ * Take a slot for one login's password check. Returns null at once when PASSWORD_CHECK_QUEUE_MAX logins are
+ * already waiting; otherwise resolves (when a slot is free) to the function that gives the slot back
+ * (idempotent).
+ */
+export function acquirePasswordCheckSlot(): Promise<() => void> | null {
+  const releaser = () => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = passwordCheckWaiters.shift();
+      if (next) next(); // the slot goes straight to the next waiting login
+      else passwordChecksRunning--;
+    };
+  };
+  if (passwordChecksRunning < PASSWORD_CHECK_CONCURRENCY) {
+    passwordChecksRunning++;
+    return Promise.resolve(releaser());
+  }
+  if (passwordCheckWaiters.length >= PASSWORD_CHECK_QUEUE_MAX) return null;
+  return new Promise((resolve) => passwordCheckWaiters.push(() => resolve(releaser())));
+}
 
 function boundMap<K, V>(map: Map<K, V>, max: number) {
   // Map iteration order is insertion order: drop the oldest entries first.
@@ -168,6 +207,8 @@ export function resetLoginThrottleForTests() {
   userWindow.clear();
   pwChangeFailures.clear();
   collapsedAudit.clear();
+  passwordChecksRunning = 0;
+  passwordCheckWaiters.length = 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -220,6 +261,28 @@ function flushCollapsed(entry: CollapsedEntry, now: number, extra = 0) {
   return p;
 }
 
+/** Name recorded for an IP-wide block (whatever usernames were tried). */
+const ANY_USERNAME = '(any)';
+const AUDIT_USERNAME_RE = /^[A-Za-z0-9._@-]{1,64}$/;
+let fingerprintKey: Buffer | null = null;
+
+/**
+ * The login name as it is written to the audit log (readable by every role). People sometimes type their
+ * password into the username field, so the typed text is recorded only when it belongs to an existing account
+ * (`known`) or looks like a username (the character set of admin.ts usernameSchema, at most 64 characters).
+ * Anything else becomes "(invalid username)" plus a short keyed fingerprint (HMAC with a key derived from
+ * JWT_SECRET: the same text gives the same fingerprint, so repeated attempts can be correlated, but the text
+ * cannot be recovered or guessed-and-confirmed from the audit log).
+ */
+export function auditLoginName(username: string, known = false): string {
+  const name = username.trim();
+  if (known) return name.slice(0, 128);
+  if (AUDIT_USERNAME_RE.test(name)) return name;
+  fingerprintKey ??= createHmac('sha256', env.JWT_SECRET).update('segmentra login name fingerprint v1').digest();
+  const fp = createHmac('sha256', fingerprintKey).update(name.toLowerCase(), 'utf8').digest('hex').slice(0, 8);
+  return `(invalid username) #${fp}`;
+}
+
 /** Record LOGIN_FAILED / LOGIN_RATE_LIMITED (collapsed per IP + username + minute). Never throws. */
 export async function auditCollapsedLoginEvent(
   action: 'LOGIN_FAILED' | 'LOGIN_RATE_LIMITED',
@@ -230,7 +293,8 @@ export async function auditCollapsedLoginEvent(
   now = Date.now()
 ): Promise<void> {
   const ip = auditIpFromRequest(req);
-  let name = username.trim().slice(0, 128);
+  // The typed name is kept only for an existing account (entityId) or when it looks like a username.
+  let name = username === ANY_USERNAME ? username : auditLoginName(username, entityId !== NO_ENTITY);
   // A username that is backed off is collapsed per username whatever address the attempts come from (a
   // distributed attack on one account gives one row per minute; the row keeps the first address and the
   // metadata the last one).
@@ -307,7 +371,8 @@ authRouter.post('/login', async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
 
-  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  // Limiter key, not the address itself: IPv6 clients are counted per /64 (the audit events keep the real address).
+  const clientIp = rateLimitKey(req.ip || req.socket?.remoteAddress);
   const { username, password } = parsed.data;
 
   // Throttling is checked and the attempt counted before any password work (see above).
@@ -319,8 +384,8 @@ authRouter.post('/login', async (req, res) => {
     // IP + username, the cross-address username limit per username.
     const scope = ipWait ? 'ip' : pairWait ? 'username_ip' : 'username';
     await auditCollapsedLoginEvent(
-      'LOGIN_RATE_LIMITED', req, ipWait ? '(any)' : username,
-      ipWait ? { scope, lastUsername: username.trim().slice(0, 128) } : { scope }
+      'LOGIN_RATE_LIMITED', req, ipWait ? ANY_USERNAME : username,
+      ipWait ? { scope, lastUsername: auditLoginName(username) } : { scope }
     );
     const seconds = Math.max(1, Math.ceil((ipWait || pairWait || userWait) / 1000));
     res.setHeader?.('Retry-After', String(seconds));
@@ -331,8 +396,29 @@ authRouter.post('/login', async (req, res) => {
         : `Too many failed login attempts for this account. Please try again in ${seconds} seconds.`
     });
   }
+  // At most PASSWORD_CHECK_CONCURRENCY password checks at once (see above). Refused before the attempt is counted.
+  const slot = acquirePasswordCheckSlot();
+  if (!slot) {
+    res.setHeader?.('Retry-After', '2');
+    return res.status(503).json({ error: 'server_busy', message: 'Too many logins are being checked right now. Please try again in a few seconds.' });
+  }
   const reservedAt = Date.now();
   reserveLoginAttempt(clientIp, username, reservedAt);
+  const releaseSlot = await slot;
+  try {
+    return await completeLogin(req, res, { username, password, clientIp, reservedAt, releaseSlot });
+  } finally {
+    releaseSlot();
+  }
+});
+
+/** The login after throttling: local password check, then the directory. `releaseSlot` ends the password-check slot. */
+async function completeLogin(
+  req: Request,
+  res: Response,
+  ctx: { username: string; password: string; clientIp: string; reservedAt: number; releaseSlot: () => void }
+) {
+  const { username, password, clientIp, reservedAt, releaseSlot } = ctx;
 
   const fail = async (reason: string, entityId?: string, method: 'local' | 'ldap' = 'local') => {
     await auditCollapsedLoginEvent('LOGIN_FAILED', req, username, { reason, method }, entityId);
@@ -367,6 +453,7 @@ authRouter.post('/login', async (req, res) => {
     // All failure cases return the same generic error to prevent enumeration. The password is checked
     // before is_active so a disabled account answers in the same time as a wrong password.
     const passwordValid = await verifyPassword(password, user.password_hash);
+    releaseSlot();
     if (!passwordValid) return fail('invalid_credentials', user.id);
     if (!user.is_active) return fail('account_disabled', user.id);
 
@@ -400,6 +487,8 @@ authRouter.post('/login', async (req, res) => {
   // No local user with that name: spend the same bcrypt work as a real password check, so the response
   // time does not reveal which usernames exist locally (LDAP, when configured, adds its own latency).
   await burnPasswordCheck(password);
+  // The directory login that follows is network I/O with its own timeouts: it does not hold a password-check slot.
+  releaseSlot();
 
   // If no local user, try LDAP authentication
   let ldap: Awaited<ReturnType<typeof ldapLogin>>;
@@ -559,7 +648,7 @@ authRouter.post('/login', async (req, res) => {
   // Directory sessions are short-lived (SEGMENTRA_LDAP_TOKEN_TTL_MINUTES): roles are only re-synced at login.
   const token = signJwt({ sub: ldapUser.username, roles, uid: ldapUser.id, tv: Number(ldapTv ?? 0) }, { directory: true });
   return res.json({ token, user: ldapUser, roles });
-});
+}
 
 /**
  * Logout revokes the session server-side: with a valid token it bumps users.token_version, which

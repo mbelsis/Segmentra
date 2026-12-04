@@ -5,6 +5,7 @@ import { updateSchema } from '../../lib/zod-update.js';
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import {
+  acquireRuleGuardLock,
   evaluateAllRules,
   evaluateHostAgainstRules,
   evaluateRule,
@@ -176,6 +177,8 @@ tagRulesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =>
   let removedTags = 0;
   try {
     await client.query('BEGIN');
+    // Guard lock before any row lock (lock order: guard lock, then rows; see acquireRuleGuardLock).
+    if (!isAdmin(req)) await acquireRuleGuardLock(client);
     const before = await client.query(`SELECT tag_id, enabled FROM tag_rules WHERE id = $1 FOR UPDATE`, [req.params.id]);
     if (!before.rows[0]) {
       await client.query('ROLLBACK');
@@ -249,6 +252,8 @@ tagRulesRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res)
     await client.query('BEGIN');
     let ruleGuard: Awaited<ReturnType<typeof ruleTagScopeGuard>> | null = null;
     if (!isAdmin(req)) {
+      // Guard lock before the row lock (lock order: guard lock, then rows; see acquireRuleGuardLock).
+      await acquireRuleGuardLock(client);
       const { rows: target } = await client.query(`SELECT tag_id FROM tag_rules WHERE id = $1 FOR UPDATE`, [req.params.id]);
       if (target[0] && (await credentialScopedIds('TAG', [target[0].tag_id], client)).size > 0) {
         await client.query('ROLLBACK');

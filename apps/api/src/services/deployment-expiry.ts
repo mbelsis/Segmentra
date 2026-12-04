@@ -5,6 +5,7 @@ import { firewallBackend } from '@segmentra/compiler';
 import { pool } from '../db/pool.js';
 import { claimDeploymentForStart, runDeploymentInBackground, versionChangedSinceApproval } from '../routes/deployments.js';
 import { createAuditEvent } from './audit.js';
+import { appliedAt, SUPERSEDING_SQL } from './deployment-applied.js';
 import { sendNotification } from './notifications.js';
 import { getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential } from './ssh-credentials.js';
 
@@ -22,10 +23,15 @@ import { getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential 
  *  - NOTIFY_ONLY: mark EXPIRED + notify.
  *  - REMOVE:      remove Segmentra's nft table / iptables chains from every host that still runs
  *                 this deployment's policy; per-host result in deployment_hosts.expiry_*.
- *  - REVERT:      per host, redeploy the version of the same policy set that was applied on it before
- *                 (see PREVIOUS_PER_HOST_SQL), one system-created deployment per previous deployment
- *                 (no new approval, but the version must still be APPROVED or DEPLOYED and its rules
- *                 must still match what was approved).
+ *  - REVERT:      per host, redeploy the version that was last actually applied on it before the
+ *                 expiring one, of whatever policy set (every deployment replaces the host's whole
+ *                 Segmentra ruleset; see PREVIOUS_PER_HOST_SQL), one system-created deployment per
+ *                 previous deployment (no new approval, but the version must still be APPROVED or
+ *                 DEPLOYED and its rules must still match what was approved).
+ *
+ * "Applied" means deployment_hosts.applied_at (migration 054, see deployment-applied.ts), never finished_at. Only a
+ * recorded success of a later deployment counts as replacing the expiring rules on a host; one that is still running
+ * there is waited for on the host lock (REMOVE here, the revert deployment in the executor), so its outcome decides.
  *
  * The outcome is stored in deployments.expiry_outcome (jsonb).
  */
@@ -128,30 +134,13 @@ async function heartbeat(deploymentId: string) {
   await pool.query(`UPDATE deployments SET expiry_heartbeat_at=now() WHERE id=$1`, [deploymentId]).catch(() => undefined);
 }
 
-/** When a deployment's rules reached a host (deployment_hosts row `x`, deployments row `y`). */
-const appliedAt = (x: string, y: string) => `COALESCE(${x}.finished_at, ${y}.finished_at, ${y}.created_at)`;
-
 /**
- * Correlated subquery (needs `dh` = the expiring deployment's host row, `d` = its deployment): the newest other deployment
- * whose rules replaced it on that host. Ordered by when the rules were APPLIED, not when the deployment was created: an
- * older deployment that is started (scheduled, resumed, retried) after a newer one is what the host runs now.
- *   - succeeded on the host after `dh` was applied (also when its own deployment later failed partially or expired);
- *   - being applied right now;
- *   - queued in an active deployment created after this one (kept from before: it will land after these rules).
+ * Hosts of the deployment, with the newest other deployment that replaced its rules (if any; SUPERSEDING_SQL: a recorded
+ * success only, so a skip because of it is final). A later deployment still running on the host is not a reason to skip:
+ * REMOVE waits for it on the host lock and looks again, a REVERT deployment does the same before it deploys the host.
+ * A later deployment with the host still PENDING (paused) is not waited for: the expiry acts on the host, and when that
+ * deployment is resumed its pending host applies its own rules again.
  */
-const SUPERSEDING_SQL = `
-  SELECT d2.id FROM deployment_hosts dh2
-    JOIN deployments d2 ON d2.id = dh2.deployment_id
-   WHERE dh2.host_id = dh.host_id AND dh2.deployment_id <> dh.deployment_id
-     AND (
-       (dh2.status = 'SUCCEEDED' AND ${appliedAt('dh2', 'd2')} > ${appliedAt('dh', 'd')})
-       OR (dh2.status = 'RUNNING' AND d2.status IN ('RUNNING', 'PAUSED'))
-       OR (dh2.status = 'PENDING' AND d2.status IN ('RUNNING', 'PAUSED') AND d2.created_at > d.created_at)
-     )
-   ORDER BY CASE WHEN dh2.status = 'SUCCEEDED' THEN ${appliedAt('dh2', 'd2')} ELSE now() END DESC
-   LIMIT 1`;
-
-/** Hosts of the deployment, with the newest other deployment that replaced its rules (if any). */
 async function loadHosts(dep: any): Promise<ExpiringHost[]> {
   const { rows } = await pool.query(
     `SELECT dh.host_id, dh.status, dh.may_be_applied, dh.expiry_status, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend,
@@ -341,27 +330,27 @@ async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ outcome:
 }
 
 /**
- * Per host of the expiring deployment ($1; hosts $2): the deployment of the same policy set, of another version, whose
- * rules were applied on that host most recently BEFORE the expiring deployment's rules (applied time, not creation time:
- * see SUPERSEDING_SQL), whatever its status is now (an EXPIRED notify-only or a CANCELLED deployment still left its
- * rules). Left out: host rows removed by their own expiry REMOVE, and deployments whose own expiry time has passed or is
+ * Per host of the expiring deployment ($1; hosts $2): the deployment of another version, of any policy set (the compiler
+ * replaces the host's whole Segmentra ruleset on every deployment, so what the host ran before may come from another
+ * set), whose rules were applied on that host most recently BEFORE the expiring deployment's rules (applied_at, not
+ * creation time: see deployment-applied.ts), whatever its status is now (an EXPIRED notify-only or a CANCELLED deployment
+ * still left its rules). Left out: host rows removed by their own expiry REMOVE, and deployments whose own expiry time has passed or is
  * less than a minute away — putting those back would re-apply an expired policy, so the host gets the version applied
  * before them instead (or none: NO_PREVIOUS_VERSION).
  */
 export const PREVIOUS_PER_HOST_SQL = `
   SELECT DISTINCT ON (dhp.host_id)
          dhp.host_id, d.id AS deployment_id, d.policy_version_id, pv.version_number, pv.status AS version_status,
-         d.expires_at, d.expiry_action
+         d.expires_at, d.expiry_action, ps.name AS policy_set_name
     FROM deployment_hosts dhe
     JOIN deployments de ON de.id = dhe.deployment_id
-    JOIN policy_versions pve ON pve.id = de.policy_version_id
     JOIN deployment_hosts dhp ON dhp.host_id = dhe.host_id AND dhp.deployment_id <> dhe.deployment_id
                              AND dhp.status = 'SUCCEEDED' AND COALESCE(dhp.expiry_status, '') <> 'REMOVED'
     JOIN deployments d ON d.id = dhp.deployment_id
     JOIN policy_versions pv ON pv.id = d.policy_version_id
+    JOIN policy_sets ps ON ps.id = pv.policy_set_id
    WHERE dhe.deployment_id = $1
      AND dhe.host_id = ANY($2::uuid[])
-     AND pv.policy_set_id = pve.policy_set_id
      AND d.policy_version_id <> de.policy_version_id
      AND (d.expires_at IS NULL OR (d.expired = false AND d.expires_at > now() + interval '1 minute'))
      AND ${appliedAt('dhp', 'd')} < ${appliedAt('dhe', 'de')}
@@ -375,6 +364,8 @@ export interface PreviousRow {
   version_status: string;
   expires_at: Date | string | null;
   expiry_action: string | null;
+  /** Policy set of the previous version (may differ from the expiring deployment's). */
+  policy_set_name?: string | null;
 }
 
 /** One revert per previous deployment: hosts that ran the same previous deployment are reverted together. */
@@ -398,6 +389,8 @@ export interface RevertGroup {
   deploymentId: string;
   versionId: string;
   versionNumber: number | null;
+  /** Set only when the previous version belongs to another policy set than the expiring deployment. */
+  policySetName?: string | null;
   hostCount: number;
   started: boolean;
   sourceDeploymentId?: string;
@@ -427,7 +420,7 @@ export function summarizeRevert(s: {
   }
   const tail = notes.length ? ` ${notes.join(' ')}` : '';
   const describe = (g: RevertGroup) =>
-    `v${g.versionNumber ?? '?'} to ${g.hostCount} host(s) via deployment ${g.deploymentId}` +
+    `${g.policySetName ? `"${g.policySetName}" ` : ''}v${g.versionNumber ?? '?'} to ${g.hostCount} host(s) via deployment ${g.deploymentId}` +
     (g.expiresAt ? ` (expires ${new Date(g.expiresAt).toISOString()} with action ${g.expiryAction ?? 'NOTIFY_ONLY'}, like the deployment it puts back)` : '');
 
   if (started.length) return { result: 'REVERT_STARTED', message: `Redeploying ${started.map(describe).join('; ')}.${tail}` };
@@ -451,6 +444,12 @@ export function summarizeRevert(s: {
     return { result: 'NO_PREVIOUS_VERSION', message: 'No previous version to revert to. The expired policy is still enforced on its hosts; deploy or remove a policy manually.' };
   }
   return { result: 'NO_HOSTS', message: 'No host still runs this policy; nothing to revert.' };
+}
+
+/** Label of the previous version: its policy set is named when it is not the expiring deployment's. */
+function previousLabel(dep: any, prev: PreviousRow): string {
+  const other = prev.policy_set_name && prev.policy_set_name !== dep.policy_set_name ? `"${prev.policy_set_name}" ` : '';
+  return `${other}v${prev.version_number}`;
 }
 
 async function startRevertDeployment(id: string): Promise<boolean> {
@@ -494,7 +493,7 @@ async function createRevertDeployment(dep: any, prev: PreviousRow, groupHosts: E
     await client.query(
       `UPDATE deployment_hosts SET expiry_status='REVERT_QUEUED', expiry_message=$3, expiry_processed_at=now()
        WHERE deployment_id=$1 AND host_id = ANY($2::uuid[])`,
-      [dep.id, hostIds, `Reverting to v${prev.version_number} via deployment ${revertDep.id}`]
+      [dep.id, hostIds, `Reverting to ${previousLabel(dep, prev)} via deployment ${revertDep.id}`]
     );
     await client.query('COMMIT');
   } catch (e) {
@@ -514,8 +513,10 @@ async function createRevertDeployment(dep: any, prev: PreviousRow, groupHosts: E
       reason: notes,
       revertOfDeploymentId: dep.id,
       revertSourceDeploymentId: prev.deployment_id,
-      policySetName: dep.policy_set_name,
+      policySetName: prev.policy_set_name ?? dep.policy_set_name,
       policyVersionNumber: prev.version_number,
+      expiredPolicySetName: dep.policy_set_name,
+      expiredVersionNumber: dep.version_number,
       deploymentMode: 'FULL',
       targetType: 'Hosts',
       targetHosts: groupHosts.map((h) => h.hostname),
@@ -533,8 +534,9 @@ async function handleRevert(dep: any, hosts: ExpiringHost[]): Promise<{ outcome:
   // Resumed after an interruption: revert deployments the earlier attempt created are reused (started when still
   // QUEUED), never created twice; their hosts are REVERT_QUEUED already.
   const existing = await pool.query(
-    `SELECT d.id, d.status, d.policy_version_id, pv.version_number, d.target_count, d.expires_at, d.expiry_action
-       FROM deployments d JOIN policy_versions pv ON pv.id = d.policy_version_id
+    `SELECT d.id, d.status, d.policy_version_id, pv.version_number, d.target_count, d.expires_at, d.expiry_action,
+            ps.name AS policy_set_name
+       FROM deployments d JOIN policy_versions pv ON pv.id = d.policy_version_id JOIN policy_sets ps ON ps.id = pv.policy_set_id
       WHERE d.revert_of_deployment_id = $1
       ORDER BY d.created_at ASC`,
     [dep.id]
@@ -543,6 +545,7 @@ async function handleRevert(dep: any, hosts: ExpiringHost[]): Promise<{ outcome:
     const started = r.status !== 'QUEUED' || (await startRevertDeployment(String(r.id)));
     groups.push({
       deploymentId: String(r.id), versionId: String(r.policy_version_id), versionNumber: r.version_number,
+      policySetName: r.policy_set_name && r.policy_set_name !== dep.policy_set_name ? r.policy_set_name : null,
       hostCount: Number(r.target_count) || 0, started, expiresAt: r.expires_at ? new Date(r.expires_at).toISOString() : null,
       expiryAction: r.expires_at ? r.expiry_action : null,
     });
@@ -579,12 +582,12 @@ async function handleRevert(dep: any, hosts: ExpiringHost[]): Promise<{ outcome:
       if (!DEPLOYABLE_VERSION_STATUSES.includes(prev.version_status)) {
         refusal = {
           code: 'version_not_deployable',
-          message: `${REVERT_REFUSED_NOT_DEPLOYABLE}: v${prev.version_number} is ${prev.version_status} (must be APPROVED or DEPLOYED); the expired policy is still enforced`,
+          message: `${REVERT_REFUSED_NOT_DEPLOYABLE}: ${previousLabel(dep, prev)} is ${prev.version_status} (must be APPROVED or DEPLOYED); the expired policy is still enforced`,
         };
       } else if (await versionChangedSinceApproval(String(prev.policy_version_id))) {
         refusal = {
           code: 'version_changed_since_approval',
-          message: `${REVERT_REFUSED_CHANGED}: the rules of v${prev.version_number} no longer match what was approved; the expired policy is still enforced`,
+          message: `${REVERT_REFUSED_CHANGED}: the rules of ${previousLabel(dep, prev)} no longer match what was approved; the expired policy is still enforced`,
         };
       }
       if (refusal) {
@@ -604,6 +607,7 @@ async function handleRevert(dep: any, hosts: ExpiringHost[]): Promise<{ outcome:
             versionNumber: dep.version_number,
             revertToVersionId: prev.policy_version_id,
             revertToVersionNumber: prev.version_number,
+            revertToPolicySetName: prev.policy_set_name ?? dep.policy_set_name,
             revertSourceDeploymentId: prev.deployment_id,
             hosts: groupHosts.map((h) => h.hostname),
           },
@@ -614,6 +618,7 @@ async function handleRevert(dep: any, hosts: ExpiringHost[]): Promise<{ outcome:
       const started = await startRevertDeployment(String(revertDep.id));
       groups.push({
         deploymentId: String(revertDep.id), versionId: String(prev.policy_version_id), versionNumber: prev.version_number,
+        policySetName: prev.policy_set_name && prev.policy_set_name !== dep.policy_set_name ? prev.policy_set_name : null,
         hostCount: groupHosts.length, started, sourceDeploymentId: String(prev.deployment_id),
         expiresAt: prev.expires_at ? new Date(prev.expires_at).toISOString() : null,
         expiryAction: prev.expires_at ? prev.expiry_action ?? 'NOTIFY_ONLY' : null,
@@ -668,15 +673,13 @@ async function handleRevert(dep: any, hosts: ExpiringHost[]): Promise<{ outcome:
 /**
  * Unexpired REVERT deployments whose expiry would put `versionId` back on at least one host (archive check, fix for
  * "archived the version a pending revert needs"). Same per-host rule as the revert itself (PREVIOUS_PER_HOST_SQL), over
- * the hosts that may run the deployment's rules and are not superseded.
+ * the hosts that may run the deployment's rules and are not superseded; like the revert, of any policy set.
  */
 export async function pendingRevertsToVersion(versionId: string): Promise<Array<{ id: string; expires_at: string }>> {
   const { rows: deps } = await pool.query(
     `SELECT d.id, d.expires_at FROM deployments d
-       JOIN policy_versions pv ON pv.id = d.policy_version_id
       WHERE d.expiry_action = 'REVERT' AND d.expired = false AND d.expires_at IS NOT NULL
         AND d.policy_version_id <> $1
-        AND pv.policy_set_id = (SELECT policy_set_id FROM policy_versions WHERE id = $1)
         AND ${EXPIRING_SOON_SQL('d')}
       ORDER BY d.expires_at ASC`,
     [versionId]

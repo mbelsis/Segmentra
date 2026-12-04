@@ -42,6 +42,12 @@ export interface PolicyDiffResult {
     totalRemovedDenies: number;
     totalReordered: number;
     interfaceScopeChanged: boolean;
+    /**
+     * How reordered rules were found: 'lcs' (the table-based comparison) or, for versions too large for the table,
+     * 'lis' (same number of reordered rules, but among equally good answers a different rule may be the one shown
+     * as moved).
+     */
+    reorderMethod: ReorderMethod;
   };
 }
 
@@ -70,6 +76,58 @@ export function describeRuleScope(r: {
   const t = r.interface_scope_type;
   if (t !== 'ALL_INTERFACES' && t !== 'INTERFACE_NAME' && t !== 'INTERFACE_ROLE') return null;
   return describeScope(t, r.interface_scope_roles, r.interface_scope_names);
+}
+
+export type ReorderMethod = 'lcs' | 'lis';
+
+/** Largest n x m table lcsKeys may allocate; larger comparisons use the linear-space lisKeys instead. */
+export const LCS_TABLE_LIMIT = 4_000_000;
+
+/**
+ * Keys whose relative order is the same in both lists (the rest were reordered). `a` and `b` hold the same unique
+ * keys in two orders. Up to LCS_TABLE_LIMIT cells the table-based LCS is used (results as before); above it the
+ * longest increasing subsequence of b's positions in a's order, which is also a longest common subsequence of two
+ * permutations and needs O(n) memory and O(n log n) time. Any viewer can request an impact diff, so the table size
+ * must not grow with the product of the rule counts.
+ */
+export function stableOrderKeys(a: string[], b: string[], tableLimit = LCS_TABLE_LIMIT): { kept: Set<string>; method: ReorderMethod } {
+  if (a.length * b.length <= tableLimit) return { kept: lcsKeys(a, b), method: 'lcs' };
+  return { kept: lisKeys(a, b), method: 'lis' };
+}
+
+/** Longest common subsequence of two permutations of the same unique keys, by patience sorting. */
+function lisKeys(a: string[], b: string[]): Set<string> {
+  const posInA = new Map<string, number>();
+  a.forEach((k, i) => posInA.set(k, i));
+  const seq: number[] = [];
+  const keys: string[] = [];
+  for (const k of b) {
+    const p = posInA.get(k);
+    if (p === undefined) continue;
+    seq.push(p);
+    keys.push(k);
+  }
+  const tails: number[] = []; // index into seq of the smallest tail of an increasing run of each length
+  const prev = new Int32Array(seq.length).fill(-1);
+  for (let i = 0; i < seq.length; i++) {
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (seq[tails[mid]] < seq[i]) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[i] = tails[lo - 1];
+    tails[lo] = i;
+  }
+  const kept = new Set<string>();
+  for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]) kept.add(keys[i]);
+  return kept;
+}
+
+/** True when any result of comparePolicyVersions used the linear-space method (see stableOrderKeys). */
+export function usedLinearReorderDetection(results: PolicyDiffResult[]): boolean {
+  return results.some((r) => r.summary.reorderMethod === 'lis');
 }
 
 /** Longest common subsequence over keys; returns the set of kept keys. */
@@ -197,11 +255,13 @@ export async function comparePolicyVersions(params: {
   const candidateKeySet = new Set(candidateKeys);
   const commonCurrent = currentKeys.filter((k) => candidateKeySet.has(k));
   const commonCandidate = candidateKeys.filter((k) => currentKeySet.has(k));
-  const stable = lcsKeys(commonCurrent, commonCandidate);
+  const { kept: stable, method: reorderMethod } = stableOrderKeys(commonCurrent, commonCandidate);
+  const currentIndexOf = new Map<string, number>();
+  currentKeys.forEach((k, i) => currentIndexOf.set(k, i));
   const reorderedRules: Array<ReturnType<typeof normalizeRule> & { previousOrderIndex: number }> = [];
   candidateKeys.forEach((k, idx) => {
     if (!currentKeySet.has(k) || stable.has(k)) return;
-    const prev = currentRules[currentKeys.indexOf(k)];
+    const prev = currentRules[currentIndexOf.get(k)!];
     reorderedRules.push({ ...candidateRules[idx], previousOrderIndex: prev.orderIndex });
   });
 
@@ -358,7 +418,8 @@ export async function comparePolicyVersions(params: {
         totalNewDenies: newDenies.length,
         totalRemovedDenies: removedDenies.length,
         totalReordered: reordered.length,
-        interfaceScopeChanged: interfaceScopeChange !== null
+        interfaceScopeChanged: interfaceScopeChange !== null,
+        reorderMethod
       }
     });
   }

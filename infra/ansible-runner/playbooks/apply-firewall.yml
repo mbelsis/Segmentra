@@ -311,6 +311,12 @@
         mc: "{{ (seg_revert_marker ~ '.cancelled') | quote }}"
         svc: "{{ (seg_revert_unit ~ '.service') | quote }}"
         tmr: "{{ (seg_revert_unit ~ '.timer') | quote }}"
+        # The watchdog counts as alive only while the PID still runs OUR command (its arguments name this run's revert
+        # script): a bare PID could have been reused by an unrelated process, which must never be killed or waited for.
+        seg_wd_alive_fn: >-
+          seg_wd_alive() { kill -0 "$pid" 2>/dev/null || return 1;
+          if [ -r "/proc/$pid/cmdline" ]; then seg_args=$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null); else seg_args=$(ps -o args= -p "$pid" 2>/dev/null); fi;
+          case "$seg_args" in *{{ (seg_revert_marker ~ '.sh') | quote }}*) return 0 ;; esac; return 1; }
       set_fact:
         seg_revert_cancel_sh: |-
           {% if tok.startswith('systemd:') %}
@@ -332,15 +338,16 @@
           exit 0
           {% else %}
           pid={{ tok[4:] }}
+          {{ seg_wd_alive_fn }}
           if [ -e {{ m }} ]; then exit 9; fi
-          if ! kill -0 "$pid" 2>/dev/null; then
+          if ! seg_wd_alive; then
             if [ -e {{ mc }} ]; then rm -f {{ (seg_revert_marker ~ '.sh') | quote }}; exit 0; fi
             exit 10
           fi
           touch {{ mc }} || exit 1
           kill "$pid" 2>/dev/null
           sleep 1
-          if kill -0 "$pid" 2>/dev/null; then exit 1; fi
+          if seg_wd_alive; then exit 1; fi
           if [ -e {{ m }} ]; then exit 9; fi
           rm -f {{ (seg_revert_marker ~ '.sh') | quote }}
           exit 0
@@ -356,7 +363,8 @@
           else echo gone; fi
           {% else %}
           pid={{ tok[4:] }}
-          if kill -0 "$pid" 2>/dev/null; then if [ -e {{ m }} ]; then echo running; else echo pending; fi
+          {{ seg_wd_alive_fn }}
+          if seg_wd_alive; then if [ -e {{ m }} ]; then echo running; else echo pending; fi
           elif [ -e {{ m }} ]; then seg_rrc=$(cat {{ mrc }} 2>/dev/null); if [ "${seg_rrc:-0}" = 0 ]; then echo done; else echo failed; fi
           else echo gone; fi
           {% endif %}

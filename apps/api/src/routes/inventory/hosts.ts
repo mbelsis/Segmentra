@@ -7,7 +7,7 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { isUsableHostAddress } from '../../services/ip-utils.js';
 import { removeSegmentraPolicy } from '@segmentra/executor';
 import { auditIpFromRequest, createAuditEvent } from '../../services/audit.js';
-import { acquireHostLock, acquireHostLocks, HostLockTimeoutError } from '../../services/host-lock.js';
+import { acquireHostLock, acquireHostLocks, activeFirewallSession, HostLockTimeoutError } from '../../services/host-lock.js';
 import {
   CREDENTIAL_SCOPE_CHANGE_FORBIDDEN,
   credentialScopedIds,
@@ -17,7 +17,7 @@ import {
   type MaterializedSshCredential
 } from '../../services/ssh-credentials.js';
 import { SecretDecryptError } from '../../services/crypto.js';
-import { evaluateHostAgainstRules, ruleTagScopeGuard } from '../../services/tag-rule-engine.js';
+import { acquireRuleGuardLock, createSharedRuleMatcher, evaluateHostAgainstRules, ruleTagScopeGuard, TAG_RULE_EVALUATION_INCOMPLETE } from '../../services/tag-rule-engine.js';
 import { triggerTemplateAutoApply } from '../../services/template-engine.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
 
@@ -96,6 +96,8 @@ async function hostnameTaken(db: Queryable, hostname: string, exceptId: string |
   );
   return !!rows[0];
 }
+/** Rows per CSV import (each row is checked and written in the import's one transaction). */
+const MAX_CSV_IMPORT_ROWS = 5000;
 const HOSTNAME_EXISTS = { error: 'hostname_exists', message: 'A host with this hostname already exists (hostnames are compared ignoring case).' } as const;
 
 /**
@@ -534,7 +536,46 @@ function hostColumnChanges(before: any, after: any): Record<string, { from: any;
   return out;
 }
 
+/**
+ * True when the update changes what a firewall session on the host depends on: the firewall backend (the session's
+ * backup can only be restored by the backend that took it) or the SSH target (the restore would go to another machine).
+ * Such updates run under the host lock and are refused while a learning session or policy test is active.
+ */
+async function changesSessionTarget(hostId: string, body: any): Promise<boolean> {
+  if (!z.string().guid().safeParse(hostId).success) return false;
+  const parsed = updateHostSchema.safeParse(body);
+  if (!parsed.success) return false; // answered with 400 by the handler
+  const b = parsed.data;
+  const newIp = typeof b.mgmtIp === 'string' && b.mgmtIp !== '' ? b.mgmtIp : null;
+  const { rows } = await pool.query(
+    `SELECT firewall_backend, ssh_port, (mgmt_ip IS DISTINCT FROM $2::inet) AS ip_differs, (mgmt_ip IS NULL) AS no_ip
+       FROM hosts WHERE id = $1`,
+    [hostId, newIp]
+  );
+  const cur = rows[0];
+  if (!cur) return false;
+  if (b.firewallBackend !== undefined && b.firewallBackend !== cur.firewall_backend) return true;
+  if (b.sshPort !== undefined && b.sshPort !== null && Number(cur.ssh_port ?? DEFAULT_SSH_PORT) !== b.sshPort) return true;
+  if (b.mgmtIp === null) return !cur.no_ip;
+  return newIp !== null && Boolean(cur.ip_differs);
+}
+
 hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
+  if (!(await changesSessionTarget(req.params.id, req.body))) return updateHost(req, res);
+  await withHostDeleteLocks(res, [req.params.id], async () => {
+    const session = await activeFirewallSession(req.params.id);
+    if (session) {
+      res.status(409).json({
+        error: 'host_has_active_session',
+        message: `A ${session.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${session.status}) is active on this host. Its rules are restored through the current firewall backend and SSH target: stop it before changing them.`
+      });
+      return;
+    }
+    await updateHost(req, res);
+  });
+});
+
+async function updateHost(req: any, res: any) {
   const parsed = updateHostSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
@@ -556,6 +597,8 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Guard lock before any row lock (lock order: guard lock, then rows; see acquireRuleGuardLock).
+    if (!isAdmin(req)) await acquireRuleGuardLock(client);
 
     // Operators may send the SSH address/port (the UI may send the whole form), but only unchanged.
     if (!isAdmin(req) && (clearMgmtIp || newMgmtIp !== null || b.sshPort !== undefined)) {
@@ -735,7 +778,7 @@ hostsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) => {
   reevaluateHostTags(req.params.id);
   const [hostOut] = await withEffectiveCredentials([{ ...hostRow, tags: tagRows }]);
   res.json({ host: hostOut });
-});
+}
 
 hostsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res) => {
   const referenced = await hostsWithDeploymentHistory([req.params.id]);
@@ -1025,6 +1068,9 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
   // Anything else is ignored and reported, so e.g. a "description" column can never be taken for the IP.
   const header = rows[0].map(normalizeCsvHeader);
   const dataRows = rows.slice(1);
+  if (dataRows.length > MAX_CSV_IMPORT_ROWS) {
+    return res.status(400).json({ error: 'csv_too_long', message: `A CSV import can contain at most ${MAX_CSV_IMPORT_ROWS} hosts (this one has ${dataRows.length}). Split it into several files.` });
+  }
   const duplicateColumns = [...new Set(header.filter((h, i) => CSV_COLUMNS.has(h) && header.indexOf(h) !== i))];
   if (duplicateColumns.length) {
     return res.status(400).json({ error: 'duplicate_columns', message: `CSV header contains duplicate column(s): ${duplicateColumns.join(', ')}` });
@@ -1052,6 +1098,12 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
 
   try {
     await client.query('BEGIN');
+    // Guard lock before any row lock (lock order: guard lock, then rows; see acquireRuleGuardLock).
+    if (!adminImport) await acquireRuleGuardLock(client);
+    // One regex budget for all rows' credential-scope checks: the regex batches block the event loop while they run,
+    // so a per-row budget would let a large import stall the API for minutes.
+    const guardMatcher = adminImport ? null : createSharedRuleMatcher();
+    let guardIncomplete: string | null = null;
 
     // Get all VLANs and tags for lookup
     const vlanRes = await client.query(`SELECT id, name, vlan_tag FROM vlans`);
@@ -1076,6 +1128,11 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
       const row = dataRows[i];
       const hostname = row[hostnameIdx]?.trim();
       const fail = (error: string) => results.push({ row: rowNumber, hostname: hostname || `Row ${rowNumber}`, success: false, error });
+      if (guardIncomplete) {
+        // The tag rules could not be evaluated within the import's budget: no further row can be checked.
+        fail(guardIncomplete);
+        continue;
+      }
 
       if (!hostname) {
         fail('Missing hostname');
@@ -1208,7 +1265,7 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
           }
         }
         // Non-admins: the row must not make a tag rule assign / remove a credential-scoped tag.
-        const ruleGuard = adminImport ? null : await ruleTagScopeGuard(client, { hostIds: existingHost ? [existingHost.id] : [] });
+        const ruleGuard = adminImport ? null : await ruleTagScopeGuard(client, { hostIds: existingHost ? [existingHost.id] : [] }, { matcher: guardMatcher ?? undefined });
         const hostRes = await client.query(
           `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, firewall_backend, vlan_id, enabled)
            VALUES ($1, $2, $3, $4, $5, $6)
@@ -1243,6 +1300,7 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
         if (blocked) {
           await client.query('ROLLBACK TO SAVEPOINT import_row');
           await client.query('RELEASE SAVEPOINT import_row');
+          if (blocked.error === TAG_RULE_EVALUATION_INCOMPLETE.error) guardIncomplete = blocked.message;
           fail(blocked.message);
           continue;
         }

@@ -41,6 +41,7 @@ const BLOCKED_CIDRS = [
   '::/128',
   'fe80::/10',
   'fd00:ec2::254/128', // AWS IPv6 metadata
+  '64:ff9b:1::/48', // local-use NAT64 (RFC 8215): the embedded IPv4 address can sit anywhere, so it cannot be checked
 ];
 
 /** True when SEGMENTRA_ALLOW_PRIVATE_WEBHOOKS=true disables destination checks. */
@@ -82,6 +83,8 @@ export function ipv6Groups(addr: string): number[] | null {
  * IPv4-compatible ::a.b.c.d (::/96), IPv4-mapped ::ffff:a.b.c.d (::ffff:0:0/96), IPv4-translated
  * ::ffff:0:a.b.c.d (::ffff:0:0:0/96), NAT64 64:ff9b::a.b.c.d (64:ff9b::/96) and 6to4 2002:AABB:CCDD::/16.
  * A NAT64 or 6to4 gateway would deliver a packet for such an address to the IPv4 host, so the IPv4 rules apply.
+ * (The local-use NAT64 prefix 64:ff9b:1::/48 of RFC 8215 has no fixed position for the IPv4 address, so it is
+ * blocked as a whole in BLOCKED_CIDRS instead.)
  */
 export function embeddedIpv4(addr: string): string | null {
   const g = ipv6Groups(addr);

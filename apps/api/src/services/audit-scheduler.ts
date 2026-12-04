@@ -5,7 +5,8 @@ import path from 'node:path';
 import { firewallBackend } from '@segmentra/compiler';
 
 import {
-  cleanupAuditSessionArtifacts, resolveAutoBackend, restoreAuditSession, retrieveAuditLogs, type AuditLogSource, type AuditSshHost
+  UNVERIFIED_LOG_SOURCE_MESSAGE, cleanupAuditSessionArtifacts, resolveAutoBackend, restoreAuditSession, retrieveAuditLogs, type AuditLogSource,
+  type AuditSshHost
 } from '@segmentra/executor';
 
 import { HOST_LOCK_TIMEOUT_MS, acquireHostLock, deploymentSucceededSince, tryAcquireHostLock, type HostLockRelease } from './host-lock.js';
@@ -152,17 +153,22 @@ const emptyLog = (): AggregatedSessionLog => ({
 
 /**
  * Download a session's log file and aggregate it into flows with bounded memory (G-01): the file goes to a private
- * temporary directory, is streamed through the parser (at most SESSION_LOG_LIMITS.maxBytes) and deleted. Never throws:
- * a retrieval or parse problem is returned as `warning`, so a restored session can still be closed.
+ * temporary directory (the download stops at SESSION_LOG_LIMITS.maxBytes on this side too, whatever the host sends), is
+ * streamed through the parser and deleted. Never throws: a retrieval or parse problem is returned as `warning`, so a
+ * restored session can still be closed. `remove` (default 'auto'): see retrieveAuditLogs; a peek during a running
+ * session passes false, so it can never delete the log a concurrent Stop / restore is about to collect.
  */
-export async function collectSessionLog(host: AuditSshHost, remoteLogPath: string, tag: string): Promise<CollectedSessionLog> {
+export async function collectSessionLog(
+  host: AuditSshHost,
+  remoteLogPath: string,
+  tag: string,
+  opts: { remove?: boolean | 'auto' } = {}
+): Promise<CollectedSessionLog> {
   let dir: string | null = null;
   try {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), `segmentra-${tag}-`));
     const localLogPath = path.join(dir, 'session.log');
-    // The download is capped on the host (whole lines); the host's copy is removed only once the session is over
-    // (remove 'auto': a peek during a running test keeps it).
-    const retrieved = await retrieveAuditLogs(host, remoteLogPath, localLogPath, { maxBytes: SESSION_LOG_LIMITS.maxBytes, remove: 'auto' });
+    const retrieved = await retrieveAuditLogs(host, remoteLogPath, localLogPath, { maxBytes: SESSION_LOG_LIMITS.maxBytes, remove: opts.remove ?? 'auto' });
     const downloadTruncated = Boolean(retrieved.truncated);
     if (!retrieved.success || !fs.existsSync(localLogPath)) {
       const why = (retrieved.stderr || retrieved.stdout || `exit code ${retrieved.exitCode}`).trim().split('\n').slice(-3).join(' ').slice(0, 500);
@@ -173,7 +179,12 @@ export async function collectSessionLog(host: AuditSshHost, remoteLogPath: strin
     const notes: string[] = [];
     if (log.truncated) notes.push(`the log was larger than ${Math.round(SESSION_LOG_LIMITS.maxBytes / 1024 / 1024)} MB; only its beginning was analysed`);
     if (log.flowsTruncated) notes.push(`more than ${SESSION_LOG_LIMITS.maxFlows} distinct flows; ${log.droppedFlowEntries} entries of further flows were only counted`);
-    return { log, logSource: retrieved.logSource, ...(notes.length ? { warning: `Log capped: ${notes.join('; ')}` } : {}) };
+    const warnings = [
+      ...(notes.length ? [`Log capped: ${notes.join('; ')}`] : []),
+      // Lines from /var/log/messages or /var/log/syslog: local users can forge them (finding 10).
+      ...(retrieved.logSource === 'mixed-log-file' ? [`Unverified log source: ${UNVERIFIED_LOG_SOURCE_MESSAGE}`] : [])
+    ];
+    return { log, logSource: retrieved.logSource, ...(warnings.length ? { warning: warnings.join('; ') } : {}) };
   } catch (e: any) {
     return { log: emptyLog(), warning: `The session log could not be collected: ${e?.message ?? String(e)}` };
   } finally {
@@ -200,6 +211,15 @@ export function buildAuditHost(
     ...sshAuthFields(cred),
     backend: firewallBackend(host.firewall_backend)
   };
+}
+
+/**
+ * A session row (session columns + the host's) with the backend the session started with (session_backend, migration
+ * 057) in place of the host's current one: the backup was taken with that backend, so the restore must use it too.
+ * Sessions started before 057 have none and keep the host's backend.
+ */
+export function withSessionBackend<T extends { firewall_backend?: string | null; session_backend?: string | null }>(session: T): T {
+  return session.session_backend ? { ...session, firewall_backend: session.session_backend } : session;
 }
 
 function restoreState(session: any): { attempts: number } {
@@ -391,7 +411,7 @@ export async function restoreAuditSessionById(
     session = fresh.rows[0];
 
     cred = await getSshCredentialForHost(session.host_id);
-    const host = buildAuditHost(session, cred);
+    const host = buildAuditHost(withSessionBackend(session), cred);
 
     // The backup is the state from before this session started. If a deployment succeeded on the host since,
     // that deployment already replaced the log-only rules; putting the backup back would silently undo it.
@@ -407,7 +427,7 @@ export async function restoreAuditSessionById(
 
     // Rules are restored (or a deployment replaced them): from here on the session is closed whatever happens to its
     // logs. A retrieval or parse problem becomes a warning on the session, never a failed restore (G-01).
-    const cleanupWarning = replacedByDeployment ? await cleanupSessionArtifacts(host, session) : null;
+    // The log is collected BEFORE a skipped restore's cleanup, which deletes the log file from the host.
     let collected: CollectedSessionLog | null = null;
     if (opts.collectLogs && session.log_file_path) {
       collected = await collectSessionLog(host, session.log_file_path, `audit-${session.id}`);
@@ -416,6 +436,7 @@ export async function restoreAuditSessionById(
         console.error(`[Audit] Logs of session ${session.id} (${session.hostname}): ${collected.warning}`);
       }
     }
+    const cleanupWarning = replacedByDeployment ? await cleanupSessionArtifacts(host, session) : null;
     const prev = restoreState(session);
     const warnings = [collected?.warning, cleanupWarning].filter((w): w is string => !!w);
     const logData = finalAuditLogData(
