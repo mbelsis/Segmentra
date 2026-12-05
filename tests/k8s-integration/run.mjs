@@ -459,8 +459,14 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
   const hm = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: admin, expect: 201, body: { policyVersionId: vNone.id, namespace: NS, policyName: 'handmade', allowDenyAll: true } });
   const hmApply = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${hm.networkPolicy.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: '{}' });
   check('refuses to overwrite a policy not created by Segmentra (409)', hmApply.status === 409);
-  const hmRemove = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${hm.networkPolicy.id}/remove`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
-  check('refuses to delete a policy not created by Segmentra (409)', hmRemove.status === 409);
+  // The handmade policy is a deny-all, and removing a deny-all is admin-only: the operator is refused before the ownership check.
+  const hmRemoveOp = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${hm.networkPolicy.id}/remove`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
+  const hmRemoveOpBody = await hmRemoveOp.json().catch(() => ({}));
+  check('an operator cannot delete the deny-all of a policy not created by Segmentra (403 deny_all_requires_admin)', hmRemoveOp.status === 403 && hmRemoveOpBody.error === 'deny_all_requires_admin', `${hmRemoveOp.status} ${hmRemoveOpBody.error ?? ''}`);
+  const hmRemove = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${hm.networkPolicy.id}/remove`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: '{}' });
+  const hmRemoveBody = await hmRemove.json().catch(() => ({}));
+  // The record was never applied by Segmentra, so it is refused as not_applied before the ownership check; either reason refuses.
+  check('refuses to delete a policy not created by Segmentra, even for an admin (409)', hmRemove.status === 409 && ['not_applied', 'not_managed_by_segmentra'].includes(hmRemoveBody.error), `${hmRemove.status} ${hmRemoveBody.error ?? ''}`);
   const stillThere = (await kubectl('get', 'networkpolicy', 'handmade', '-n', NS, '-o', 'jsonpath={.spec.podSelector.matchLabels.app}')).out;
   check('the hand-written policy is untouched', stillThere === 'nothing');
   await kubectl('delete', 'networkpolicy', 'handmade', '-n', NS);

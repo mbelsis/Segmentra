@@ -208,7 +208,8 @@ async function main() {
   check('redeploying restores the rule and the access', d2.status === 'SUCCEEDED' && (await tcp('hmi', PLC, 502)) && (await api('GET', `/compliance/hosts/${gw.id}`, { token: op })).status === 'compliant');
 
   console.log('\nUnassigning a device from the gateway');
-  await api('DELETE', `/iot-assets/${rtu.id}/gateways/${gw.id}`, { token: op });
+  // Removing a gateway that enforces the default deny is admin-only (iot_protection_in_effect).
+  await api('DELETE', `/iot-assets/${rtu.id}/gateways/${gw.id}`, { token: admin });
   c = await cov();
   check('rtu-2 is NO_GATEWAY and plc-1 stays PROTECTED (coverage)', c.by('rtu-2').state === 'NO_GATEWAY' && c.by('plc-1').state === 'PROTECTED', `${c.by('rtu-2').state}`);
   check('until the gateway is redeployed, rtu-2 is still default-denied on the gateway', !(await tcp('hmi', RTU, 102)));

@@ -127,7 +127,9 @@ async function main() {
       const tamperedHtml = await get(op, id, '?format=html');
       check('a stored report that was altered is reported as not intact (JSON and HTML)', tampered.json.integrity.verified === false && /MISMATCH/.test(tamperedHtml.text));
       // Recomputing the unkeyed SHA-256 (all a database writer can do) does not make it verify: the HMAC needs the KEK.
-      const forged = await (async () => { const { createHash } = await import('node:crypto'); const canon = (v) => v === undefined ? 'null' : Array.isArray(v) ? `[${v.map(canon).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}` : JSON.stringify(v); return createHash('sha256').update(canon({ ...c0, generatedBy: 'mallory' }), 'utf8').digest('hex'); })();
+      // The hash covers the stored (unredacted) content: a viewer's read is redacted, so take the full content from an admin read.
+      const fullContent = (await get(admin, base.json.id)).json.content;
+      const forged = await (async () => { const { createHash } = await import('node:crypto'); const canon = (v) => v === undefined ? 'null' : Array.isArray(v) ? `[${v.map(canon).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}` : JSON.stringify(v); return createHash('sha256').update(canon({ ...fullContent, generatedBy: 'mallory' }), 'utf8').digest('hex'); })();
       psql(`UPDATE compliance_reports SET content_sha256 = '${forged}' WHERE id = '${id}'`);
       const rehashed = await get(op, id);
       check('re-hashing the altered content with SHA-256 is still detected (keyed HMAC)', rehashed.json.integrity.sha256Matches === true && rehashed.json.integrity.verified === false);

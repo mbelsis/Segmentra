@@ -260,16 +260,21 @@ async function main() {
     check('the audit log records the revert as automatic, with no user', created.length === 1 && created[0].actor_user_id === null && created[0].metadata?.automatic === true, JSON.stringify(created).slice(0, 200));
   }
 
-  section('4. REVERT when there is nothing to go back to');
+  // Host a still runs expiry-4 v1 (section 3 reverted it there), and REVERT goes back to the last version applied
+  // before the expiring deployment, whatever policy set it belongs to. So this is a cross-set revert, not "nothing to
+  // go back to": every host of this lab has history by now, so NO_PREVIOUS_VERSION is not exercised by this run.
+  section('4. REVERT goes back to a version applied by another policy set');
   {
     const ps = await policySet(['a']);
     const v1 = await version(ps, PORT_V2);
     const dep = await deployAndExpire(v1, ['a'], 'REVERT');
     const d = await waitExpired(dep.id);
-    check('the outcome is NO_PREVIOUS_VERSION', outcomeOf(d).result === 'NO_PREVIOUS_VERSION', JSON.stringify(outcomeOf(d)).slice(0, 200));
-    check('the expired policy stays enforced', traffic('a') === OPEN_V2, traffic('a'));
+    const o = outcomeOf(d);
+    check('the outcome is REVERT_STARTED, back to expiry-4 v1 (the set section 3 used)', o.result === 'REVERT_STARTED' && String(o.message).includes('"expiry-4" v1'), JSON.stringify(o).slice(0, 240));
+    const rev = await finished(o.revertDeploymentId);
+    check('the revert deployment succeeds and a runs the earlier version again', rev.status === 'SUCCEEDED' && traffic('a') === OPEN_V1, `${rev.status} ${traffic('a')}`);
     const hooks = await webhooksFor('POLICY_EXPIRED', dep.id);
-    check('the webhook says so', hooks.length === 1 && hooks[0].data.result === 'NO_PREVIOUS_VERSION');
+    check('the webhook reports the revert', hooks.length === 1 && hooks[0].data.result === 'REVERT_STARTED', JSON.stringify(hooks[0]?.data ?? null).slice(0, 200));
   }
 
   section('5. The version a pending REVERT puts back cannot be archived');
