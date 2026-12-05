@@ -95,7 +95,8 @@ async function lockSection() {
   const release = await Promise.race([lock.acquireHostLocks(ids), sleep(10_000).then(() => null)]);
   check('25 host locks (an Ansible run over 25 hosts) are acquired', typeof release === 'function', `${Date.now() - t0} ms`);
   if (!release) return;
-  const held = psql(`SELECT count(*) || ':' || count(DISTINCT pid) FROM pg_locks WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()`);
+  // The API's own primary-instance lock (application_name segmentra-instance-lock) is not a host lock: leave it out.
+  const held = psql(`SELECT count(*) || ':' || count(DISTINCT l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND l.pid <> pg_backend_pid() AND a.application_name <> 'segmentra-instance-lock'`);
   const [nLocks, nPids] = held.split(':').map(Number);
   check('... all on ONE database connection', nLocks >= 25 && nPids === 1, `${nLocks} advisory locks on ${nPids} connection(s)`);
   // The old code took one connection of the shared pool (max 10) per host: with 10+ hosts every later query hung.
@@ -113,7 +114,7 @@ async function lockSection() {
   const again = await lock.tryAcquireHostLock(ids[7]);
   check('releasing frees every host', typeof again === 'function');
   await again?.();
-  const left = Number(psql(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()`));
+  const left = Number(psql(`SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND l.pid <> pg_backend_pid() AND a.application_name <> 'segmentra-instance-lock'`));
   check('... and no advisory lock is left behind', left === 0, `${left} left`);
   // 12 operations at the same time on different hosts, each holding its lock while it queries (like a deployment).
   const many = await Promise.race([
