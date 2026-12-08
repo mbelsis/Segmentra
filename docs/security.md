@@ -92,6 +92,21 @@ Secrets are decrypted only when Segmentra needs to reach a host (deployments, re
 
   Within one level the highest **priority** wins, then the newest credential (for example a host carrying two tags that both have a credential). Credentials set to *Not assigned (manual use)* are never chosen automatically: they are only used by discovery target sets and for hosts they are explicitly assigned to. Adding a tag-, VLAN- or host-scoped credential therefore only affects the hosts it matches; adding a new global credential changes the default for every host that has nothing more specific. Note that tags can be added by tag rules, so a tag-scoped credential follows those rules too. A credential whose tag, VLAN or host is deleted matches nothing (the list shows it as *(deleted)*).
 
+## API tokens
+
+Scripts and CI authenticate with a personal API token instead of a password (sidebar → **API tokens**, or `POST /api/auth/tokens`).
+
+- The token (`sgm_…`, 256 random bits) is shown once, when it is created. Only its SHA-256 is stored.
+- A token acts as its user with the user's current roles, read from the database on every request. A **read-only** token acts as a viewer and may only send `GET` requests.
+- Tokens expire (7 days to 1 year, default 90 days) and can be revoked by their owner or an admin. A user can hold at most 20 active tokens. Deactivating the user stops all of them; logging out or changing the password does not (revoke the tokens instead).
+- No token can reach user and role administration, LDAP and system settings (`/api/admin`), SSH credentials, the password change or token management itself: those answer `403 session_required`.
+- Only local users can create tokens. A directory (LDAP) user's access is bounded by the LDAP session lifetime, which a long-lived token would defeat.
+- Creating and revoking a token is recorded in the Audit Log (`API_TOKEN_CREATED`, `API_TOKEN_REVOKED`) with the token's name and prefix.
+
+## Metrics endpoint
+
+`GET /api/metrics` returns Prometheus metrics (hosts, deployments and policy versions per status, active log-only sessions, drifted and out-of-date hosts). It exists only when `SEGMENTRA_METRICS_TOKEN` (at least 16 characters) is set, and the scraper must send that value as `Authorization: Bearer …`; otherwise it answers `404`. It exposes counts only: no host names, addresses or user names.
+
 ## Related protections
 
 - **SSH host keys** are checked with "trust on first use" (`StrictHostKeyChecking=accept-new`): a host's key is recorded on the first connection, and later connections are refused if the key changes. The known_hosts file is set with `SEGMENTRA_KNOWN_HOSTS` (default `~/.ssh/known_hosts`; a Docker volume in production). The Ansible executor uses the **same** pinned keys: each run copies that file into its bundle (`/bundles/<id>/known_hosts`, `0600`) and points the runner's SSH at it with `StrictHostKeyChecking=accept-new`; keys the runner accepts for the first time are written back to the API's file and the copy is deleted. The runner's own `/runner/ssh/known_hosts` is only a fallback when no bundle directory is available.
@@ -194,7 +209,9 @@ If you need the Ansible executor, don't apply the `segmentra-app` part of this f
 
 - **Dependencies:** on 2026-12-03, after upgrading `zod` to 4.6, `node-pg-migrate` to 9.0, `ldapts` to 8.2 and `typescript-eslint` to 8.74, `npm audit` reports no critical or high finding and 2 moderate ones: `glob` 13 and its `minimatch` 10, which `node-pg-migrate` 9.0 (the newest release) pins and uses only to list the migration files shipped with Segmentra, with no user-supplied pattern. `express` 5 is a further planned major upgrade. See [upgrade notes](upgrade-notes.md#follow-up-dependency-upgrades). Run `npm audit` yourself before each release. If you put the API behind a proxy, set `TRUST_PROXY` to the exact proxy hop count or addresses, not `true` (the `proxy-addr` advisory concerned trust-subnet matching).
 
-- No built-in TLS or MFA (use a reverse proxy and your identity provider).
+- No built-in TLS, MFA or single sign-on (use a reverse proxy; LDAP is the only directory login).
+- API tokens are bearer secrets: anyone holding one acts as its user until it expires or is revoked. They are limited as described under [API tokens](#api-tokens), but a full-access token of an operator can still create and start deployments.
+- An operator can create a deployment with a short expiry and the **Remove** action, which strips Segmentra's rules from its hosts when it expires, without a second person (it is audited and notified). Set `SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY=true` to reserve that action for admins.
 - No built-in rotation of `SEGMENTRA_KEK_B64`.
 - The SSH user needs full sudo rights on managed hosts (with or without a sudo password).
 - Sessions can only be revoked per user (logout, password change/reset and deactivation end all of that user's sessions), not one browser at a time.

@@ -13,6 +13,7 @@ import { env, parseTrustProxy } from './lib/env.js';
 import { corsOptions } from './lib/cors.js';
 import { pool } from './db/pool.js';
 import { warnIfKekDerivedFromJwtSecret } from './services/crypto.js';
+import { apiTokensRouter } from './routes/api-tokens.js';
 import { authRouter } from './routes/auth.js';
 import { adminRouter } from './routes/admin.js';
 import { healthRouter } from './routes/health.js';
@@ -36,6 +37,7 @@ import { iotAssetsRouter } from './routes/iot-assets.js';
 import { iotExtrasRouter } from './routes/iot-extras.js';
 import { flowCollectorsRouter } from './routes/flow-collectors.js';
 import { enforcementPointsRouter } from './routes/enforcement-points.js';
+import { metricsRouter } from './routes/metrics.js';
 import { notificationsRouter } from './routes/notifications.js';
 import { securityAuditRouter } from './routes/security-audit.js';
 
@@ -55,6 +57,8 @@ const BACKUP_IMPORT_PATH = /^\/api\/backup\/import\/?$/i;
 app.use((req, res, next) => (BACKUP_IMPORT_PATH.test(req.path) ? next() : jsonBody(req, res, next)));
 
 app.use('/api/health', healthRouter);
+app.use('/api/metrics', metricsRouter);
+app.use('/api/auth/tokens', apiTokensRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/backup', backupRouter);
@@ -328,6 +332,36 @@ function startPrimaryTasks(): void {
     const { processExpiredTestSessions } = await import('./lib/policy-test-session.js');
     await processExpiredTestSessions();
   }, true);
+
+  // Out-of-date policies (every SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES, default 10; database and compiler only):
+  // hosts whose deployed rules no longer match what their version compiles to with today's inventory.
+  void import('./services/policy-staleness.js').then(({ stalenessIntervalMinutes, runStalenessCheck }) => {
+    const minutes = stalenessIntervalMinutes();
+    if (minutes <= 0 || jobTimers.length === 0) return;
+    every(minutes * 60 * 1000, 'Policy Staleness', async () => {
+      const r = await runStalenessCheck();
+      // eslint-disable-next-line no-console
+      if (r.newlyOutdated.length > 0) console.log(`[Policy Staleness] ${r.newlyOutdated.length} host(s) became out of date (${r.outdated + r.errors} of ${r.checked} in total)`);
+    });
+  }).catch((e) => {
+    // eslint-disable-next-line no-console
+    console.error('[Policy Staleness] Error starting:', e);
+  });
+
+  // Scheduled drift detection (off unless SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES is set): read-only SSH check of every
+  // host with a deployed policy; newly drifted hosts get an audit event and one COMPLIANCE_DRIFT notification per run.
+  void import('./services/drift-monitor.js').then(({ driftCheckIntervalMinutes, runDriftMonitor }) => {
+    const minutes = driftCheckIntervalMinutes();
+    if (minutes <= 0 || jobTimers.length === 0) return;
+    every(minutes * 60 * 1000, 'Drift Monitor', async () => {
+      const r = await runDriftMonitor();
+      // eslint-disable-next-line no-console
+      if (r.newlyDrifted.length > 0 || r.resolved.length > 0) console.log(`[Drift Monitor] ${r.checked} host(s) checked: ${r.newlyDrifted.length} newly drifted, ${r.resolved.length} resolved`);
+    });
+  }).catch((e) => {
+    // eslint-disable-next-line no-console
+    console.error('[Drift Monitor] Error starting:', e);
+  });
 
   // Retention of operational logs (notification log, integration events, security-audit results): daily.
   every(24 * 60 * 60 * 1000, 'Log Retention', () => callHook(() => import('./services/notifications.js'), 'pruneOperationalLogs'), true);

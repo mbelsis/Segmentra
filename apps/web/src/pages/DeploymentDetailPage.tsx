@@ -203,7 +203,7 @@ export function DeploymentDetailPage() {
           </button>
           <h2>Deployment Details</h2>
           {deployment.policy_set_name && (
-            <div style={{ color: '#5c4633', marginTop: 2 }}>{deployment.policy_set_name} v{deployment.version_number}</div>
+            <div style={{ color: '#5c4633', marginTop: 2 }}>{deployment.policy_set_name} v{deployment.version_number}{deployment.base_policy_set_name ? ` on top of ${deployment.base_policy_set_name} v${deployment.base_version_number}` : ''}</div>
           )}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -377,11 +377,13 @@ export function DeploymentDetailPage() {
           )}
           {deployment.expiry_outcome && (() => {
             const o = typeof deployment.expiry_outcome === 'string' ? JSON.parse(deployment.expiry_outcome) : deployment.expiry_outcome;
-            const good = ['REMOVED', 'REVERT_STARTED', 'NOTIFIED', 'NOTHING_TO_REMOVE', 'NO_HOSTS'].includes(o.result);
+            const good = ['REMOVED', 'REVERT_STARTED', 'NOTIFIED', 'NOTHING_TO_REMOVE', 'NOTHING_TO_REVERT', 'NO_HOSTS'].includes(o.result);
             const resultLabels: Record<string, string> = {
               NOTIFIED: 'Notified',
               REMOVED: 'Rules removed',
-              REMOVE_PARTIAL: 'Removal partially failed',
+              REMOVE_PARTIAL: 'Not removed from some hosts',
+              REMOVE_NOT_VERIFIED: 'Not removed: outcome on the hosts unknown',
+              NOTHING_TO_REVERT: 'No revert needed',
               REMOVE_FAILED: 'Removal failed',
               NOTHING_TO_REMOVE: 'Nothing to remove',
               REVERT_STARTED: 'Revert started',

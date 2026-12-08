@@ -6,6 +6,7 @@ import {
 import { activeFirewallSession } from '../services/host-lock.js';
 import { parseFirewallLogs, parseLogTimestamp, expandRuleLabel } from '../services/log-parser.js';
 import { pool } from '../db/pool.js';
+import { auditRequest } from '../services/audit.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { getSshCredentialForHost, sshAuthFields, type MaterializedSshCredential } from '../services/ssh-credentials.js';
 
@@ -378,6 +379,51 @@ complianceRouter.get('/hosts/:hostId/firewall-logs', async (req, res) => {
   } finally {
     cred?.cleanup();
   }
+});
+
+/**
+ * Scheduled drift detection (services/drift-monitor.ts).
+ * GET /compliance/drift: the stored result of the last automatic check per host and the schedule.
+ * POST /compliance/drift/run: start a run now (in the background); 409 when one is already in progress.
+ */
+complianceRouter.get('/drift', async (_req, res) => {
+  const { listDriftStatus, driftCheckIntervalMinutes, driftRunInProgress } = await import('../services/drift-monitor.js');
+  const hosts = await listDriftStatus();
+  return res.json({
+    intervalMinutes: driftCheckIntervalMinutes(),
+    running: driftRunInProgress(),
+    drifted: hosts.filter((h: any) => h.status === 'drifted').length,
+    hosts,
+  });
+});
+
+complianceRouter.post('/drift/run', async (req, res) => {
+  const { runDriftMonitor, driftRunInProgress } = await import('../services/drift-monitor.js');
+  if (driftRunInProgress()) return res.status(409).json({ error: 'drift_run_in_progress', message: 'a drift check is already running' });
+  await auditRequest(req, { action: 'COMPLIANCE_DRIFT_RUN', entityType: 'system', entityId: '00000000-0000-0000-0000-000000000000', metadata: {} });
+  void runDriftMonitor({ triggeredBy: req.auth?.userId ?? 'manual' }).catch((e) => {
+    // eslint-disable-next-line no-console
+    console.error('[Drift Monitor] manual run failed:', e?.message ?? e);
+  });
+  return res.status(202).json({ started: true });
+});
+
+/**
+ * Out-of-date policies (services/policy-staleness.ts): hosts whose deployed rules no longer match what their version
+ * compiles to with today's inventory. Database and compiler only; no host is contacted.
+ * GET /compliance/outdated: the stored result. POST /compliance/outdated/run: recompute now and return it.
+ */
+complianceRouter.get('/outdated', async (_req, res) => {
+  const { listOutdatedHosts, stalenessIntervalMinutes } = await import('../services/policy-staleness.js');
+  const hosts = await listOutdatedHosts();
+  const last = await pool.query(`SELECT max(checked_at) AS checked_at, count(*)::int AS hosts FROM host_policy_staleness`);
+  return res.json({ intervalMinutes: stalenessIntervalMinutes(), checkedAt: last.rows[0]?.checked_at ?? null, hostsChecked: last.rows[0]?.hosts ?? 0, hosts });
+});
+
+complianceRouter.post('/outdated/run', async (_req, res) => {
+  const { runStalenessCheck, listOutdatedHosts } = await import('../services/policy-staleness.js');
+  const summary = await runStalenessCheck();
+  return res.json({ summary, hosts: await listOutdatedHosts() });
 });
 
 export default complianceRouter;

@@ -19,14 +19,14 @@ function parseConfigJson(text: string): { ok: true; value: Record<string, unknow
 const EVENT_TYPES = [
   'POLICY_SUBMITTED', 'POLICY_APPROVED', 'POLICY_REJECTED',
   'DEPLOYMENT_STARTED', 'DEPLOYMENT_COMPLETED', 'DEPLOYMENT_FAILED',
-  'COMPLIANCE_DRIFT', 'POLICY_EXPIRING_SOON', 'POLICY_EXPIRED',
+  'COMPLIANCE_DRIFT', 'POLICY_OUT_OF_DATE', 'POLICY_EXPIRING_SOON', 'POLICY_EXPIRED',
   'EXCESSIVE_RULES_DETECTED', 'AUDIT_RESTORE_FAILED', 'FIREWALL_SESSION_STARTED',
 ];
 
 const CHANNEL_TYPES = [
   { value: 'slack', label: 'Slack', active: true, configHint: '{"webhookUrl": "https://hooks.slack.com/services/T.../B.../xxx"}', description: 'Send color-coded notifications to a Slack channel via incoming webhook' },
   { value: 'webhook', label: 'HTTP Webhook', active: true, configHint: '{"url": "https://your-endpoint.com/webhook", "authHeader": "Bearer your-token"}', description: 'POST JSON payloads to any HTTP endpoint (SIEM, PagerDuty, custom)' },
-  { value: 'email', label: 'Email (planned)', active: false, configHint: '{"to": "admin@company.com"}', description: 'Not yet implemented — requires SMTP configuration' },
+  { value: 'email', label: 'Email', active: true, configHint: '{"to": "secops@company.com"}', description: 'Plain-text email through the SMTP server set on the API (SEGMENTRA_SMTP_URL, SEGMENTRA_SMTP_FROM)' },
 ];
 
 export function NotificationsPage() {

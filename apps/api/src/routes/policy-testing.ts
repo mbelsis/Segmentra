@@ -1,3 +1,4 @@
+import { currentBaseVersionIdOrNull, layeredRuleRows } from '../services/policy-layers.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import fs from 'node:fs';
@@ -258,6 +259,8 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
     );
     // What was tested: Analyze compares this with the version's rules at analysis time (G-13).
     await pool.query(`UPDATE policy_test_sessions SET rules_hash = $2 WHERE id = $1`, [session.id, testedRulesHash(versions[0], rules)]);
+    // What a deployment would put on the host: the version's rules on top of its base set's newest approved version.
+    const layeredRules = await layeredRuleRows(pool, b.policyVersionId, await currentBaseVersionIdOrNull(pool, b.policyVersionId));
 
     // Resolve TAG/VLAN/HOST sources to IP sets (same pattern as render.ts)
     const sets: Record<string, string[]> = {};
@@ -296,7 +299,7 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
           : { type: 'INTERFACE_ROLE' as const, roles: (v.interface_scope_roles ?? []) as string[] };
 
     const compiledRules = await Promise.all(
-      rules.map(async (r: any) => {
+      layeredRules.map(async (r: any) => {
         const ruleScope =
           r.interface_scope_type === 'ALL_INTERFACES'
             ? { type: 'ALL_INTERFACES' as const }
@@ -324,7 +327,7 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
         };
       })
     );
-    await addDestinationSets(rules, sets);
+    await addDestinationSets(layeredRules, sets);
     const protectedDestinations = await getProtectedDestinations(host.id);
 
     let compiled;
@@ -335,6 +338,7 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
           hostname: host.hostname,
           mgmtIp: host.mgmt_ip ? String(host.mgmt_ip) : null,
           sshPort: host.ssh_port ? Number(host.ssh_port) : undefined,
+          sshListenPort: host.ssh_listen_port ? Number(host.ssh_listen_port) : undefined,
           firewallBackend: backend,
           interfaces: (host.interfaces || []).map((i: any) => ({ name: i.name, role: i.role, enabled: i.enabled })),
         },

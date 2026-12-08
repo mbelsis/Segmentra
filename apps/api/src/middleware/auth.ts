@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 
 import { pool } from '../db/pool.js';
+import { API_TOKEN_TOUCH_INTERVAL_SECONDS, hashApiToken, isApiToken } from '../services/api-tokens.js';
 import { sessionClaims } from '../services/jwt.js';
 
 export type AuthUser = {
@@ -9,6 +10,9 @@ export type AuthUser = {
   userId: string | null;
   /** users.token_version of the session (set by requireAuth). */
   tokenVersion?: number;
+  /** Set when the request was authenticated with a personal API token (api_tokens.id) instead of a session. */
+  apiTokenId?: string;
+  apiTokenScope?: 'full' | 'read_only';
 };
 
 declare global {
@@ -35,6 +39,8 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const m = h.match(/^Bearer\s+(.+)$/i);
   if (!m) return res.status(401).json({ error: 'missing_token' });
 
+  if (isApiToken(m[1])) return apiTokenAuth(m[1], req, res, next);
+
   const claims = sessionClaims(m[1]);
   if (!claims || !UUID_RE.test(claims.uid)) return res.status(401).json({ error: 'invalid_token' });
 
@@ -58,6 +64,65 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   }).catch(() => {
     return res.status(500).json({ error: 'auth_check_failed' });
   });
+}
+
+const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/**
+ * Paths no API token may call, whatever its user's roles: user, role, LDAP and system administration, SSH credentials,
+ * and the account's own credentials (password, API tokens). These need a person signed in at a browser, so a leaked
+ * automation token cannot create accounts, read out which credentials exist or mint further tokens.
+ */
+export const API_TOKEN_DENIED_PATH = /^\/api\/(admin|ssh-credentials|auth\/tokens|auth\/change-password)(\/|\?|$)/i;
+
+/**
+ * Personal API token (services/api-tokens.ts): looked up by its SHA-256, it must not be revoked or expired and its user
+ * must be active. Roles are the user's current roles; a 'read_only' token acts as a viewer and may only send read
+ * requests. Unknown, revoked and expired tokens all answer `invalid_token`. Administration paths are refused outright
+ * (API_TOKEN_DENIED_PATH).
+ */
+function apiTokenAuth(token: string, req: Request, res: Response, next: NextFunction) {
+  if (API_TOKEN_DENIED_PATH.test(req.originalUrl ?? '')) {
+    return res.status(403).json({ error: 'session_required', message: 'this action needs a signed-in session, not an API token' });
+  }
+  pool.query(
+    `SELECT t.id AS token_id, t.scope, t.last_used_at, u.id, u.username, u.is_active, u.token_version,
+            COALESCE(array_agg(r.name) FILTER (WHERE r.name IS NOT NULL), '{}') AS roles
+       FROM api_tokens t
+       JOIN users u ON u.id = t.user_id
+       LEFT JOIN user_roles ur ON ur.user_id = u.id
+       LEFT JOIN roles r ON r.id = ur.role_id
+      WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > now()
+      GROUP BY t.id, u.id`,
+    [hashApiToken(token)]
+  ).then(({ rows }) => {
+    const u = rows[0];
+    if (!u) return res.status(401).json({ error: 'invalid_token' });
+    if (!u.is_active) return res.status(401).json({ error: 'user_disabled' });
+    const readOnly = u.scope === 'read_only';
+    if (readOnly && !READ_METHODS.has(req.method)) {
+      return res.status(403).json({ error: 'read_only_token', message: 'this API token is read-only' });
+    }
+    const roles: string[] = readOnly ? (u.roles.length > 0 ? ['viewer'] : []) : u.roles;
+    req.auth = { username: u.username, roles, userId: u.id, tokenVersion: Number(u.token_version), apiTokenId: u.token_id, apiTokenScope: readOnly ? 'read_only' : 'full' };
+    const last = u.last_used_at ? new Date(u.last_used_at).getTime() : 0;
+    if (Date.now() - last > API_TOKEN_TOUCH_INTERVAL_SECONDS * 1000) {
+      void pool.query(`UPDATE api_tokens SET last_used_at = now() WHERE id = $1`, [u.token_id]).catch(() => undefined);
+    }
+    return next();
+  }).catch(() => {
+    return res.status(500).json({ error: 'auth_check_failed' });
+  });
+}
+
+/**
+ * For actions that need a person at a browser: refuses requests authenticated with an API token (managing API tokens,
+ * changing the password), so a leaked token cannot mint further credentials or lock its owner out.
+ */
+export function requireSession(req: Request, res: Response, next: NextFunction) {
+  if (!req.auth) return res.status(401).json({ error: 'missing_token' });
+  if (req.auth.apiTokenId) return res.status(403).json({ error: 'session_required', message: 'this action needs a signed-in session, not an API token' });
+  return next();
 }
 
 export function requireRole(...roles: string[]) {

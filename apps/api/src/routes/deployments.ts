@@ -12,6 +12,7 @@ import { compileHostPolicy, firewallBackend, type FirewallBackend, type RuleDire
 import { DEFAULT_ANSIBLE_TIMEOUT_MS, SEGMENTRA_MANAGER_PY } from '@segmentra/executor';
 import { parseAnsibleRecap, runAnsiblePlaybook, runSshDeployment, checkHostReadiness, checkHostPersistence, checkPrivateKey, persistenceSummary, readHostFirewallRules, type AnsibleAgentKey, type PersistenceResult, type SshHost, type SshHostInfo } from '@segmentra/executor';
 
+import { PolicyLayerError, baseVersionProblem, currentBaseVersionId, layeredRuleRows } from '../services/policy-layers.js';
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
 import { clampPagination, countHostStatuses, finalDeploymentStatus, hostDeploymentTimeoutMs, isSafeAnsibleUsername, type FinalDeploymentStatus, type HostStatusCounts } from '../lib/deployment-status.js';
@@ -53,9 +54,29 @@ function truncateMessage(msg: string, max = 500): string {
  * deployment that expired (they show REVERT_QUEUED until then). A host the revert left alone because a later deployment
  * had replaced the expired rules meanwhile (REVERT_SUPERSEDED_PREFIX) is SKIPPED there, like at expiry time.
  */
+/** Prefix of the expiry message written on the expired deployment's host when its automatic revert failed. */
+export const REVERT_FAILED_PREFIX = 'Automatic revert failed: ';
+
+/**
+ * SQL ($1 = the expired deployment): refresh the revert part of its stored expiry outcome from its host rows, after a
+ * revert deployment recorded (or, on a retry, corrected) its result. Only an outcome that is already stored: a claim
+ * without one is still being processed and must stay resumable (expiry_outcome IS NULL is the "unfinished" marker).
+ */
+export const REFRESH_REVERT_OUTCOME_SQL = `
+  UPDATE deployments e
+     SET expiry_outcome = e.expiry_outcome || jsonb_build_object(
+           'revertHostCounts', (SELECT jsonb_build_object(
+                                  'reverted', COUNT(*) FILTER (WHERE x.expiry_status = 'REVERTED'),
+                                  'failed', COUNT(*) FILTER (WHERE x.expiry_status = 'FAILED'),
+                                  'queued', COUNT(*) FILTER (WHERE x.expiry_status = 'REVERT_QUEUED'),
+                                  'skipped', COUNT(*) FILTER (WHERE x.expiry_status = 'SKIPPED'))
+                                 FROM deployment_hosts x WHERE x.deployment_id = e.id),
+           'revertOutcomeUpdatedAt', now()::text)
+   WHERE e.id = $1 AND e.expiry_outcome IS NOT NULL AND e.expiry_action = 'REVERT'`;
+
 async function recordRevertOutcome(revertDeploymentId: string): Promise<void> {
   try {
-    await pool.query(
+    const upd = await pool.query(
       `UPDATE deployment_hosts orig
           SET expiry_status = CASE WHEN rev.status = 'SUCCEEDED' THEN 'REVERTED'
                                    WHEN rev.status = 'SKIPPED' AND rev.message LIKE $2::text || '%' THEN 'SKIPPED'
@@ -63,7 +84,7 @@ async function recordRevertOutcome(revertDeploymentId: string): Promise<void> {
               expiry_message = CASE WHEN rev.status = 'SUCCEEDED'
                                     THEN 'Previous version redeployed by deployment ' || d.id::text
                                     WHEN rev.status = 'SKIPPED' AND rev.message LIKE $2::text || '%' THEN rev.message
-                                    ELSE 'Automatic revert failed: ' || COALESCE(rev.message, rev.status) END,
+                                    ELSE $3::text || COALESCE(rev.message, rev.status) END,
               expiry_processed_at = now()
          FROM deployments d
          JOIN deployment_hosts rev ON rev.deployment_id = d.id
@@ -71,10 +92,16 @@ async function recordRevertOutcome(revertDeploymentId: string): Promise<void> {
           AND d.revert_of_deployment_id IS NOT NULL
           AND orig.deployment_id = d.revert_of_deployment_id
           AND orig.host_id = rev.host_id
-          AND orig.expiry_status = 'REVERT_QUEUED'
-          AND rev.status IN ('SUCCEEDED', 'FAILED', 'SKIPPED')`,
-      [revertDeploymentId, REVERT_SUPERSEDED_PREFIX]
+          -- Still waiting for the revert, or an earlier attempt of this revert deployment failed there and it was
+          -- retried (retry-failed): the retry's result replaces the recorded failure.
+          AND (orig.expiry_status = 'REVERT_QUEUED'
+               OR (orig.expiry_status = 'FAILED' AND orig.expiry_message LIKE $3::text || '%'))
+          AND rev.status IN ('SUCCEEDED', 'FAILED', 'SKIPPED')
+        RETURNING orig.deployment_id`,
+      [revertDeploymentId, REVERT_SUPERSEDED_PREFIX, REVERT_FAILED_PREFIX]
     );
+    const expiredId = upd.rows[0]?.deployment_id;
+    if (expiredId) await pool.query(REFRESH_REVERT_OUTCOME_SQL, [expiredId]);
   } catch (e) {
     // eslint-disable-next-line no-console
     console.error('[expiry] could not record revert outcome:', (e as Error)?.message ?? e);
@@ -93,7 +120,7 @@ async function markVersionDeployed(client: { query: (text: string, params?: any[
 export class VersionChangedSinceApprovalError extends Error {
   readonly code = 'version_changed_since_approval';
   constructor(versionLabel = 'The policy version') {
-    super(`${versionLabel} no longer matches what was approved: its rules or interface scope changed after the approval (approved_rules_hash mismatch). Nothing was deployed; submit and approve the version again.`);
+    super(`${versionLabel} no longer matches what was approved: its rules, its interface scope or the base policy set it builds on changed after the approval (approved_rules_hash mismatch). Nothing was deployed; submit and approve the version again.`);
     this.name = 'VersionChangedSinceApprovalError';
   }
 }
@@ -170,6 +197,23 @@ async function failDeployment(
   // An automatic expiry REVERT that failed to start (e.g. host lock timeout) must not leave the expired deployment's
   // hosts REVERT_QUEUED forever.
   await recordRevertOutcome(deploymentId);
+}
+
+/**
+ * Close an automatic expiry REVERT deployment that is still QUEUED but can never start (its start claim was refused:
+ * past its inherited expiry time). It becomes FAILED, its hosts FAILED with `message`, and the hosts of the expired
+ * deployment go from REVERT_QUEUED to FAILED (recordRevertOutcome, through failDeployment), audited and notified.
+ * Returns false when it is not a QUEUED revert deployment (nothing is changed then).
+ */
+export async function closeUnstartableRevert(revertDeploymentId: string, message: string): Promise<boolean> {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM deployments WHERE id=$1 AND status='QUEUED' AND revert_of_deployment_id IS NOT NULL`,
+    [revertDeploymentId]
+  );
+  if (!rows[0]) return false;
+  await failDeployment(revertDeploymentId, message, { fromStatuses: ['QUEUED'], reason: 'revert_not_startable' });
+  const after = await pool.query(`SELECT status FROM deployments WHERE id=$1`, [revertDeploymentId]);
+  return after.rows[0]?.status === 'FAILED' || after.rows[0]?.status === 'PARTIAL';
 }
 
 /**
@@ -635,6 +679,16 @@ const createDeploymentSchema = z.object({
   expiryAction: z.enum(['NOTIFY_ONLY', 'REMOVE', 'REVERT']).optional().default('NOTIFY_ONLY'), // What to do on expiry
 });
 
+/**
+ * SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY=true: only admins may create a deployment with expiryAction REMOVE. Such a
+ * deployment strips Segmentra's rules from its hosts when it expires, which is otherwise possible for one operator with
+ * no second person involved (removing rules by hand is admin-only). Off by default: no extra approval step, so small
+ * teams keep one simple flow; installations that separate duties turn it on.
+ */
+export function expiryRemoveAdminOnly(envVars: Record<string, string | undefined> = process.env): boolean {
+  return String(envVars.SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY ?? '').trim().toLowerCase() === 'true';
+}
+
 /** Clock skew tolerated for a schedule "now" chosen in a browser. */
 const SCHEDULE_SKEW_MS = 60_000;
 
@@ -848,6 +902,39 @@ async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string 
   return reason;
 }
 
+/** Hosts the create-time safety check looks at (see safetySampleHostIds). */
+export const SAFETY_CHECK_SAMPLE_SIZE = 5;
+
+/**
+ * The targets the create-time safety check compiles for: the first SAFETY_CHECK_SAMPLE_SIZE by id. Sorted, so the same
+ * target set always gets the same sample (the target queries return ids in no particular order, and a FULL deployment
+ * was refused or accepted depending on which hosts happened to come first).
+ */
+export function safetySampleHostIds(targetIds: string[]): string[] {
+  return [...new Set(targetIds.map(String))].sort().slice(0, SAFETY_CHECK_SAMPLE_SIZE);
+}
+
+/**
+ * Message of the 400 `safety_check_failed`, saying what failed. The check refuses for three reasons, none of which is
+ * "a rule blocks management SSH" (the compiled baseline accepts management SSH before any policy rule): the policy does
+ * not compile for a checked host, the management VLAN setting is unusable, or the version is gone.
+ */
+export function safetyCheckFailureMessage(
+  check: { errors: string[]; errorKinds?: string[] },
+  sample: { checked: number; targets: number }
+): string {
+  const kinds = new Set(check.errorKinds ?? []);
+  const detail = check.errors.slice(0, 3).join('; ') + (check.errors.length > 3 ? `; and ${check.errors.length - 3} more` : '');
+  const of = sample.targets > sample.checked ? `${sample.checked} of the ${sample.targets} target hosts were checked` : `all ${sample.targets} target host(s) were checked`;
+  if (kinds.has('management_vlan_invalid')) {
+    return `The deployment was not created: the management VLAN setting cannot be used, so management SSH access could not be guaranteed. ${detail}`;
+  }
+  if (kinds.has('compile_error')) {
+    return `The deployment was not created: the policy does not compile for ${check.errors.length} of the hosts checked (${of}). ${detail}`;
+  }
+  return `The deployment was not created: the safety check failed (${of}). ${detail}`;
+}
+
 async function resolveTargets(q: { tags: string[]; vlans: string[]; hosts: string[] }) {
   const ids = new Set<string>();
   
@@ -884,6 +971,13 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
   const b = parsed.data;
 
+  if (b.expiresAt && b.expiryAction === 'REMOVE' && expiryRemoveAdminOnly() && !req.auth!.roles.includes('admin')) {
+    return res.status(403).json({
+      error: 'expiry_remove_requires_admin',
+      message: 'On this installation only an admin can create a deployment whose expiry removes the rules from the hosts. Choose Notify Only or Revert, or ask an admin.',
+    });
+  }
+
   // Validate that the policy version is APPROVED (or already DEPLOYED elsewhere)
   const versionRes = await pool.query(`SELECT status FROM policy_versions WHERE id=$1`, [b.policyVersionId]);
   if (!versionRes.rows[0]) {
@@ -898,6 +992,19 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   // What is deployed must be what was approved (approved_rules_hash, stored at approve).
   if (await versionChangedSinceApproval(b.policyVersionId)) {
     const e = new VersionChangedSinceApprovalError();
+    return res.status(409).json({ error: e.code, message: e.message });
+  }
+
+  // Policy layering: the base set's newest approved version is fixed for this deployment now.
+  let basePolicyVersionId: string | null = null;
+  try {
+    basePolicyVersionId = await currentBaseVersionId(pool, b.policyVersionId);
+  } catch (e) {
+    if (e instanceof PolicyLayerError) return res.status(e.status).json({ error: e.code, message: e.message });
+    throw e;
+  }
+  if (basePolicyVersionId && (await versionChangedSinceApproval(basePolicyVersionId))) {
+    const e = new VersionChangedSinceApprovalError('The base policy version');
     return res.status(409).json({ error: e.code, message: e.message });
   }
 
@@ -944,7 +1051,7 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
     safetyCheck = await Promise.race([
       checkDeploymentSafety({
         policyVersionId: b.policyVersionId,
-        hostIds: targetIds.slice(0, 5), // Check a sample of hosts to limit latency
+        hostIds: safetySampleHostIds(targetIds), // a fixed sample of the targets, to limit latency
         userIp: req.ip
       }),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('safety_check_timeout')), 10000))
@@ -958,7 +1065,7 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   if (safetyCheck && b.mode === 'FULL' && !safetyCheck.sshAccessPreserved && safetyCheck.errors.length > 0) {
     return res.status(400).json({
       error: 'safety_check_failed',
-      message: 'Deployment would block SSH access from management VLAN',
+      message: safetyCheckFailureMessage(safetyCheck, { checked: safetySampleHostIds(targetIds).length, targets: targetIds.length }),
       safetyCheck
     });
   }
@@ -1026,10 +1133,10 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, requires_approval, approval_reason)
+      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, requires_approval, approval_reason, base_policy_version_id)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
        RETURNING *`,
-      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason]
+      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason, basePolicyVersionId]
     );
     deployment = rows[0];
     await client.query(
@@ -1226,12 +1333,15 @@ deploymentsRouter.get('/deployments', requireRole('viewer', 'operator', 'approve
 deploymentsRouter.get('/deployments/:deploymentId', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
   const { rows } = await pool.query(
     `SELECT d.*, u.username AS created_by_username, u.display_name AS created_by_display_name,
-            ua.username AS approved_by_username, ps.name AS policy_set_name, pv.version_number
+            ua.username AS approved_by_username, ps.name AS policy_set_name, pv.version_number,
+            bps.name AS base_policy_set_name, bpv.version_number AS base_version_number
      FROM deployments d
      LEFT JOIN users u ON u.id = d.created_by
      LEFT JOIN users ua ON ua.id = d.approved_by
      LEFT JOIN policy_versions pv ON pv.id = d.policy_version_id
      LEFT JOIN policy_sets ps ON ps.id = pv.policy_set_id
+     LEFT JOIN policy_versions bpv ON bpv.id = d.base_policy_version_id
+     LEFT JOIN policy_sets bps ON bps.id = bpv.policy_set_id
      WHERE d.id=$1`,
     [req.params.deploymentId]
   );
@@ -1496,7 +1606,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
 
   // Only hosts still waiting to be deployed (supports resume and retry-failed)
   const hostRows = await pool.query(
-    `SELECT h.id, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend
+    `SELECT h.id, h.hostname, h.mgmt_ip, h.ssh_port, h.ssh_listen_port, h.firewall_backend
      FROM deployment_hosts dh
      JOIN hosts h ON h.id = dh.host_id
      WHERE dh.deployment_id=$1 AND h.enabled=true AND dh.status='PENDING'
@@ -1512,15 +1622,8 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
   const v = vRes.rows[0];
   if (!v) throw new Error('policy_version_not_found');
 
-  const rRes = await pool.query(
-    `SELECT id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment,
-            use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-            destination_type, destination_value
-     FROM policy_rules
-     WHERE policy_version_id=$1
-     ORDER BY order_index ASC, id ASC`,
-    [dep.policy_version_id]
-  );
+  // The version's rules, on top of the base version recorded for this deployment (policy layering).
+  const rRes = { rows: await layeredRuleRows(pool, String(dep.policy_version_id), dep.base_policy_version_id ?? null) };
 
   const policyInterfaceScope =
     v.interface_scope_type === 'ALL_INTERFACES'
@@ -1671,6 +1774,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
             hostname: h.hostname,
             mgmtIp: h.mgmt_ip ? String(h.mgmt_ip) : null,
             sshPort: h.ssh_port ? Number(h.ssh_port) : undefined,
+            sshListenPort: h.ssh_listen_port ? Number(h.ssh_listen_port) : undefined,
             firewallBackend: backend,
             interfaces: ifsRes.rows.map((i: any) => ({ name: i.name, role: i.role, enabled: i.enabled }))
           },
@@ -1861,6 +1965,27 @@ export function rolloutHaltReason(o: { mode: string; canarySize: number; batchSi
   return null;
 }
 
+/** SQL expression (on a deployments row): its own expiry time has passed. */
+export const PAST_EXPIRY_SQL = '(expires_at IS NOT NULL AND expires_at <= now())';
+
+/** Message of hosts a run did not start because the deployment's expiry time passed while it was running. */
+export const EXPIRED_DURING_RUN_MESSAGE = 'Not deployed: the deployment passed its expiry time while it was running';
+
+/**
+ * Skip every host of a running deployment that has not been started, once its expiry time has passed. Not a
+ * "Rollout halted:" message: retry-failed must not pick these hosts up (a retry is refused past the expiry anyway).
+ */
+async function skipHostsPastExpiry(deploymentId: string): Promise<number> {
+  const r = await pool.query(
+    `UPDATE deployment_hosts SET status='SKIPPED', finished_at=now(), message=$2
+      WHERE deployment_id=$1 AND status='PENDING'
+        AND EXISTS (SELECT 1 FROM deployments WHERE id=$1 AND status='RUNNING' AND ${PAST_EXPIRY_SQL})
+      RETURNING host_id`,
+    [deploymentId, EXPIRED_DURING_RUN_MESSAGE]
+  );
+  return r.rows.length;
+}
+
 async function updateProgress(deploymentId: string, progress: Record<string, any>) {
   await pool.query(`UPDATE deployments SET progress = $2 WHERE id = $1`, [deploymentId, JSON.stringify(progress)]);
 }
@@ -1952,6 +2077,10 @@ async function executeDeploymentStartInner(
     if (await versionChangedSinceApproval(String(versionRes.rows[0].policy_version_id))) {
       throw new VersionChangedSinceApprovalError();
     }
+    // Policy layering: the base version recorded at creation must still be deployable and unchanged.
+    const baseRow = await pool.query(`SELECT base_policy_version_id FROM deployments WHERE id=$1`, [deploymentId]);
+    const baseProblem = await baseVersionProblem(pool, baseRow.rows[0]?.base_policy_version_id ?? null, (id) => versionChangedSinceApproval(id));
+    if (baseProblem) throw new Error(baseProblem);
 
     // Get executor setting
     const executorRes = await pool.query(
@@ -2047,7 +2176,15 @@ async function executeDeploymentStartInner(
           break;
         }
         // Stop between hosts if the deployment was paused/stopped/cancelled
-        const statusCheck = await pool.query(`SELECT status FROM deployments WHERE id = $1`, [deploymentId]);
+        const statusCheck = await pool.query(`SELECT status, ${PAST_EXPIRY_SQL} AS past_expiry FROM deployments WHERE id = $1`, [deploymentId]);
+        // The deployment's own expiry time passed during the run: no further host gets the (now expired) policy. The
+        // hosts already deployed are handled by the expiry job once this run has finalized.
+        if (statusCheck.rows[0]?.past_expiry === true && statusCheck.rows[0]?.status === 'RUNNING') {
+          const n = await skipHostsPastExpiry(deploymentId);
+          warnings.push(`${EXPIRED_DURING_RUN_MESSAGE} (${n} host(s))`);
+          allStdout.push(`=== ${EXPIRED_DURING_RUN_MESSAGE} (${n} host(s) not deployed) ===\n`);
+          break;
+        }
         if (shuttingDown) {
           allStdout.push(`=== ${h.hostname} ===\nNot processed (API shutting down)\n`);
           continue; // recorded by interruptActiveDeployments
@@ -2104,7 +2241,7 @@ async function executeDeploymentStartInner(
           const claim = await pool.query(
             `UPDATE deployment_hosts SET status='RUNNING', started_at=now(), finished_at=NULL, message=NULL
              WHERE deployment_id=$1 AND host_id=$2 AND status='PENDING'
-               AND EXISTS (SELECT 1 FROM deployments WHERE id=$1 AND status='RUNNING')
+               AND EXISTS (SELECT 1 FROM deployments WHERE id=$1 AND status='RUNNING' AND NOT ${PAST_EXPIRY_SQL})
              RETURNING host_id`,
             [deploymentId, h.id]
           );
@@ -2112,7 +2249,15 @@ async function executeDeploymentStartInner(
         } finally {
           if (!claimed) await releaseHostLock();
         }
-        if (!claimed) continue;
+        if (!claimed) {
+          // Expired while this host waited for its lock (a no-op when the claim failed for another reason).
+          const n = await skipHostsPastExpiry(deploymentId);
+          if (n > 0) {
+            warnings.push(`${EXPIRED_DURING_RUN_MESSAGE} (${n} host(s))`);
+            allStdout.push(`=== ${EXPIRED_DURING_RUN_MESSAGE} (${n} host(s) not deployed) ===\n`);
+          }
+          continue;
+        }
 
         try {
         const policyFile = hostPolicyFiles.get(h.id)!;
@@ -2219,6 +2364,13 @@ async function executeDeploymentStartInner(
     }
     let marked: { rows: any[] };
     try {
+      // The lock wait can be long: when the deployment's own expiry time passed meanwhile, nothing is deployed.
+      const expiryCheck = await pool.query(`SELECT status, ${PAST_EXPIRY_SQL} AS past_expiry FROM deployments WHERE id=$1`, [deploymentId]);
+      if (expiryCheck.rows[0]?.past_expiry === true && expiryCheck.rows[0]?.status === 'RUNNING') {
+        const n = await skipHostsPastExpiry(deploymentId);
+        warnings.push(`${EXPIRED_DURING_RUN_MESSAGE} (${n} host(s))`);
+        bundleHostIds = [];
+      }
       // Automatic expiry revert: with the host locks held, leave out hosts on which a later deployment replaced the
       // expired rules meanwhile (see the SSH executor above).
       const revertRes = await pool.query(`SELECT revert_of_deployment_id FROM deployments WHERE id=$1`, [deploymentId]);
@@ -2234,7 +2386,8 @@ async function executeDeploymentStartInner(
         bundleHostIds = bundleHostIds.filter((id) => !superseded.has(id));
       }
       // Secrets only now, with the host locks held and right before the playbook (never during the lock wait).
-      const inv = await writeInventory(bundleHostIds);
+      // No host left (expired, or every host superseded): no secret is written at all.
+      const inv = bundleHostIds.length > 0 ? await writeInventory(bundleHostIds) : { failed: new Map<string, string>() };
       for (const [hostId, message] of inv.failed) {
         const hn = deployableHosts.find((h: any) => h.id === hostId)?.hostname ?? hostId;
         warnings.push(`${hn}: ${message}`);

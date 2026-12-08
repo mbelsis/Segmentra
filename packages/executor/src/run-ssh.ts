@@ -17,6 +17,8 @@ import {
 import {
   HOST_HAS_IPV6_SH,
   IP6TABLES_RESTORE_MISSING_MSG,
+  IPV6_KERNEL_OFF_MSG,
+  KERNEL_HAS_IPV6_SH,
   LEGACY_POLICY_FILE,
   LEGACY_POLICY_FILE6,
   preserveLegacyPolicyScript,
@@ -193,7 +195,9 @@ export function iptablesApplyScript(): string {
     'PATH="$PATH:/usr/sbin:/sbin"; export PATH',
     ipt(['apply', 'iptables', '/etc/segmentra.policy', LEGACY_POLICY_FILE]),
     'if [ -f /etc/segmentra.policy6 ]; then',
-    '  if command -v ip6tables-restore >/dev/null 2>&1; then',
+    // A kernel without IPv6 (ipv6.disable=1): ip6tables cannot load its tables there, and nothing can arrive over IPv6.
+    `  if ! ${KERNEL_HAS_IPV6_SH}; then echo ${shq(`warning: ${IPV6_KERNEL_OFF_MSG}`)} >&2`,
+    '  elif command -v ip6tables-restore >/dev/null 2>&1; then',
     `    ${ipt(['apply', 'ip6tables', '/etc/segmentra.policy6', LEGACY_POLICY_FILE6])}`,
     `  elif ${HOST_HAS_IPV6_SH}; then echo ${shq(`Error: ${IP6TABLES_RESTORE_MISSING_MSG}`)} >&2; exit ${IP6TABLES_MISSING_EXIT}`,
     '  else echo "warning: ip6tables-restore not found; the host has no IPv6 address, IPv6 rules not applied" >&2; fi',
@@ -391,7 +395,11 @@ export function revertStatusScript(token: string, marker: string): string {
   }
   return [
     `pid=${token.slice(4)}`,
-    `if kill -0 "$pid" 2>/dev/null; then if [ -e ${shq(marker)} ]; then echo running; else echo pending; fi`,
+    // Only while the PID still runs this marker's revert script: after the watchdog ended, the kernel can give its PID
+    // to an unrelated long-lived process, and "pending" / "running" would then be reported for as long as that lives
+    // (the same ownership check as the cancel, revertCancelScript).
+    watchdogPidCheck(marker),
+    `if seg_ours; then if [ -e ${shq(marker)} ]; then echo running; else echo pending; fi`,
     `elif [ -e ${shq(marker)} ]; then seg_rrc=$(cat ${rcFile} 2>/dev/null); if [ "\${seg_rrc:-0}" = 0 ]; then echo done; else echo failed; fi`,
     'else echo gone; fi'
   ].join('\n');
@@ -506,7 +514,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
     const hasV6 = ext === 'iptables' && !!host.ip6PolicyFilePath && fs.existsSync(host.ip6PolicyFilePath);
     if (hasV6) {
       const v6 = await run(
-        `PATH="$PATH:/usr/sbin:/sbin"; if command -v ip6tables-restore >/dev/null 2>&1; then echo present; elif ${HOST_HAS_IPV6_SH}; then echo missing; else echo no-ipv6; fi`
+        `PATH="$PATH:/usr/sbin:/sbin"; if ! ${KERNEL_HAS_IPV6_SH}; then echo kernel-off; elif command -v ip6tables-restore >/dev/null 2>&1; then echo present; elif ${HOST_HAS_IPV6_SH}; then echo missing; else echo no-ipv6; fi`
       );
       const v6State = v6.stdout.trim().split('\n').pop()?.trim();
       if (v6.exitCode !== 0 || !v6State) {
@@ -516,6 +524,7 @@ async function deployToHost(host: SshHost, opts: DeployOpts): Promise<SshExecuti
       if (v6State === 'missing') {
         return fail(1, `Error: ${IP6TABLES_RESTORE_MISSING_MSG} (the host has IPv6 addresses; install ip6tables, or disable IPv6 on the host); nothing was changed`);
       }
+      if (v6State === 'kernel-off') stdout += `Warning: ${IPV6_KERNEL_OFF_MSG}\n`;
       if (v6State === 'no-ipv6') stdout += 'Warning: ip6tables-restore not found; the host has no IPv6 address, IPv6 rules are not applied\n';
     }
 

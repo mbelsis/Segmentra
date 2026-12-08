@@ -1,3 +1,4 @@
+import { layeredRuleRows } from '../services/policy-layers.js';
 import { acquireHostLock, activeFirewallSession, describeActiveSession } from '../services/host-lock.js';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -87,33 +88,52 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
     if (h.vlan_id) ipVlanIds.add(String(h.vlan_id));
   }
 
+  // HOST / TAG / VLAN rules are matched in SQL (only the ones that name something the IP belongs to are read).
+  // CIDR values are free text ("any", lists), so they are matched here, over a bounded number of rows; the
+  // response says so (`truncated`) when a bound was reached instead of silently returning part of the answer.
+  const lower = (s: Set<string>) => [...s].map((v) => v.toLowerCase());
+  const ipHostIdsLower = new Set(lower(ipHostIds));
+  const ipTagIdsLower = new Set(lower(ipTagIds));
+  const ipVlanIdsLower = new Set(lower(ipVlanIds));
   const rulesRes = await pool.query(
-    `SELECT pr.*, pv.id as version_id, pv.version_number, pv.status as version_status,
+    `SELECT pr.id, pr.order_index, pr.action, pr.protocol, pr.ports, pr.source_type, pr.source_value,
+            pr.destination_type, pr.destination_value, pr.direction, pr.comment,
+            pv.id as version_id, pv.version_number, pv.status as version_status,
             ps.id as policy_set_id, ps.name as policy_set_name
      FROM policy_rules pr
      JOIN policy_versions pv ON pv.id = pr.policy_version_id
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
-     WHERE pr.source_type IN ('CIDR', 'TAG', 'VLAN', 'HOST')
+     WHERE (pr.source_type = 'CIDR'
+            OR (pr.source_type = 'HOST' AND lower(btrim(pr.source_value)) = ANY($2::text[]))
+            OR (pr.source_type = 'TAG' AND lower(btrim(pr.source_value)) = ANY($3::text[]))
+            OR (pr.source_type = 'VLAN' AND lower(btrim(pr.source_value)) = ANY($4::text[])))
        AND (pv.status <> 'ARCHIVED' OR pv.id = ANY($1::uuid[]))
-     ORDER BY ps.name, pv.version_number DESC, pr.order_index, pr.id`,
-    [[...currentByVersion.keys()]]
+     ORDER BY ps.name, pv.version_number DESC, pr.order_index, pr.id
+     LIMIT $5`,
+    [[...currentByVersion.keys()], lower(ipHostIds), lower(ipTagIds), lower(ipVlanIds), BY_IP_MAX_SCANNED_RULES + 1]
   );
+  const scanTruncated = rulesRes.rows.length > BY_IP_MAX_SCANNED_RULES;
 
-  const matchingRules = rulesRes.rows.filter((rule: any) => {
+  const matchingRules: any[] = [];
+  let resultsTruncated = false;
+  for (const rule of scanTruncated ? rulesRes.rows.slice(0, BY_IP_MAX_SCANNED_RULES) : rulesRes.rows) {
+    // HOST / TAG / VLAN rows were already matched by the query; the same test is repeated here so the result
+    // never depends on the query alone.
     const value = String(rule.source_value ?? '');
-    switch (rule.source_type) {
-      case 'CIDR':
-        return ipMatchesCidr(ip, value);
-      case 'HOST':
-        return ipHostIds.has(value);
-      case 'TAG':
-        return ipTagIds.has(value);
-      case 'VLAN':
-        return ipVlanIds.has(value);
-      default:
-        return false;
+    const ref = value.trim().toLowerCase();
+    const matches =
+      rule.source_type === 'CIDR' ? ipMatchesCidr(ip, value)
+        : rule.source_type === 'HOST' ? ipHostIdsLower.has(ref)
+          : rule.source_type === 'TAG' ? ipTagIdsLower.has(ref)
+            : rule.source_type === 'VLAN' ? ipVlanIdsLower.has(ref)
+              : false;
+    if (!matches) continue;
+    if (matchingRules.length >= BY_IP_MAX_RESULTS) {
+      resultsTruncated = true;
+      break;
     }
-  });
+    matchingRules.push(rule);
+  }
 
   // For each matching rule: the hosts where its version is the one currently active (a deploy replaces the
   // host's whole Segmentra ruleset).
@@ -152,8 +172,26 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
     };
   });
 
-  res.json({ ip, results });
+  res.json({
+    ip,
+    results,
+    ...(scanTruncated || resultsTruncated
+      ? {
+          truncated: true,
+          notice: resultsTruncated
+            ? `More than ${BY_IP_MAX_RESULTS} rules match this address: only the first ${BY_IP_MAX_RESULTS} are shown.`
+            : `Only the first ${BY_IP_MAX_SCANNED_RULES} rules were searched: the result may be incomplete.`
+        }
+      : {})
+  });
 });
+
+/** GET /policies/by-ip: rules read from the database, and matches returned, at most. */
+export const BY_IP_MAX_SCANNED_RULES = 50_000;
+export const BY_IP_MAX_RESULTS = 1000;
+/** GET /hosts/:hostId/policies: deployments returned (newest first; the current one is always included). */
+export const HOST_POLICIES_DEFAULT_LIMIT = 50;
+export const HOST_POLICIES_MAX_LIMIT = 200;
 
 // Get policies deployed to a specific host
 troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
@@ -168,9 +206,28 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
   // A learning / policy-test session replaces the deployed rules with log-only ones while it runs (G-15).
   const activeSession = await activeFirewallSession(hostId);
 
-  // Find all deployments that include this host
-  const deploymentsRes = await pool.query(
-    `SELECT DISTINCT d.*, pv.version_number, pv.status as version_status,
+  // The host's active policy is its latest successful deployment (each deploy replaces the whole
+  // Segmentra ruleset), unless the expiry REMOVE action stripped it afterwards. Decided over ALL of the host's
+  // deployments, whatever part of the history is returned below.
+  const latestOkRes = await pool.query(
+    `SELECT d.id, dh.expiry_status
+       FROM deployment_hosts dh
+       JOIN deployments d ON d.id = dh.deployment_id
+      WHERE dh.host_id = $1 AND dh.status = 'SUCCEEDED'
+      ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.created_at) DESC, d.created_at DESC
+      LIMIT 1`,
+    [hostId]
+  );
+  const latestOk = latestOkRes.rows[0];
+  const currentDeploymentId: string | null = latestOk && latestOk.expiry_status !== 'REMOVED' ? latestOk.id : null;
+
+  // The newest deployments that include this host (?limit=, default HOST_POLICIES_DEFAULT_LIMIT), plus the current
+  // one when it is older than those: a host that was deployed to hundreds of times does not load its whole history.
+  const parsedLimit = parseInt(String(req.query.limit ?? ''), 10);
+  const historyLimit = Number.isFinite(parsedLimit)
+    ? Math.min(HOST_POLICIES_MAX_LIMIT, Math.max(1, parsedLimit))
+    : HOST_POLICIES_DEFAULT_LIMIT;
+  const DEPLOYMENTS_SQL = `SELECT DISTINCT d.*, pv.version_number, pv.status as version_status,
             ps.id as policy_set_id, ps.name as policy_set_name,
             dh.status as host_deployment_status, dh.started_at, dh.finished_at, dh.message,
             dh.expiry_status, COALESCE(dh.applied_at, dh.finished_at) AS host_finished_at
@@ -178,24 +235,50 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
      JOIN deployment_hosts dh ON dh.deployment_id = d.id
      JOIN policy_versions pv ON pv.id = d.policy_version_id
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
-     WHERE dh.host_id = $1
-     ORDER BY d.created_at DESC`,
-    [hostId]
-  );
+     WHERE dh.host_id = $1`;
+  const pageRes = await pool.query(`${DEPLOYMENTS_SQL} ORDER BY d.created_at DESC LIMIT $2`, [hostId, historyLimit + 1]);
+  const historyTruncated = pageRes.rows.length > historyLimit;
+  const deploymentRows: any[] = historyTruncated ? pageRes.rows.slice(0, historyLimit) : pageRes.rows;
+  if (currentDeploymentId && !deploymentRows.some((d) => d.id === currentDeploymentId)) {
+    const curRes = await pool.query(`${DEPLOYMENTS_SQL} AND d.id = $2`, [hostId, currentDeploymentId]);
+    if (curRes.rows[0]) deploymentRows.unshift(curRes.rows[0]);
+  }
 
-  // The host's active policy is its latest successful deployment (each deploy replaces the whole
-  // Segmentra ruleset), unless the expiry REMOVE action stripped it afterwards.
-  const latestOk = deploymentsRes.rows
-    .filter((d: any) => d.host_deployment_status === 'SUCCEEDED')
-    .sort((a: any, b: any) => new Date(b.host_finished_at ?? b.finished_at ?? b.created_at).getTime() - new Date(a.host_finished_at ?? a.finished_at ?? a.created_at).getTime())[0];
-  const currentDeploymentId = latestOk && latestOk.expiry_status !== 'REMOVED' ? latestOk.id : null;
-
-  // Get rules for each policy version
-  const results = await Promise.all(deploymentsRes.rows.map(async (dep: any) => {
-    const rulesRes = await pool.query(
-      `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
-      [dep.policy_version_id]
+  // Rules of all returned versions in ONE query (not one query per deployment).
+  const versionIds = [...new Set(deploymentRows.flatMap((d) => [String(d.policy_version_id), ...(d.base_policy_version_id ? [String(d.base_policy_version_id)] : [])]))];
+  const baseLabels = new Map<string, { name: string; versionNumber: number }>();
+  const baseIds = [...new Set(deploymentRows.filter((d) => d.base_policy_version_id).map((d) => String(d.base_policy_version_id)))];
+  if (baseIds.length) {
+    const b = await pool.query(
+      `SELECT pv.id, pv.version_number, ps.name FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id = ANY($1::uuid[])`,
+      [baseIds]
     );
+    for (const r of b.rows) baseLabels.set(String(r.id), { name: String(r.name), versionNumber: Number(r.version_number) });
+  }
+  const allRulesRes = versionIds.length
+    ? await pool.query(
+        `SELECT * FROM policy_rules WHERE policy_version_id = ANY($1::uuid[]) ORDER BY policy_version_id, order_index ASC, id ASC`,
+        [versionIds]
+      )
+    : { rows: [] as any[] };
+  const rulesByVersion = new Map<string, any[]>();
+  for (const r of allRulesRes.rows) {
+    const key = String(r.policy_version_id);
+    const list = rulesByVersion.get(key);
+    if (list) list.push(r);
+    else rulesByVersion.set(key, [r]);
+  }
+
+  const results = deploymentRows.map((dep: any) => {
+    // Base layer first (policy layering), then the version's own rules.
+    const baseId = dep.base_policy_version_id ? String(dep.base_policy_version_id) : null;
+    const base = baseId ? baseLabels.get(baseId) ?? null : null;
+    const rulesRes = {
+      rows: [
+        ...(baseId ? (rulesByVersion.get(baseId) ?? []).map((r: any) => ({ ...r, layer: 'base' })) : []),
+        ...(rulesByVersion.get(String(dep.policy_version_id)) ?? []).map((r: any) => ({ ...r, layer: 'own' })),
+      ],
+    };
 
     return {
       deployment: {
@@ -212,6 +295,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
         status: dep.version_status,
         policySetName: dep.policy_set_name
       },
+      basePolicyVersion: base ? { id: baseId, versionNumber: base.versionNumber, policySetName: base.name } : null,
       hostDeploymentStatus: dep.host_deployment_status,
       hostDeploymentMessage: dep.message,
       current: dep.id === currentDeploymentId,
@@ -228,13 +312,16 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
         destinationType: r.destination_type ?? null,
         destinationValue: r.destination_value ?? null,
         direction: r.direction,
-        comment: r.comment
+        comment: r.comment,
+        layer: r.layer
       }))
     };
-  }));
+  });
 
   res.json({
     host: { id: host.id, hostname: host.hostname, mgmtIp: host.mgmt_ip },
+    historyLimit,
+    historyTruncated,
     activeSession: activeSession ? { kind: activeSession.kind, id: activeSession.id, status: activeSession.status } : null,
     ...(activeSession ? { notice: `A ${activeSession.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${activeSession.status}) runs on this host: it enforces nothing (log-only rules accept all traffic) until the session ends and the original rules are restored.` } : {}),
     policies: results
@@ -325,7 +412,7 @@ type SimRule = {
  *  anything, so the host is treated as having no deployed policy. */
 async function effectivePolicyForHost(hostId: string) {
   const { rows } = await pool.query(
-    `SELECT d.policy_version_id, d.id AS deployment_id, d.status AS deployment_status, dh.expiry_status,
+    `SELECT d.policy_version_id, d.base_policy_version_id, d.id AS deployment_id, d.status AS deployment_status, dh.expiry_status,
             pv.version_number, pv.status AS version_status, ps.name AS policy_set_name
        FROM deployments d
        JOIN deployment_hosts dh ON dh.deployment_id = d.id
@@ -338,11 +425,9 @@ async function effectivePolicyForHost(hostId: string) {
   );
   if (rows[0]?.expiry_status === 'REMOVED') return null;
   if (!rows[0]) return null;
-  const rulesRes = await pool.query(
-    `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
-    [rows[0].policy_version_id]
-  );
-  return { policy: rows[0], rules: rulesRes.rows as SimRule[] };
+  // Including the base layer this deployment put on the host (policy layering).
+  const layered = await layeredRuleRows(pool, String(rows[0].policy_version_id), rows[0].base_policy_version_id ?? null);
+  return { policy: rows[0], rules: layered as SimRule[] };
 }
 
 /** Management SSH sources of the baseline (services/management-vlan.ts; throws when the setting is dangling). */
@@ -399,7 +484,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   // Compared as addresses (another spelling of an IPv6 address finds the same host), like /policies/by-ip.
   const findHost = async (ip: string) =>
     (await pool.query(
-      `SELECT id, hostname, mgmt_ip, ssh_port FROM hosts WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) ORDER BY enabled DESC, hostname LIMIT 1`,
+      `SELECT id, hostname, mgmt_ip, ssh_port, ssh_listen_port FROM hosts WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) ORDER BY enabled DESC, hostname LIMIT 1`,
       [ip]
     )).rows[0] ?? null;
   const sourceHost = await findHost(sourceIp);
@@ -498,7 +583,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
     const eff = await effectivePolicyForHost(destHost.id);
     if (eff) {
       destSide = { managed: true, decision: 'DENY', decidedBy: 'default_policy', defaultAction: 'DROP', matchedRule: null, policyVersion: eff.policy };
-      const sshPort = Number(destHost.ssh_port) || 22;
+      const sshPort = Number(destHost.ssh_listen_port) || Number(destHost.ssh_port) || 22;
       let mgmt: string[];
       try {
         mgmt = await managementCidrs();
@@ -679,7 +764,14 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
     return res.status(409).json({ error: 'management_vlan_invalid', message: `${(e as Error).message} No host was changed.` });
   }
 
+  // An unexpected error while one host is being started (the database going away, ...) must not skip the audit
+  // events and the notification of the hosts that were already switched to log-only mode: the loop's error is
+  // kept, the events are written, and only then is the request answered with the error.
+  let loopError: unknown = null;
+  let inProgress: { hostId: string; hostname: string; sessionId: string | null } | null = null;
+  try {
   for (const host of hostRes.rows) {
+    inProgress = null;
     if (!host.mgmt_ip) {
       results.push({ hostId: host.id, hostname: host.hostname, status: 'FAILED', sessionId: null, error: 'host has no management IP' });
       continue;
@@ -714,11 +806,14 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
          RETURNING *`,
         [host.id, durationMinutes, scheduledRestoreAt, logFilePath, userId]
       );
-    } catch (e) {
-      await releaseHostLock();
-      throw e;
+    } catch (e: any) {
+      // Nothing was changed on this host (no session row, no SSH): it fails, the other hosts go on.
+      await releaseHostLock().catch(() => {});
+      results.push({ hostId: host.id, hostname: host.hostname, status: 'FAILED', sessionId: null, error: `could not record the session: ${e?.message ?? String(e)}` });
+      continue;
     }
     const sessionId = sessionRes.rows[0].id;
+    inProgress = { hostId: host.id, hostname: host.hostname, sessionId };
     let cred: MaterializedSshCredential | null = null;
     let backupPath: string | null = null;
     let policyFilePath: string | null = null;
@@ -749,7 +844,8 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
           mgmtIp: String(host.mgmt_ip),
           firewallBackend: auditHost.backend,
           interfaces: (host.interfaces || []).map((i: any) => ({ name: i.name, role: i.role, enabled: i.enabled })),
-          sshPort: Number(host.ssh_port) || 22
+          sshPort: Number(host.ssh_port) || 22,
+          sshListenPort: host.ssh_listen_port ? Number(host.ssh_listen_port) : undefined
         },
         policyInterfaceScope: { type: 'ALL_INTERFACES' as const },
         rules: [],
@@ -812,18 +908,46 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
       }
       await releaseHostLock();
     }
+    inProgress = null;
+  }
+  } catch (e) {
+    loopError = e;
+    const message = (e as any)?.message ?? String(e);
+    // The host being started when the error happened: its session row exists and its outcome is unknown here
+    // (the host may already be in log-only mode; the scheduler restores a session left PENDING / RUNNING).
+    const cur = inProgress as { hostId: string; hostname: string; sessionId: string | null } | null;
+    if (cur && !results.some((r) => r.hostId === cur.hostId)) {
+      results.push({
+        hostId: cur.hostId,
+        hostname: cur.hostname,
+        status: 'FAILED',
+        sessionId: cur.sessionId,
+        error: `start interrupted: ${message}. The host may already be in log-only mode; check the session and stop it if it is still active.`
+      });
+    }
+    // eslint-disable-next-line no-console
+    console.error('[Learning] Start interrupted:', message);
   }
 
   // Firewall learning puts hosts into log-only (allow-all) mode, so every start is audited.
   for (const r of results) {
     if (!r.sessionId) continue;
-    await createAuditEvent({
+    const event = {
       actorUserId: userId,
       action: r.status === 'RUNNING' ? 'FIREWALL_LEARNING_START' : 'FIREWALL_LEARNING_START_FAILED',
       entityType: 'firewall_audit_session',
       entityId: r.sessionId,
       ipAddress: req.ip,
       metadata: { hostId: r.hostId, hostname: r.hostname, durationMinutes, status: r.status, error: r.error }
+    };
+    if (!loopError) {
+      await createAuditEvent(event);
+      continue;
+    }
+    // After an interrupted start every remaining event is still attempted.
+    await createAuditEvent(event).catch((auditError: any) => {
+      // eslint-disable-next-line no-console
+      console.error(`[Learning] Could not write ${event.action} for session ${r.sessionId}:`, auditError?.message ?? auditError);
     });
   }
 
@@ -837,6 +961,15 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
   });
 
   const failed = results.filter((r) => r.status !== 'RUNNING').length;
+  if (loopError) {
+    return res.status(500).json({
+      error: 'learning_start_interrupted',
+      message: `The start was interrupted by an error (${(loopError as any)?.message ?? String(loopError)}). ${started.length} host(s) are in log-only mode and are listed in results; hosts not listed were not changed.`,
+      sessions,
+      results,
+      summary: { requested: new Set(hostIds).size, started: started.length, failed }
+    });
+  }
   res.status(failed === 0 ? 201 : 207).json({
     sessions,
     results,

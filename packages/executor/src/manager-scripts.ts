@@ -194,6 +194,25 @@ def require_manager(backend):
             if not shutil.which(tool):
                 raise RuntimeError(tool + ' is required')
 
+def output_accepts_established():
+    # firewalld accepts established/related packets on the output path only since 0.9.5 / 1.0 (the first rule of
+    # filter_OUTPUT); 0.9.0 - 0.9.4 (e.g. Debian 11) accept loopback there and nothing else. Rich rules cannot match
+    # the connection state, so on those releases a drop in the HOST -> ANY policy also drops the replies of connections
+    # the input policy accepted (SSH from the management network included). Read from the live chain rather than from
+    # the version number, so distribution backports count. None: the chain could not be read.
+    text = run('nft', 'list', 'chain', 'inet', 'firewalld', 'filter_OUTPUT', optional=True)
+    if text is None:
+        return None
+    return bool(re.search(r'^\s*ct state [^\n]*\bestablished\b[^\n]*\baccept\s*$', text, re.M))
+
+NO_ESTABLISHED_OUTPUT = ('this firewalld release (older than 0.9.5) does not accept the replies of established '
+    'connections on the output path, so an outgoing DENY rule would also cut the replies to inbound connections it '
+    'matches, SSH from the management network included')
+
+def has_output_drop(policies):
+    root = ET.fromstring(policies.get('segmentra-out') or '<policy/>')
+    return any(child.tag in ('drop', 'reject') for rule in root.iter('rule') for child in rule)
+
 def ensure_reload_safe():
     # Reload would discard unsaved settings. Refuse before modifying any configuration.
     for kind in ('zones', 'policies', 'ipsets'):
@@ -263,6 +282,10 @@ def apply_policy(backend, policy):
             root = ET.fromstring(content)
             if root.tag != 'policy':
                 raise RuntimeError('Invalid firewalld policy XML')
+        # Before any file changes: refused, not weakened (the rule cannot be expressed safely on this release).
+        if has_output_drop(policies) and output_accepts_established() is False:
+            raise RuntimeError('Policy refused, nothing was changed: ' + NO_ESTABLISHED_OUTPUT +
+                '. Upgrade firewalld to 0.9.5 or later, or remove the OUT/BOTH DENY rules from the policy of this host')
         for name in NAMES:
             path = POLICY_DIR / (name + '.xml')
             if name in policies:
@@ -349,6 +372,9 @@ def main():
     if mode in ('check', 'persist'):
         require_manager(backend)
         status = persistence(backend)
+        if mode == 'check' and backend == 'firewalld' and output_accepts_established() is False:
+            print('SEGMENTRA_PERSIST_WARN firewalld_output_no_established OUT/BOTH DENY rules cannot be deployed to this host: ' +
+                NO_ESTABLISHED_OUTPUT + ' (upgrade firewalld to 0.9.5 or later; ALLOW rules and IN rules are not affected)')
         if mode == 'persist' and status != 'persisted':
             raise RuntimeError('Reboot persistence verification failed')
         return

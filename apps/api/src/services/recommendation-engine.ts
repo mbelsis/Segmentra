@@ -96,6 +96,136 @@ export async function resolveIpToEntity(rawIp: string): Promise<ResolvedSource |
   };
 }
 
+const RESOLVE_CHUNK = 5000;
+
+/**
+ * resolveIpToEntity for many addresses at once: the same result per address, with a fixed number of queries
+ * per RESOLVE_CHUNK addresses (hosts, interfaces, tags) plus one for the VLANs, instead of three to four per
+ * address. Addresses that are not IP addresses are left out of the map.
+ */
+export async function resolveIpsToEntities(rawIps: Iterable<string>): Promise<Map<string, ResolvedSource>> {
+  const ips = [...new Set([...rawIps].map((v) => String(v ?? '').trim()).filter((v) => net.isIP(v)))];
+  const out = new Map<string, ResolvedSource>();
+  if (ips.length === 0) return out;
+
+  const { rows: vlans } = await pool.query(`SELECT id, name, subnet FROM vlans WHERE subnet IS NOT NULL ORDER BY vlan_tag ASC, id ASC`);
+
+  for (let start = 0; start < ips.length; start += RESOLVE_CHUNK) {
+    const chunk = ips.slice(start, start + RESOLVE_CHUNK);
+    const { rows: hostRows } = await pool.query(
+      `SELECT DISTINCT ON (i.ip) i.ip, h.id, h.hostname
+         FROM unnest($1::text[]) AS i(ip)
+         JOIN hosts h ON h.mgmt_ip = i.ip::inet AND h.enabled = true
+        ORDER BY i.ip, h.hostname, h.id`,
+      [chunk]
+    );
+    const hostByIp = new Map<string, { id: string; hostname: string }>(hostRows.map((r: any) => [String(r.ip), { id: String(r.id), hostname: String(r.hostname) }]));
+    const rest = chunk.filter((ip) => !hostByIp.has(ip));
+    const { rows: ifaceRows } = rest.length
+      ? await pool.query(
+          `SELECT DISTINCT ON (i.ip) i.ip, hi.host_id, h.hostname, hi.name
+             FROM unnest($1::text[]) AS i(ip)
+             JOIN host_interfaces hi ON host(hi.ip_address) = i.ip
+             JOIN hosts h ON h.id = hi.host_id AND h.enabled = true
+            ORDER BY i.ip, h.hostname`,
+          [rest]
+        )
+      : { rows: [] as any[] };
+    const ifaceByIp = new Map<string, { hostId: string; hostname: string; name: string }>(
+      ifaceRows.map((r: any) => [String(r.ip), { hostId: String(r.host_id), hostname: String(r.hostname), name: String(r.name) }])
+    );
+
+    const hostIds = [...new Set([...[...hostByIp.values()].map((h) => h.id), ...[...ifaceByIp.values()].map((i) => i.hostId)])];
+    const tagsByHost = new Map<string, string[]>();
+    if (hostIds.length) {
+      const { rows: tagRows } = await pool.query(
+        `SELECT ht.host_id, t.name FROM tags t JOIN host_tags ht ON ht.tag_id = t.id
+          WHERE ht.host_id = ANY($1::uuid[]) ORDER BY ht.host_id, t.name ASC`,
+        [hostIds]
+      );
+      for (const r of tagRows as any[]) {
+        const list = tagsByHost.get(String(r.host_id)) ?? [];
+        if (list.length < 5) list.push(String(r.name));
+        tagsByHost.set(String(r.host_id), list);
+      }
+    }
+
+    for (const ip of chunk) {
+      const host = hostByIp.get(ip);
+      if (host) {
+        const tags = tagsByHost.get(host.id) ?? [];
+        out.set(ip, {
+          type: 'HOST',
+          value: host.id,
+          label: `HOST:${host.hostname}`,
+          context: tags.length ? `host ${host.hostname}, tags ${tags.join(', ')}` : `host ${host.hostname}`,
+          inInventory: true,
+        });
+        continue;
+      }
+      const hostCidr = `${ip}/${ip.includes(':') ? 128 : 32}`;
+      const context: string[] = [];
+      const iface = ifaceByIp.get(ip);
+      if (iface) {
+        const tags = tagsByHost.get(iface.hostId) ?? [];
+        context.push(`interface ${iface.name} of ${iface.hostname}${tags.length ? ` (tags ${tags.join(', ')})` : ''}`);
+      }
+      const vlan = vlans.find((v: any) => v.subnet && ipMatchesCidr(ip, String(v.subnet)));
+      if (vlan) context.push(`in VLAN ${vlan.name}`);
+      out.set(ip, {
+        type: 'CIDR',
+        value: hostCidr,
+        label: `CIDR:${hostCidr}`,
+        context: context.length ? context.join(', ') : undefined,
+        inInventory: !!iface,
+      });
+    }
+  }
+  return out;
+}
+
+/** A tcp/udp port a rule can name (1-65535). Port 0 and a missing port are not. */
+export function isRulePort(port: unknown): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/** True when a rule's port list ("80", "80,443", "8000-9000"; empty = every port) contains the port. */
+export function rulePortsCover(ports: string | null | undefined, port: number | null): boolean {
+  const list = String(ports ?? '').replace(/\s+/g, '');
+  if (list === '') return true;
+  if (port === null) return false; // a rule limited to ports does not cover traffic without one
+  for (const part of list.split(',')) {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(part);
+    if (!m) continue;
+    const lo = Number(m[1]);
+    const hi = m[2] === undefined ? lo : Number(m[2]);
+    if (port >= lo && port <= hi) return true;
+  }
+  return false;
+}
+
+type DeployedRuleRow = { action?: string; direction?: string | null; protocol?: string; ports?: string | null; source_type?: string; source_value?: string };
+
+/**
+ * True when an ALLOW rule of the host's current ruleset already allows the observed traffic: same direction (or
+ * BOTH), same protocol (or any), the same source, and a port list that contains the port. DENY rules never count.
+ */
+export function coveredByDeployedRule(
+  rules: DeployedRuleRow[],
+  observed: { direction: string; protocol: string; port: number | null; sourceType: string; sourceValue: string }
+): boolean {
+  const value = String(observed.sourceValue).trim().toLowerCase();
+  return rules.some((r) => {
+    if (String(r.action ?? '').toUpperCase() !== 'ALLOW') return false;
+    const dir = r.direction ?? 'IN';
+    if (dir !== observed.direction && dir !== 'BOTH') return false;
+    if (r.protocol !== observed.protocol && r.protocol !== 'any') return false;
+    if (r.source_type !== observed.sourceType) return false;
+    if (String(r.source_value ?? '').trim().toLowerCase() !== value) return false;
+    return rulePortsCover(r.ports, observed.port);
+  });
+}
+
 async function hostTagNames(hostId: string): Promise<string[]> {
   const { rows } = await pool.query(
     `SELECT t.name FROM tags t JOIN host_tags ht ON ht.tag_id = t.id WHERE ht.host_id = $1 ORDER BY t.name ASC LIMIT 5`,
@@ -138,16 +268,17 @@ export function recommendedRuleProblems(rule: Partial<RecommendedRule>): string[
   return problems;
 }
 
-function calculateConfidence(flow: CommunicationFlow, isKnownPort: boolean, bothInInventory: boolean): number {
+/** `observedCount`: packets/connections observed for the whole rule (all of its flows), not for one flow. */
+export function calculateConfidence(observedCount: number, isKnownPort: boolean, bothInInventory: boolean): number {
   let confidence = 50; // Base confidence
 
   // Higher confidence for well-known ports
   if (isKnownPort) confidence += 20;
 
   // Higher confidence for frequent flows
-  if (flow.count >= 100) confidence += 15;
-  else if (flow.count >= 10) confidence += 10;
-  else if (flow.count >= 3) confidence += 5;
+  if (observedCount >= 100) confidence += 15;
+  else if (observedCount >= 10) confidence += 10;
+  else if (observedCount >= 3) confidence += 5;
 
   // Higher confidence when both endpoints are in inventory
   if (bothInInventory) confidence += 15;
@@ -175,7 +306,7 @@ export async function generateRecommendations(
   auditSessionId: string,
   hostId: string,
   actorUserId: string | null = null
-): Promise<{ recommendationId: string | null; ruleCount: number; avgConfidence: number; skippedDuplicates: number }> {
+): Promise<{ recommendationId: string | null; ruleCount: number; avgConfidence: number; skippedDuplicates: number; warnings: string[] }> {
   // Get audit session flows
   const { rows: sessions } = await pool.query(
     `SELECT * FROM firewall_audit_sessions WHERE id = $1`,
@@ -202,14 +333,30 @@ export async function generateRecommendations(
     throw new RecommendationError('no_flow_data', 'Only established/related reply traffic was observed; nothing to recommend');
   }
 
-  // Get existing deployed rules for dedup
+  const warnings: string[] = [];
+  if (session.log_data.flowsTruncated) {
+    const dropped = Number(session.log_data.droppedFlowEntries ?? 0);
+    warnings.push(
+      'The session saw more distinct flows than are kept' +
+        (dropped > 0 ? ` (${dropped} log entries of further flows were only counted)` : '') +
+        ': only the first flows seen were analysed, so traffic that started later in the session is missing from these recommendations. ' +
+        'Do not treat them as the complete list of what the host needs.'
+    );
+  }
+
+  // Rules of the ruleset that is on the host now: its latest successful deployment (each deployment replaces the
+  // whole Segmentra ruleset), unless the expiry REMOVE action took it off again. Older deployments say nothing
+  // about what is allowed today.
   const { rows: deployedRules } = await pool.query(
     `SELECT pr.* FROM policy_rules pr
-     JOIN policy_versions pv ON pv.id = pr.policy_version_id
-     JOIN deployments d ON d.policy_version_id = pv.id
-     JOIN deployment_hosts dh ON dh.deployment_id = d.id
-     WHERE dh.host_id = $1 AND dh.status = 'SUCCEEDED'
-     ORDER BY d.created_at DESC`,
+      WHERE pr.policy_version_id = (
+        SELECT CASE WHEN dh.expiry_status = 'REMOVED' THEN NULL ELSE d.policy_version_id END
+          FROM deployment_hosts dh
+          JOIN deployments d ON d.id = dh.deployment_id
+         WHERE dh.host_id = $1 AND dh.status = 'SUCCEEDED'
+         ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.created_at) DESC, d.created_at DESC
+         LIMIT 1)
+      ORDER BY pr.order_index ASC, pr.id ASC`,
     [hostId]
   );
 
@@ -217,24 +364,38 @@ export async function generateRecommendations(
 
   // Group flows by destination port for consolidation
   const portGroups = new Map<string, CommunicationFlow[]>();
+  let skippedNoPort = 0;
   for (const flow of flows) {
     // Ports only exist for tcp/udp; an icmp flow never carries one into a rule.
     const hasPorts = flow.protocol === 'tcp' || flow.protocol === 'udp';
-    const key = `${flow.direction}:${flow.protocol}:${hasPorts ? flow.destinationPort ?? '*' : '*'}`;
+    // A tcp/udp flow to port 0 or without a port cannot be named in a rule. It must never become a rule without
+    // ports (which would allow every port): it is left out.
+    if (hasPorts && !isRulePort(flow.destinationPort)) {
+      skippedNoPort++;
+      continue;
+    }
+    const key = `${flow.direction}:${flow.protocol}:${hasPorts ? flow.destinationPort : '*'}`;
     if (!portGroups.has(key)) portGroups.set(key, []);
     portGroups.get(key)!.push(flow);
   }
+  if (skippedNoPort > 0) {
+    warnings.push(`${skippedNoPort} tcp/udp flow(s) to port 0 or without a destination port were ignored: no rule can name such a port.`);
+  }
+
+  // One batched lookup for every observed peer address (not three to four queries per flow).
+  const entities = await resolveIpsToEntities(flows.map((f) => (f.direction === 'IN' ? f.sourceIp : f.destinationIp)));
 
   for (const [key, groupFlows] of portGroups) {
     const [direction, protocol, portStr] = key.split(':');
     const port = portStr === '*' ? null : parseInt(portStr, 10);
+    if (port !== null && !isRulePort(port)) continue;
     const isKnownPort = port !== null && KNOWN_SERVICE_PORTS[port] !== undefined;
 
     // Resolve source IPs to entities
     const sourceEntities = new Map<string, { entity: ResolvedSource; flows: CommunicationFlow[] }>();
     for (const flow of groupFlows) {
       const sourceIp = direction === 'IN' ? flow.sourceIp : flow.destinationIp;
-      const entity = await resolveIpToEntity(sourceIp);
+      const entity = entities.get(String(sourceIp ?? '').trim());
       if (!entity) continue;
 
       const entityKey = `${entity.type}:${entity.value}`;
@@ -251,29 +412,17 @@ export async function generateRecommendations(
       // Check both endpoints in inventory
       const bothInInventory = entity.inInventory;
 
-      const confidence = calculateConfidence(
-        entityFlows[0],
-        isKnownPort,
-        bothInInventory
-      );
+      const confidence = calculateConfidence(totalFlowCount, isKnownPort, bothInInventory);
 
-      // Dedup: check if rule already exists
-      const isDuplicate = deployedRules.some(r => {
-        if (r.direction !== direction && r.direction !== 'BOTH') return false;
-        if (r.protocol !== protocol && r.protocol !== 'any') return false;
-        if (r.source_type !== entity.type) return false;
-        if (r.source_value !== entity.value) return false;
-        if (port && r.ports && !r.ports.split(',').includes(String(port))) return false;
-        return true;
-      });
-      if (isDuplicate) continue;
+      // Dedup: an ALLOW rule of the host's current ruleset already allows this traffic.
+      if (coveredByDeployedRule(deployedRules, { direction, protocol, port, sourceType: entity.type, sourceValue: entity.value })) continue;
 
-      const serviceName = port && KNOWN_SERVICE_PORTS[port] ? ` (${KNOWN_SERVICE_PORTS[port]})` : '';
+      const serviceName = port !== null && KNOWN_SERVICE_PORTS[port] ? ` (${KNOWN_SERVICE_PORTS[port]})` : '';
       const candidate: RecommendedRule = {
         direction: direction as 'IN' | 'OUT',
         action: 'ALLOW',
         protocol,
-        ports: port ? String(port) : null,
+        ports: port !== null ? String(port) : null,
         sourceType: entity.type,
         sourceValue: entity.value,
         comment: safeComment(
@@ -313,7 +462,7 @@ export async function generateRecommendations(
 
     if (freshRules.length === 0) {
       await client.query('ROLLBACK');
-      return { recommendationId: null, ruleCount: 0, avgConfidence: 0, skippedDuplicates };
+      return { recommendationId: null, ruleCount: 0, avgConfidence: 0, skippedDuplicates, warnings };
     }
 
     const avgConfidence = freshRules.reduce((sum, r) => sum + r.confidence, 0) / freshRules.length;
@@ -328,7 +477,11 @@ export async function generateRecommendations(
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
        VALUES ($1, 'RECOMMENDATION_GENERATE', 'policy_recommendation', $2, $3)`,
-      [actorUserId, recommendationId, JSON.stringify({ auditSessionId, hostId, ruleCount: freshRules.length, skippedDuplicates })]
+      [actorUserId, recommendationId, JSON.stringify({
+        auditSessionId, hostId, ruleCount: freshRules.length, skippedDuplicates,
+        ...(session.log_data.flowsTruncated ? { flowsTruncated: true } : {}),
+        ...(skippedNoPort > 0 ? { skippedNoPort } : {}),
+      })]
     );
 
     await client.query('COMMIT');
@@ -337,6 +490,7 @@ export async function generateRecommendations(
       ruleCount: freshRules.length,
       avgConfidence: Math.round(avgConfidence * 100) / 100,
       skippedDuplicates,
+      warnings,
     };
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});

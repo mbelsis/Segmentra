@@ -1,3 +1,4 @@
+import { currentBaseVersionIdOrNull, layeredRuleRows } from './policy-layers.js';
 import { createHash } from 'node:crypto';
 
 import { parseRuleAddresses } from '@segmentra/compiler';
@@ -209,16 +210,18 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
   if (session.status !== undefined && !['COLLECTING', 'COMPLETED'].includes(session.status)) throw notAnalyzable(session.status);
 
   // Get policy rules
-  const { rows: rules } = await pool.query(
+  const { rows: ownRules } = await pool.query(
     `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
     [session.policy_version_id]
   );
+  // Verdicts are judged against what a deployment would enforce: the base set's rules first (policy layering).
+  const rules = await layeredRuleRows(pool, String(session.policy_version_id), await currentBaseVersionIdOrNull(pool, String(session.policy_version_id)));
   const { rows: versionRows } = await pool.query(
     `SELECT interface_scope_type, interface_scope_roles, interface_scope_names FROM policy_versions WHERE id = $1`,
     [session.policy_version_id]
   );
   const v = versionRows[0] ?? {};
-  const rulesChangedSinceTest = session.rules_hash ? session.rules_hash !== testedRulesHash(v, rules) : null;
+  const rulesChangedSinceTest = session.rules_hash ? session.rules_hash !== testedRulesHash(v, ownRules) : null;
   // Same mapping as the deployment compile: anything but ALL_INTERFACES / INTERFACE_NAME is INTERFACE_ROLE.
   const policyScope: Scope =
     v.interface_scope_type === 'ALL_INTERFACES'

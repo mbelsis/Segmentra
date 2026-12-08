@@ -45,6 +45,26 @@ export function PolicySetDetailPage() {
     }
   }
 
+  const [allSets, setAllSets] = useState<any[]>([]);
+  const [baseChoice, setBaseChoice] = useState('');
+  const [savingBase, setSavingBase] = useState(false);
+
+  async function saveBase() {
+    if (!policySetId || !policySet) return;
+    const approved = versions.some((v) => v.status === 'APPROVED' || v.status === 'DEPLOYED');
+    if (approved && !confirm('The base policy set is part of what an approval covers. After this change the approved versions of this policy set can no longer be deployed until a version is approved again (clone the current one and submit it). Change it?')) return;
+    setSavingBase(true);
+    try {
+      await api.updatePolicySet(policySetId, { basePolicySetId: baseChoice || null });
+      setError('');
+      await loadData();
+    } catch (e: any) {
+      setError(errorMessage(e));
+    } finally {
+      setSavingBase(false);
+    }
+  }
+
   async function loadData() {
     if (!policySetId) return;
     try {
@@ -55,6 +75,8 @@ export function PolicySetDetailPage() {
         api.vlans()
       ]);
       setPolicySet(psRes.policySet);
+      setBaseChoice(psRes.policySet.base_policy_set_id ?? '');
+      api.policySets().then((r) => setAllSets(r.policySets || [])).catch(() => setAllSets([]));
       setVersions(vRes.versions.sort((a: any, b: any) => b.version_number - a.version_number));
       setTags(tagsRes.tags);
       setVlans(vlansRes.vlans);
@@ -198,6 +220,32 @@ export function PolicySetDetailPage() {
           <div className="form-group">
             <label><strong>Created</strong></label>
             <div>{new Date(policySet.created_at).toLocaleString()}</div>
+          </div>
+          <div className="form-group">
+            <label><strong>Builds on</strong></label>
+            {(() => {
+              const dependents = allSets.filter((p) => p.base_policy_set_id === policySet.id);
+              if (dependents.length > 0) {
+                return <div>Base of: {dependents.map((p) => p.name).join(', ')}. A new approved version of this set reaches their hosts with their next deployment (the Dashboard lists them as out of date).</div>;
+              }
+              if (!canManage) return <div>{policySet.base_policy_set_name || 'Nothing (stands alone)'}</div>;
+              return (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <select value={baseChoice} onChange={(e) => setBaseChoice(e.target.value)}>
+                    <option value="">Nothing — stands alone</option>
+                    {allSets.filter((p) => p.id !== policySet.id && !p.base_policy_set_id).map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                  {baseChoice !== (policySet.base_policy_set_id ?? '') && (
+                    <button className="btn-small btn-primary" disabled={savingBase} onClick={saveBase}>Save</button>
+                  )}
+                </div>
+              );
+            })()}
+            <small style={{ color: '#666', fontSize: '0.85em' }}>
+              Layering: deployments of this set put the newest approved version of the base set on the hosts first, then this set's rules.
+            </small>
           </div>
         </div>
       </div>

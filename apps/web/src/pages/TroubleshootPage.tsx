@@ -553,7 +553,7 @@ export function TroubleshootPage() {
                   <ul style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: '0.88em', color: '#6b5310' }}>
                     {logData.logWarning && <li>Log collection: {String(logData.logWarning)}</li>}
                     {logData.truncated && <li>The collected log was larger than the download limit: only its first part was parsed.</li>}
-                    {logData.flowsTruncated && <li>Too many distinct flows: only the busiest ones were kept.</li>}
+                    {logData.flowsTruncated && <li>Too many distinct flows: only the first ones seen were kept, so traffic that started later may be missing{logData.droppedFlowEntries ? ` (${logData.droppedFlowEntries} log entries not shown)` : ''}. Recommendations from this session are incomplete.</li>}
                     {logData.restoreSkipped && <li>{typeof logData.restoreSkipped === 'string' ? logData.restoreSkipped : 'Restore skipped: a deployment succeeded on the host after the session started.'}</li>}
                   </ul>
                 )}
@@ -581,8 +581,8 @@ export function TroubleshootPage() {
                         <td>{flow.sourceIp}</td>
                         <td>{flow.destinationIp}</td>
                         <td><code>{flow.protocol}</code></td>
-                        <td>{flow.sourcePort || '-'}</td>
-                        <td>{flow.destinationPort || '-'}</td>
+                        <td title={flow.sourcePort == null ? 'Several connections with different source ports' : undefined}>{flow.sourcePort ?? '-'}</td>
+                        <td>{flow.destinationPort ?? '-'}</td>
                         <td><strong>{flow.count}</strong></td>
                         <td>{new Date(flow.firstSeen).toLocaleString()}</td>
                         <td>{new Date(flow.lastSeen).toLocaleString()}</td>

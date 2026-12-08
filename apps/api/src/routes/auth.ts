@@ -5,7 +5,7 @@ import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 
 import { sessionClaims, signJwt } from '../services/jwt.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireSession } from '../middleware/auth.js';
 import { canonicalLdapUsername, ldapLogin } from '../services/ldap.js';
 import { verifyPassword, hashPassword, burnPasswordCheck, needsRehash, passwordSchema, firstIssueMessage } from '../services/password.js';
 import { auditIpFromRequest, auditRequest, createAuditEvent } from '../services/audit.js';
@@ -688,7 +688,7 @@ const changePasswordSchema = z.object({
   newPassword: passwordSchema()
 });
 
-authRouter.post('/change-password', requireAuth, async (req, res) => {
+authRouter.post('/change-password', requireAuth, requireSession, async (req, res) => {
   const parsed = changePasswordSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: firstIssueMessage(parsed.error) });
 

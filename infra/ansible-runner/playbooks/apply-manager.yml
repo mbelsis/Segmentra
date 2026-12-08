@@ -133,5 +133,31 @@
       set_fact:
         seg_apply_failed_msg: "Native firewall apply or persistence verification failed; restore {{ ('exit code ' ~ manager_restore.rc) if manager_restore.rc is defined else 'not run (host unreachable)' }}; the unattended rollback {{ 'was cancelled' if (manager_rescue_cancel.rc | default(-1)) == 0 else 'fired and finished (previous configuration restored)' if revert_state == 'done' else 'FAILED (it fired, but the restore did not succeed) - check the host manually before deploying again' if revert_state == 'failed' else 'is no longer scheduled and did not fire - check the host manually' if revert_state == 'gone' else 'did not settle (state: ' ~ revert_state ~ ') - check the host before deploying again' }}."
 
+# Same text as backupRetentionSnippet() (packages/executor/src/firewall-backup.ts) and the prune task of
+# apply-firewall.yml: keep the newest 10 backups of every kind (each run adds <backend>.<run>.json, and
+# manager-revert.<run>.rc when its rollback fired). The second part does the same for the files earlier releases wrote
+# with <epoch>-<number> names, which that pattern does not match. Runs after success and failure alike; this run's
+# files are the newest of their kind. Never fails the host.
+- name: Prune old native-manager backups
+  become: true
+  ignore_unreachable: true
+  shell: |
+    if cd '/var/backups/segmentra' 2>/dev/null; then
+      ls -1 | sed -n 's/^\(.*\)\.\([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9a-f]*\).*$/\1 \2/p' | sort -u | sort -k1,1 -k2,2r |
+        awk -v k=10 '{ if ($1 != p) { p = $1; n = 0 } n++; if (n > k) print $1 "." $2 }' |
+        while read -r seg_g; do rm -f -- "$seg_g" "$seg_g".*; done
+      cd / || :
+    fi
+    true
+    if cd '/var/backups/segmentra' 2>/dev/null; then
+      ls -1 | sed -n 's/^\([a-z][a-z-]*\)\.\([0-9]\{9,11\}-[0-9]\{1,9\}\)\(\.[a-z]*\)\{0,1\}$/\1 \2/p' | sort -u | sort -k1,1 -k2,2r |
+        awk -v k=10 '{ if ($1 != p) { p = $1; n = 0 } n++; if (n > k) print $1 "." $2 }' |
+        while read -r seg_g; do rm -f -- "$seg_g" "$seg_g".*; done
+      cd / || :
+    fi
+    true
+  failed_when: false
+  changed_when: false
+
 - name: Finish this host after native-manager deployment
   meta: end_host

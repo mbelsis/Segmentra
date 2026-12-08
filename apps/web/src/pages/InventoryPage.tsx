@@ -35,6 +35,7 @@ export function InventoryPage() {
   const [hostname, setHostname] = useState('');
   const [mgmtIp, setMgmtIp] = useState('');
   const [hostSshPort, setHostSshPort] = useState<string>('22');
+  const [hostSshListenPort, setHostSshListenPort] = useState<string>('');
   const [hostVlanId, setHostVlanId] = useState<string>('');
   const [hostTagIds, setHostTagIds] = useState<string[]>([]);
   const [hostFirewallBackend, setHostFirewallBackend] = useState<string>('auto');
@@ -405,6 +406,7 @@ export function InventoryPage() {
     setHostname('');
     setMgmtIp('');
     setHostSshPort('22');
+    setHostSshListenPort('');
     setHostVlanId('');
     setHostTagIds([]);
     setHostFirewallBackend('auto');
@@ -433,6 +435,12 @@ export function InventoryPage() {
         setError('SSH port must be a number between 1 and 65535');
         return;
       }
+      // Empty = sshd listens on the SSH port above (no port forward in between).
+      const listenPortNum = hostSshListenPort.trim() === '' ? null : parseInt(hostSshListenPort.trim(), 10);
+      if (listenPortNum !== null && (isNaN(listenPortNum) || listenPortNum < 1 || listenPortNum > 65535)) {
+        setError('SSH listen port must be empty or a number between 1 and 65535');
+        return;
+      }
 
       if (editingHost) {
         // Only send changed fields. Explicit null clears a nullable field; omitted keeps it.
@@ -452,6 +460,7 @@ export function InventoryPage() {
         const newIp = mgmtIp.trim();
         if (newIp !== (orig.mgmt_ip ?? '')) payload.mgmtIp = newIp === '' ? null : newIp;
         if (sshPortNum !== (orig.ssh_port ?? 22)) payload.sshPort = sshPortNum;
+        if (isAdmin && listenPortNum !== (orig.ssh_listen_port ?? null)) payload.sshListenPort = listenPortNum;
         if ((hostVlanId || '') !== (orig.vlan_id ?? '')) payload.vlanId = hostVlanId ? hostVlanId : null;
         const newBackend = hostFirewallBackend || 'auto';
         if (newBackend !== (orig.firewall_backend ?? 'auto')) payload.firewallBackend = newBackend;
@@ -473,6 +482,7 @@ export function InventoryPage() {
           hostname: hostname.trim(),
           mgmtIp: mgmtIp.trim() || undefined,
           sshPort: sshPortNum,
+          ...(isAdmin && listenPortNum !== null ? { sshListenPort: listenPortNum } : {}),
           vlanId: hostVlanId || undefined,
           tagIds: hostTagIds,
           firewallBackend: hostFirewallBackend || 'auto',
@@ -496,6 +506,7 @@ export function InventoryPage() {
     setHostname(host.hostname);
     setMgmtIp(host.mgmt_ip || '');
     setHostSshPort(String(host.ssh_port || 22));
+    setHostSshListenPort(host.ssh_listen_port ? String(host.ssh_listen_port) : '');
     setHostVlanId(host.vlan_id || '');
     setHostTagIds((host.tags || []).map((t: any) => t.id));
     setHostFirewallBackend(host.firewall_backend || 'auto');
@@ -854,6 +865,13 @@ export function InventoryPage() {
                 <input type="number" value={hostSshPort} onChange={(e) => setHostSshPort(e.target.value)} placeholder="22" min="1" max="65535" disabled={!isAdmin} />
                 <small>SSH port for deployments (default: 22)</small>
               </div>
+              {isAdmin && (
+                <div className="form-group">
+                  <label>SSH listen port on the host (optional)</label>
+                  <input type="number" value={hostSshListenPort} onChange={(e) => setHostSshListenPort(e.target.value)} placeholder="same as SSH port" min="1" max="65535" />
+                  <small>Only for a host reached through a port forward (for example gateway:2222 to host:22): the port sshd listens on, which the management SSH rule must open.</small>
+                </div>
+              )}
               <div className="form-group">
                 <label>VLAN</label>
                 <select value={hostVlanId} onChange={(e) => setHostVlanId(e.target.value)}>

@@ -96,6 +96,13 @@ async function hostnameTaken(db: Queryable, hostname: string, exceptId: string |
   );
   return !!rows[0];
 }
+/** An existing host whose management IP and/or SSH port a CSV import changed (HOST_BULK_IMPORT audit metadata). */
+type CsvTargetChange = {
+  hostname: string;
+  hostId: string;
+  mgmtIp?: { old: string | null; new: string | null };
+  sshPort?: { old: number; new: number };
+};
 /** Rows per CSV import (each row is checked and written in the import's one transaction). */
 const MAX_CSV_IMPORT_ROWS = 5000;
 const HOSTNAME_EXISTS = { error: 'hostname_exists', message: 'A host with this hostname already exists (hostnames are compared ignoring case).' } as const;
@@ -322,6 +329,12 @@ const createHostSchema = z.object({
     .optional()
     .refine((v) => v === undefined || v === '' || isUsableHostAddress(v), { message: 'mgmtIp must be a valid IPv4 or IPv6 host address (not 0.0.0.0, :: or an IPv4-mapped IPv6 address)' }),
   sshPort: z.number().int().min(1).max(65535).optional(),
+  /**
+   * Port sshd listens on ON the host, when it differs from sshPort because Segmentra reaches the host through a port
+   * forward (gw:2222 -> host:22). The management SSH baseline rule opens this port. null/omitted = same as sshPort.
+   * Admin only, like the SSH target itself.
+   */
+  sshListenPort: z.number().int().min(1).max(65535).nullable().optional(),
   environment: z.string().optional(),
   osFamily: z.string().optional(),
   firewallBackend: z.enum(['nftables', 'iptables', 'firewalld', 'ufw', 'auto']).optional(),
@@ -361,6 +374,7 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   const credProblem = await credentialAssignmentProblem(req, req.body, b.sshCredentialId);
   if (credProblem) return res.status(credProblem.status).json(credProblem.body);
   if (createSshTargetForbidden(req, b)) return res.status(403).json(SSH_TARGET_FORBIDDEN);
+  if (!isAdmin(req) && b.sshListenPort != null) return res.status(403).json({ error: 'forbidden', message: 'Only an admin can set the SSH listen port of a host' });
 
   const swarmCols = swarmColumns(b);
   // Swarm membership opens the Swarm ports to the node's address on every other node: admin-only like mgmtIp.
@@ -415,6 +429,10 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
       ]
     );
     const host = rows[0];
+    if (b.sshListenPort != null) {
+      await client.query(`UPDATE hosts SET ssh_listen_port = $2 WHERE id = $1`, [host.id, b.sshListenPort]);
+      host.ssh_listen_port = b.sshListenPort;
+    }
 
     // Add tags
     if (b.tagIds && b.tagIds.length > 0) {
@@ -521,7 +539,7 @@ const updateHostSchema = updateSchema(createHostSchema).extend({
 
 /** Host columns whose old and new values are recorded in HOST_UPDATE (they change what the compiler emits). */
 const AUDITED_HOST_COLUMNS = [
-  'hostname', 'mgmt_ip', 'ssh_port', 'vlan_id', 'enabled', 'firewall_backend', 'docker_published_ports',
+  'hostname', 'mgmt_ip', 'ssh_port', 'ssh_listen_port', 'vlan_id', 'enabled', 'firewall_backend', 'docker_published_ports',
   'swarm_cluster', 'swarm_role', 'swarm_addr', 'swarm_encrypted_overlay', 'ssh_credential_id', 'environment', 'os_family'
 ] as const;
 
@@ -621,7 +639,7 @@ async function updateHost(req: any, res: any) {
     // Current row (locked) for the admin-only checks below and the old/new values in the audit event.
     // A missing row is answered by the UPDATE (404).
     const before = (await client.query(
-      `SELECT id, hostname, host(mgmt_ip) AS mgmt_ip, ssh_port, vlan_id, enabled, firewall_backend, docker_published_ports,
+      `SELECT id, hostname, host(mgmt_ip) AS mgmt_ip, ssh_port, ssh_listen_port, vlan_id, enabled, firewall_backend, docker_published_ports,
               swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, ssh_credential_id, environment, os_family
          FROM hosts WHERE id = $1 FOR UPDATE`,
       [req.params.id]
@@ -720,6 +738,19 @@ async function updateHost(req: any, res: any) {
     if (!rows[0]) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
+    }
+    // sshListenPort: present (number or null) = set/clear. It decides which port the SSH baseline opens, so a change
+    // is admin only; operators may send the unchanged value (the UI sends the whole form).
+    if (Object.prototype.hasOwnProperty.call(req.body ?? {}, 'sshListenPort')) {
+      const wanted = b.sshListenPort ?? null;
+      if (wanted !== (before?.ssh_listen_port ?? null)) {
+        if (!isAdmin(req)) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({ error: 'forbidden', message: 'Only an admin can change the SSH listen port of a host' });
+        }
+        await client.query(`UPDATE hosts SET ssh_listen_port = $2 WHERE id = $1`, [req.params.id, wanted]);
+        rows[0].ssh_listen_port = wanted;
+      }
     }
 
     // Update tags if provided. tagIds is the desired set of MANUAL tags: rule-assigned tags
@@ -1091,6 +1122,7 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
   const results: Array<{ row: number; hostname: string; success: boolean; error?: string; warnings?: string[] }> = [];
 
   const importedTagIds: string[] = [];
+  const targetChanges: CsvTargetChange[] = [];
   const adminImport = isAdmin(req);
   const client = await pool.connect();
   let imported = 0;
@@ -1186,7 +1218,10 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
           else missingTags.push(tagValue);
         }
       }
-      const setTags = tagsValue !== '';
+      // A tags cell REPLACES the host's manual tags. When one of its names is unknown (a typo), the list is not
+      // what the user meant: replacing would delete every manual tag the cell did not spell correctly, so the
+      // row's tags are left as they are and the row carries a warning.
+      const setTags = tagsValue !== '' && missingTags.length === 0;
 
       const backendRaw = cell(backendIdx).toLowerCase();
       const firewallBackend = backendRaw || 'auto';
@@ -1208,7 +1243,7 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
       await client.query('SAVEPOINT import_row');
       try {
         const existingRes = await client.query(
-          `SELECT id, hostname, vlan_id, host(mgmt_ip) AS mgmt_ip, ssh_port FROM hosts WHERE lower(hostname) = lower($1) FOR UPDATE`,
+          `SELECT id, hostname, vlan_id, host(mgmt_ip) AS mgmt_ip, ssh_port, firewall_backend FROM hosts WHERE lower(hostname) = lower($1) FOR UPDATE`,
           [hostname]
         );
         const existingHost = existingRes.rows.find((h: any) => h.hostname === hostname) ?? null;
@@ -1264,6 +1299,33 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
             continue;
           }
         }
+        // A learning / policy-test session restores the host through its current firewall backend and SSH target:
+        // like PUT /hosts/:id, the import does not change them while a session is active on the host.
+        let targetChange: CsvTargetChange | null = null;
+        if (existingHost && (setIp || setPort || setBackend)) {
+          const ipDiffers = setIp
+            ? Boolean((await client.query(`SELECT (mgmt_ip IS DISTINCT FROM $2::inet) AS differs FROM hosts WHERE id = $1`, [existingHost.id, mgmtIp])).rows[0]?.differs)
+            : false;
+          const oldPort = Number(existingHost.ssh_port ?? DEFAULT_SSH_PORT);
+          const portDiffers = setPort && sshPort !== oldPort;
+          const backendDiffers = setBackend && firewallBackend !== existingHost.firewall_backend;
+          if (ipDiffers || portDiffers || backendDiffers) {
+            const session = await activeFirewallSession(existingHost.id, client);
+            if (session) {
+              await client.query('RELEASE SAVEPOINT import_row');
+              fail(`A ${session.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${session.status}) is active on this host. Its rules are restored through the current firewall backend and SSH target: stop it before changing them.`);
+              continue;
+            }
+          }
+          if (ipDiffers || portDiffers) {
+            targetChange = {
+              hostname,
+              hostId: existingHost.id,
+              ...(ipDiffers ? { mgmtIp: { old: existingHost.mgmt_ip ?? null, new: mgmtIp } } : {}),
+              ...(portDiffers ? { sshPort: { old: oldPort, new: sshPort } } : {})
+            };
+          }
+        }
         // Non-admins: the row must not make a tag rule assign / remove a credential-scoped tag.
         const ruleGuard = adminImport ? null : await ruleTagScopeGuard(client, { hostIds: existingHost ? [existingHost.id] : [] }, { matcher: guardMatcher ?? undefined });
         const hostRes = await client.query(
@@ -1311,8 +1373,11 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
           row: rowNumber,
           hostname,
           success: true,
-          ...(missingTags.length > 0 ? { warnings: [`Unknown tags ignored: ${missingTags.join(', ')}`] } : {})
+          ...(missingTags.length > 0
+            ? { warnings: [`Unknown tag(s): ${missingTags.join(', ')}. The host's tags were not changed; correct the names (or create the tags) and import the row again.`] }
+            : {})
         });
+        if (targetChange) targetChanges.push(targetChange);
       } catch (e: any) {
         await client.query('ROLLBACK TO SAVEPOINT import_row');
         await client.query('RELEASE SAVEPOINT import_row');
@@ -1326,6 +1391,8 @@ hostsRouter.post('/bulk/import', requireRole('operator', 'admin'), async (req, r
       imported,
       failed,
       hostnames: results.filter((r) => r.success).map((r) => r.hostname).slice(0, 500),
+      // Existing hosts whose SSH target the import changed, with the old and the new value.
+      ...(targetChanges.length ? { sshTargetChanges: targetChanges.slice(0, 500), sshTargetChangeCount: targetChanges.length } : {}),
       ...(ignoredColumns.length ? { ignoredColumns } : {})
     });
     await client.query('COMMIT');

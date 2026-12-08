@@ -29,6 +29,7 @@ export function PolicySetsPage() {
   const [formScopeTagId, setFormScopeTagId] = useState('');
   const [formScopeVlanId, setFormScopeVlanId] = useState('');
   const [formHostIds, setFormHostIds] = useState<string[]>([]);
+  const [formBaseId, setFormBaseId] = useState('');
   
   // Host selection filtering state
   const [hostSearchQuery, setHostSearchQuery] = useState('');
@@ -98,6 +99,7 @@ export function PolicySetsPage() {
     setFormScopeTagId('');
     setFormScopeVlanId('');
     setFormHostIds([]);
+    setFormBaseId('');
     setShowCreate(false);
     setError('');
   }
@@ -135,6 +137,7 @@ export function PolicySetsPage() {
         payload.hostIds = formHostIds;
       }
 
+      if (formBaseId) payload.basePolicySetId = formBaseId;
       await api.createPolicySet(payload);
       resetForm();
       loadData();
@@ -273,6 +276,19 @@ export function PolicySetsPage() {
                 placeholder="Optional description"
                 rows={3}
               />
+            </div>
+            <div className="form-group">
+              <label>Builds on (optional)</label>
+              <select value={formBaseId} onChange={(e) => setFormBaseId(e.target.value)}>
+                <option value="">Nothing — this policy set stands alone</option>
+                {policySets.filter((p) => !p.base_policy_set_id).map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+              <small style={{ color: '#666', fontSize: '0.85em' }}>
+                Layering: every deployment of this set also puts the newest approved version of the chosen set on the
+                hosts, ahead of this set's own rules. Use it for a shared baseline (SSH, monitoring) kept in one place.
+              </small>
             </div>
             <div className="form-group">
               <label>Scope Type *</label>

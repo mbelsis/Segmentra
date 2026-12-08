@@ -70,15 +70,32 @@ async function loadProfiles(id?: string) {
   return rows;
 }
 
-discoveryRouter.get('/profiles', requireRole(...READ_ROLES), async (_req, res) => {
-  res.json({ profiles: await loadProfiles(), limits: { maxAddressesPerRun: MAX_ADDRESSES_PER_RUN, minPrefix: 20 } });
+/**
+ * SSH credentials are admin data (/api/ssh-credentials is admin-only): the login name, the authentication method
+ * and the sudo mode of the credential a target set uses are shown to admins only. Other roles keep the credential's
+ * id and name, which the profile needs to be readable.
+ */
+export function profileForRole<T extends Record<string, any>>(profile: T, roles: string[] | undefined): T {
+  if (roles?.includes('admin')) return profile;
+  const targets = Array.isArray(profile.targets)
+    ? profile.targets.map((t: Record<string, any>) => {
+        const { sshCredentialUsername: _u, sshCredentialAuthMethod: _a, sshCredentialSudoMode: _s, ...rest } = t ?? {};
+        return rest;
+      })
+    : profile.targets;
+  return { ...profile, targets };
+}
+
+discoveryRouter.get('/profiles', requireRole(...READ_ROLES), async (req, res) => {
+  const profiles = (await loadProfiles()).map((p: any) => profileForRole(p, req.auth?.roles));
+  res.json({ profiles, limits: { maxAddressesPerRun: MAX_ADDRESSES_PER_RUN, minPrefix: 20 } });
 });
 
 discoveryRouter.get('/profiles/:id', requireRole(...READ_ROLES), async (req, res) => {
   if (!uuid.safeParse(req.params.id).success) return res.status(404).json({ error: 'not_found' });
   const [profile] = await loadProfiles(req.params.id);
   if (!profile) return res.status(404).json({ error: 'not_found' });
-  res.json({ profile });
+  res.json({ profile: profileForRole(profile, req.auth?.roles) });
 });
 
 async function validateTargetsOr400(targets: DiscoveryTargetInput[], res: any): Promise<{ uniqueAddressCount: number } | null> {

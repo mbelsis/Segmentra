@@ -314,11 +314,22 @@ function parseLogLine(rawLine: string): ParsedLogEntry | null {
   };
 }
 
+/**
+ * The source-port part of a flow key: '~' (not part of the key) for tcp/udp, the port (or '*' when the line has
+ * none) for every other protocol. Exported for tests.
+ */
+export function flowKeySourcePort(entry: Pick<ParsedLogEntry, 'protocol' | 'sourcePort'>): string {
+  const proto = String(entry.protocol ?? '').toLowerCase();
+  if (proto === 'tcp' || proto === 'udp') return '~';
+  return String(entry.sourcePort ?? '*');
+}
+
 type FlowAcc = CommunicationFlow & { firstMs: number | null; lastMs: number | null };
 
 /**
  * Incremental flow grouping: entries are added one at a time, so a log never has to be held in memory as a whole.
- * At most `maxFlows` distinct flows are kept; entries of further flows are only counted (`droppedEntries`).
+ * At most `maxFlows` distinct flows are kept, the first ones seen; entries of further flows are only counted
+ * (`droppedEntries`).
  */
 export class FlowAccumulator {
   private readonly flowMap = new Map<string, FlowAcc>();
@@ -331,10 +342,13 @@ export class FlowAccumulator {
     // gateways filter them with FORWARD rules, and consumers that only handle IN/OUT skip them.
     if (entry.loopback) return;
 
-    // Create a key for this flow (the interfaces are part of it: interface-scoped rules depend on them)
+    // Create a key for this flow (the interfaces are part of it: interface-scoped rules depend on them).
+    // The source port of a tcp/udp packet is not part of it: every new connection of a client uses another
+    // ephemeral source port, so keyed with it each connection would be its own flow and one busy service would
+    // fill maxFlows. The flow keeps a source port only while every packet used the same one.
     const key = [
       entry.direction, entry.sourceIp, entry.destinationIp, entry.protocol,
-      entry.sourcePort || '*', entry.destinationPort || '*', entry.inInterface ?? '', entry.outInterface ?? '',
+      flowKeySourcePort(entry), entry.destinationPort ?? '*', entry.inInterface ?? '', entry.outInterface ?? '',
     ].join('|');
     const ms = parseLogTimestamp(entry.timestamp, this.now);
 
@@ -361,6 +375,9 @@ export class FlowAccumulator {
         lastMs: ms,
       };
       this.flowMap.set(key, flow);
+    } else if (flow.sourcePort !== undefined && flow.sourcePort !== entry.sourcePort) {
+      // Several connections between the same endpoints and service: there is no single source port to show.
+      delete flow.sourcePort;
     }
 
     flow.count++;

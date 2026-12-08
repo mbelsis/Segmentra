@@ -561,6 +561,13 @@ docker compose up -d        # production: the API re-runs migrations + seed on s
 | `SEGMENTRA_SESSION_MAX_ENTRIES` | No | `500` | Parsed log entries kept per session as a sample |
 | `SEGMENTRA_LEARNING_MAX_HOSTS` | No | `50` | Hosts one Firewall Learning start may put into log-only mode |
 | `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` | No | `180` | Daily deletion of older `notification_log`, `integration_events` and `security_audit_results` rows (the newest scan is kept) |
+| `SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY` | No | `false` | `true`: only admins can create a deployment whose expiry action is **Remove** (operators get `403 expiry_remove_requires_admin`); Notify Only and Revert are unaffected |
+| `SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES` | No | `10` | How often Segmentra checks for hosts whose deployed rules are out of date (database and compiler only, no host is contacted); `0` turns it off, at most `1440` |
+| `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` | No | off | Scheduled drift detection: a read-only SSH check of every host with a deployed policy, this often (5 to 10080 minutes). Not set or `0`: only the on-demand checks run |
+| `SEGMENTRA_METRICS_TOKEN` | No | off | Turns on `GET /api/metrics` (Prometheus text format, counts only) for scrapers that send this value as a bearer token; at least 16 characters |
+| `SEGMENTRA_SMTP_URL` | No | - | SMTP server for email notification channels: `smtp://user:pass@host:587` (STARTTLS required) or `smtps://host:465` |
+| `SEGMENTRA_SMTP_FROM` | No | - | Sender address of notification emails, e.g. `Segmentra <segmentra@example.com>` |
+| `SEGMENTRA_SMTP_ALLOW_PLAINTEXT` | No | `false` | `true` lets `smtp://` send without STARTTLS, for a relay on a trusted network that offers no TLS |
 
 **Password policy** (admin create and reset, change-password, bootstrap, and the seed's `SEGMENTRA_ADMIN_PASSWORD`): at least 12 characters with `NODE_ENV=production`, 8 otherwise, at most 72 bytes; a new password must differ from the current one. Every user can change their own password in the UI (sidebar → *Change password*); 5 wrong current passwords within 15 minutes are answered with `429`. New local usernames may contain ASCII letters, digits and `. _ @ -`.
 

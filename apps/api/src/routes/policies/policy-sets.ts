@@ -7,6 +7,7 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { PolicySetNameTakenError, assertPolicySetNameAvailable } from '../../lib/policy-editors.js';
 import { ScopeError, readPolicySetScope, replaceHostList, resolveScope, type ScopeType } from '../../lib/policy-scope.js';
 import { auditRequest } from '../../services/audit.js';
+import { PolicyLayerError, assertBaseAllowed } from '../../services/policy-layers.js';
 
 export const policySetsRouter = Router();
 policySetsRouter.use(requireAuth);
@@ -15,6 +16,8 @@ policySetsRouter.use(requireAuth);
 policySetsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
   const { rows } = await pool.query(
     `SELECT ps.*,
+       (SELECT b.name FROM policy_sets b WHERE b.id = ps.base_policy_set_id) as base_policy_set_name,
+       (SELECT COUNT(*)::int FROM policy_sets d WHERE d.base_policy_set_id = ps.id) as dependent_set_count,
        (SELECT COUNT(*)::int FROM policy_versions pv WHERE pv.policy_set_id = ps.id) as version_count,
        (SELECT COUNT(*)::int FROM policy_versions pv WHERE pv.policy_set_id = ps.id AND pv.status IN ('APPROVED', 'DEPLOYED')) as approved_count,
        (SELECT COUNT(*)::int FROM policy_versions pv WHERE pv.policy_set_id = ps.id AND pv.status = 'DEPLOYED') as deployed_count,
@@ -32,7 +35,9 @@ const createPolicySetSchema = z.object({
   scopeType: z.enum(['TAG', 'VLAN', 'HOST_LIST']),
   scopeTagId: z.string().guid().optional().nullable(),
   scopeVlanId: z.string().guid().optional().nullable(),
-  hostIds: z.array(z.string().guid()).optional()
+  hostIds: z.array(z.string().guid()).optional(),
+  /** Layering: the policy set whose newest approved version is deployed underneath this set's rules. null = none. */
+  basePolicySetId: z.string().guid().optional().nullable()
 });
 
 // Write operations require operator/admin
@@ -51,11 +56,12 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
       scopeVlanId: b.scopeVlanId ?? null,
       hostIds: b.scopeType === 'HOST_LIST' ? b.hostIds ?? [] : null
     });
+    if (b.basePolicySetId) await assertBaseAllowed(client, null, b.basePolicySetId);
     const ps = await client.query(
-      `INSERT INTO policy_sets (name, description, scope_type, scope_tag_id, scope_vlan_id, created_by)
-       VALUES ($1,$2,$3,$4,$5,(SELECT id FROM users WHERE username=$6 LIMIT 1))
+      `INSERT INTO policy_sets (name, description, scope_type, scope_tag_id, scope_vlan_id, created_by, base_policy_set_id)
+       VALUES ($1,$2,$3,$4,$5,(SELECT id FROM users WHERE username=$6 LIMIT 1),$7)
        RETURNING *`,
-      [b.name, b.description ?? null, b.scopeType, scope.scopeTagId, scope.scopeVlanId, req.auth!.username]
+      [b.name, b.description ?? null, b.scopeType, scope.scopeTagId, scope.scopeVlanId, req.auth!.username, b.basePolicySetId ?? null]
     );
     const policySet = ps.rows[0];
 
@@ -64,7 +70,7 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
        VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-      [req.auth!.username, 'POLICY_SET_CREATE', 'policy_set', policySet.id, JSON.stringify({ name: b.name, scopeType: b.scopeType })]
+      [req.auth!.username, 'POLICY_SET_CREATE', 'policy_set', policySet.id, JSON.stringify({ name: b.name, scopeType: b.scopeType, ...(b.basePolicySetId ? { basePolicySetId: b.basePolicySetId } : {}) })]
     );
 
     await client.query('COMMIT');
@@ -72,6 +78,7 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     if (e instanceof ScopeError) return res.status(400).json({ error: e.code, message: e.message });
+    if (e instanceof PolicyLayerError) return res.status(e.status).json({ error: e.code, message: e.message });
     if (e instanceof PolicySetNameTakenError) return res.status(409).json({ error: e.code, message: e.message });
     throw e; // pg errors (unique / FK violations, ...) are mapped to 4xx by the global error handler
   } finally {
@@ -80,7 +87,11 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
 });
 
 policySetsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
-  const { rows } = await pool.query(`SELECT * FROM policy_sets WHERE id=$1`, [req.params.id]);
+  const { rows } = await pool.query(
+    `SELECT ps.*, (SELECT b.name FROM policy_sets b WHERE b.id = ps.base_policy_set_id) AS base_policy_set_name
+       FROM policy_sets ps WHERE ps.id=$1`,
+    [req.params.id]
+  );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
   res.json({ policySet: rows[0] });
 });
@@ -115,6 +126,12 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
       hostIds: scopeType === 'HOST_LIST' ? (b.hostIds ?? (typeChanged ? [] : null)) : null
     });
 
+    // Layering: the base set is part of what a version's approval covers (versionContentHash), so after a change the
+    // set's approved versions answer 409 version_changed_since_approval until a version is approved again.
+    const baseTouched = b.basePolicySetId !== undefined && (b.basePolicySetId ?? null) !== (current.base_policy_set_id ?? null);
+    const newBaseId: string | null = b.basePolicySetId !== undefined ? b.basePolicySetId ?? null : current.base_policy_set_id ?? null;
+    if (baseTouched && newBaseId) await assertBaseAllowed(client, current.id, newBaseId);
+
     // Scope changes need a deployment approval afterwards (deployments.ts hostsOutsideScope): a changed type / tag /
     // VLAN stamps policy_sets.scope_changed_at (trigger, migration 051), and hosts added to a HOST_LIST get a fresh
     // policy_set_hosts.assigned_at (replaceHostList keeps the rows of hosts that stay).
@@ -124,10 +141,11 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
            description = COALESCE($3, description),
            scope_type = $4,
            scope_tag_id = $5,
-           scope_vlan_id = $6
+           scope_vlan_id = $6,
+           base_policy_set_id = $7
        WHERE id=$1
        RETURNING *`,
-      [req.params.id, b.name ?? null, b.description ?? null, scopeType, scope.scopeTagId, scope.scopeVlanId]
+      [req.params.id, b.name ?? null, b.description ?? null, scopeType, scope.scopeTagId, scope.scopeVlanId, newBaseId]
     );
 
     if (!scopeTouched) {
@@ -148,6 +166,7 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
         scopeType,
         scopeChanged,
         ...(scopeChanged ? { oldScope, newScope } : {}),
+        ...(baseTouched ? { basePolicySetChanged: true, oldBasePolicySetId: current.base_policy_set_id ?? null, newBasePolicySetId: newBaseId } : {}),
         ...(rows[0].name !== current.name ? { oldName: current.name, newName: rows[0].name } : {}),
         ...((rows[0].description ?? null) !== (current.description ?? null) ? { descriptionChanged: true } : {})
       }
@@ -157,6 +176,7 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     if (e instanceof ScopeError) return res.status(400).json({ error: e.code, message: e.message });
+    if (e instanceof PolicyLayerError) return res.status(e.status).json({ error: e.code, message: e.message });
     if (e instanceof PolicySetNameTakenError) return res.status(409).json({ error: e.code, message: e.message });
     throw e;
   } finally {
@@ -181,7 +201,16 @@ policySetsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, re
         `SELECT COUNT(*)::int as count FROM policy_versions WHERE policy_set_id = $1`,
         [req.params.id]
       );
-      if (versionCheck[0]?.count > 0) {
+      const dependents = await client.query(`SELECT name FROM policy_sets WHERE base_policy_set_id = $1 ORDER BY name LIMIT 5`, [req.params.id]);
+      if (dependents.rows.length > 0) {
+        refusal = {
+          status: 409,
+          body: {
+            error: 'policy_set_in_use_as_base',
+            message: `Cannot delete this policy set: ${dependents.rows.map((r: any) => `"${r.name}"`).join(', ')} build(s) on it. Remove it as their base first.`
+          }
+        };
+      } else if (versionCheck[0]?.count > 0) {
         refusal = {
           status: 400,
           body: {

@@ -3,7 +3,7 @@ import { DETECT_FIREWALL_BACKEND, isManagedBackend } from './manager-scripts.js'
 import { runSshCommand, runSshSudo, usesSudoPassword, type SshConnectionOptions, type SudoErrorKind } from './ssh-options.js';
 import { checkHostPersistence, persistenceAvailable } from './persistence.js';
 import type { PersistenceMethod } from './persist-scripts.js';
-import { HOST_HAS_IPV6_SH, IP6TABLES_RESTORE_MISSING_MSG } from './iptables-scripts.js';
+import { HOST_HAS_IPV6_SH, IP6TABLES_RESTORE_MISSING_MSG, IPV6_KERNEL_OFF_MSG, KERNEL_HAS_IPV6_SH } from './iptables-scripts.js';
 
 /** Reboot persistence capability of a host (distribution's own service; see persist-scripts.ts). */
 export interface HostPersistenceCapability {
@@ -173,8 +173,14 @@ export async function checkHostReadiness(host: SshHostInfo, opts: SshConnectionO
       result.ready = false;
       result.errors.push('iptables-restore is not available');
     }
+    // A kernel without IPv6 (ipv6.disable=1) is handled like a host without IPv6, whether or not ip6tables is installed:
+    // its tables cannot be loaded there, so deployments leave ip6tables alone (KERNEL_HAS_IPV6_SH).
+    const kernel6 = await run(`if ${KERNEL_HAS_IPV6_SH}; then echo yes; else echo no; fi`);
+    const kernelV6Off = kernel6.exitCode === 0 && kernel6.stdout.trim() === 'no';
     const restore6Check = await run('PATH="$PATH:/usr/sbin:/sbin"; command -v ip6tables-restore 2>/dev/null');
-    if (restore6Check.exitCode !== 0) {
+    if (kernelV6Off) {
+      result.warnings.push(`${IPV6_KERNEL_OFF_MSG} (only the IPv4 rules are deployed)`);
+    } else if (restore6Check.exitCode !== 0) {
       // Deployments fail on such a host when it has IPv6 (IPv6 would stay unfiltered); see iptablesApplyScript.
       const v6 = await run(`if ${HOST_HAS_IPV6_SH}; then echo yes; else echo no; fi`);
       if (v6.exitCode === 0 && v6.stdout.trim() === 'no') {
