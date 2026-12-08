@@ -164,3 +164,11 @@ test('wiring: creation records the base version, the run checks it, REVERT resto
     assert.match(read(`../apps/api/src/${f}`), /layeredRuleRows\(/, `${f} compiles layered rules`);
   }
 });
+
+test('the deployment insert has one placeholder per column (found by the Docker run)', async () => {
+  const fs = await import('node:fs');
+  const dep = fs.readFileSync(new URL('../apps/api/src/routes/deployments.ts', import.meta.url), 'utf8');
+  const m = dep.match(/INSERT INTO deployments \(([^)]*base_policy_version_id)\)\s+VALUES \(([^)]*)\)/);
+  assert.ok(m);
+  assert.equal(m[2].split(',').length, m[1].split(',').length);
+});
