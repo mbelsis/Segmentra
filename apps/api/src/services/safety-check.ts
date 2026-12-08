@@ -1,3 +1,4 @@
+import { currentBaseVersionIdOrNull, layeredRuleRows } from './policy-layers.js';
 import net from 'node:net';
 
 import { compileHostPolicy, firewallBackend, type InterfaceScope, type PolicyRule } from '@segmentra/compiler';
@@ -15,11 +16,19 @@ import { getManagementVlanCidrs, isManagementVlanError } from './management-vlan
 import { addDestinationSets, compilerDestination, getProtectedDestinations } from './forward-rules.js';
 import { getDockerCompileInput } from './swarm.js';
 
+export type SafetyErrorKind = 'compile_error' | 'management_vlan_invalid' | 'policy_version_not_found';
+
 export interface SafetyCheckResult {
   safe: boolean;
   warnings: string[];
   errors: string[];
   sshAccessPreserved: boolean;
+  /**
+   * What each kind of entry in `errors` is about (deduplicated): `compile_error` (the policy does not compile for a
+   * checked host), `management_vlan_invalid` (the management VLAN setting is dangling), `policy_version_not_found`.
+   * None of them means "a rule blocks management SSH": the compiled baseline accepts it before any policy rule.
+   */
+  errorKinds: SafetyErrorKind[];
   blockingRules: Array<{
     ruleIndex: number;
     action: string;
@@ -80,8 +89,10 @@ export async function checkDeploymentSafety(params: {
     warnings: [],
     errors: [],
     sshAccessPreserved: false,
+    errorKinds: [],
     blockingRules: []
   };
+  const addKind = (k: SafetyErrorKind) => { if (!result.errorKinds.includes(k)) result.errorKinds.push(k); };
 
   // Get management VLAN CIDRs (same source the deployment compiler uses for its baseline). A dangling setting (VLAN
   // deleted, subnet cleared) is an error: deployments refuse it instead of widening SSH to any source.
@@ -91,6 +102,7 @@ export async function checkDeploymentSafety(params: {
   } catch (e) {
     if (!isManagementVlanError(e)) throw e;
     result.errors.push(e.message);
+    addKind('management_vlan_invalid');
     result.safe = false;
     return result;
   }
@@ -110,6 +122,7 @@ export async function checkDeploymentSafety(params: {
   );
   if (!policyRes.rows[0]) {
     result.errors.push('Policy version not found');
+    addKind('policy_version_not_found');
     result.safe = false;
     return result;
   }
@@ -123,15 +136,7 @@ export async function checkDeploymentSafety(params: {
         : { type: 'INTERFACE_ROLE' as const, roles: (policy.interface_scope_roles ?? []) as string[] };
 
   // Get rules, in evaluation order
-  const rulesRes = await pool.query(
-    `SELECT id, order_index, direction, action, protocol, ports, source_type, source_value, comment,
-            use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-            destination_type, destination_value
-     FROM policy_rules
-     WHERE policy_version_id=$1
-     ORDER BY order_index ASC, id ASC`,
-    [params.policyVersionId]
-  );
+  const rulesRes = { rows: await layeredRuleRows(pool, params.policyVersionId, await currentBaseVersionIdOrNull(pool, params.policyVersionId)) };
 
   // Resolve every rule's remote side to concrete addresses (same semantics as deployment).
   const resolve = createSourceResolver();
@@ -171,7 +176,7 @@ export async function checkDeploymentSafety(params: {
   // Check each host
   for (const hostId of params.hostIds) {
     const hostRes = await pool.query(
-      `SELECT h.id, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend,
+      `SELECT h.id, h.hostname, h.mgmt_ip, h.ssh_port, h.ssh_listen_port, h.firewall_backend,
               COALESCE(json_agg(json_build_object('name', hi.name, 'role', hi.role, 'enabled', hi.enabled)) FILTER (WHERE hi.id IS NOT NULL), '[]') as interfaces
        FROM hosts h
        LEFT JOIN host_interfaces hi ON hi.host_id = h.id
@@ -182,7 +187,8 @@ export async function checkDeploymentSafety(params: {
 
     if (!hostRes.rows[0]) continue;
     const host = hostRes.rows[0];
-    const sshPort = Number(host.ssh_port) || 22;
+    // The port sshd listens on (hosts behind a port forward: ssh_listen_port), which is what the baseline rule opens.
+    const sshPort = Number(host.ssh_listen_port) || Number(host.ssh_port) || 22;
 
     // 1) The policy must compile for this host at all (incl. FORWARD rules and protected devices).
     try {
@@ -235,6 +241,7 @@ export async function checkDeploymentSafety(params: {
       });
     } catch (e: any) {
       result.errors.push(`Host ${host.hostname}: policy does not compile: ${e?.message ?? String(e)}`);
+      addKind('compile_error');
       result.safe = false;
       allHostsPreserved = false;
       continue;

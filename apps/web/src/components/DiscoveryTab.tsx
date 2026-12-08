@@ -411,7 +411,7 @@ export function DiscoveryTab(props: {
   function targetSummary(t: any): string {
     const nets = [...(t.cidrs || []), ...(t.vlanIds || []).map(vlanLabel)];
     const shown = nets.slice(0, 3).join(', ') + (nets.length > 3 ? ` +${nets.length - 3} more` : '');
-    return `${t.sshCredentialName} (${t.sshCredentialUsername}) → ${shown} :${t.sshPort}`;
+    return `${t.sshCredentialName}${t.sshCredentialUsername ? ` (${t.sshCredentialUsername})` : ''} → ${shown} :${t.sshPort}`;
   }
 
   const historyProfile = profiles.find(p => p.id === historyProfileId);

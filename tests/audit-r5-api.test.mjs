@@ -209,7 +209,7 @@ test('PUT /policy-sets/:id TAG -> HOST_LIST clears the tag and replaces the host
   const r = await call('/api/policy-sets', policySetsRouter, 'PUT', `/${PS_ID}`, { scopeType: 'HOST_LIST', hostIds: [HOST_A] });
   assert.equal(r.status, 200);
   const upd = calls.find((c) => /UPDATE policy_sets/.test(c.sql));
-  assert.deepEqual(upd.params.slice(3), ['HOST_LIST', null, null]);
+  assert.deepEqual(upd.params.slice(3), ['HOST_LIST', null, null, null]); // scope type, tag, VLAN, base policy set (layering)
   assert.ok(calls.some((c) => /DELETE FROM policy_set_hosts WHERE policy_set_id=\$1 AND NOT/.test(c.sql)));
   const ins = calls.find((c) => /INSERT INTO policy_set_hosts/.test(c.sql));
   assert.deepEqual(ins.params, [PS_ID, [HOST_A]]);

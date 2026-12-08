@@ -14,15 +14,17 @@
     dest: "{{ segmentra_backup_dir }}/segmentra-manager.py"
     mode: "0700"
 
+# Same form as segmentra_ts of the raw backends and the SSH executor's names (<kind>.<YYYY-MM-DDTHH-MM-SS>-<hex>...):
+# the retention at the end of apply-manager.yml groups the files of a run by it.
 - name: Generate native-manager deployment identifier
   set_fact:
-    manager_run: "{{ lookup('pipe', 'date +%s') }}-{{ 100000000 | random }}"
+    manager_run: "{{ lookup('pipe', 'date +%Y-%m-%dT%H-%M-%S') }}-{{ '%08x' | format(4294967295 | random) }}"
 
 - name: Define native-manager rollback paths
   set_fact:
     manager_backup: "{{ segmentra_backup_dir }}/{{ segmentra_backend }}.{{ manager_run }}.json"
     manager_marker: "{{ segmentra_backup_dir }}/manager-revert.{{ manager_run }}"
-    manager_unit: "segmentra-manager-revert-{{ manager_run }}"
+    manager_unit: "segmentra-manager-revert-{{ manager_run | regex_replace('[^0-9A-Za-z]', '') }}"
 
 - name: Back up native permanent configuration and validate reload safety
   become: true

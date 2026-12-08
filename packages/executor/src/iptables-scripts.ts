@@ -24,6 +24,18 @@ import { PERSIST_COMMON_SH } from './persist-scripts.js';
  * (no such file) or on every interface. Same text in infra/ansible-runner/playbooks/apply-firewall.yml.
  */
 export const HOST_HAS_IPV6_SH = `awk '$6 != "lo" { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null`;
+/**
+ * Shell condition (no root needed): true when the kernel has an IPv6 stack. With IPv6 switched off at boot
+ * (`ipv6.disable=1`) or not built in, /proc/net/if_inet6 does not exist, the host cannot send or receive IPv6, and
+ * ip6tables(-legacy) cannot load its tables ("Address family not supported by protocol") even though the binaries are
+ * installed. Such a host is treated like one without IPv6: ip6tables is never called (backup, apply, persist,
+ * removal, sessions), the IPv4 part is applied and a warning says so. (`sysctl net.ipv6.conf.*.disable_ipv6=1` keeps
+ * the file and a working ip6tables, so that case is unchanged.) Same text in
+ * infra/ansible-runner/playbooks/apply-firewall.yml.
+ */
+export const KERNEL_HAS_IPV6_SH = '[ -e /proc/net/if_inet6 ]';
+/** Warning of a deployment to a host whose kernel has no IPv6 stack (see KERNEL_HAS_IPV6_SH). */
+export const IPV6_KERNEL_OFF_MSG = 'IPv6 is disabled in the kernel of this host (no /proc/net/if_inet6); IPv6 rules are not applied';
 /** Error of an iptables host without ip6tables-restore that has IPv6 (the deployment fails instead of leaving it open). */
 export const IP6TABLES_RESTORE_MISSING_MSG = 'ip6tables-restore not found: IPv6 would stay unfiltered';
 

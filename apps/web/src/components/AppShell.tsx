@@ -3,6 +3,7 @@ import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 
 import { api } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
+import { ApiTokensDialog } from './ApiTokensDialog';
 import { ChangePasswordDialog } from './ChangePasswordDialog';
 
 const sectionLabel = (text: string) => (
@@ -33,6 +34,7 @@ export function AppShell() {
   const [pendingCount, setPendingCount] = useState(0);
   const [rejectedCount, setRejectedCount] = useState(0);
   const [showChangePassword, setShowChangePassword] = useState(false);
+  const [showApiTokens, setShowApiTokens] = useState(false);
   useEffect(() => {
     let alive = true;
     const load = () => {
@@ -102,6 +104,11 @@ export function AppShell() {
                 Change password
               </button>
             )}
+            {username && (
+              <button type="button" className="btn-secondary" onClick={() => setShowApiTokens(true)}>
+                API tokens
+              </button>
+            )}
             <button
               onClick={() => {
                 // api.logout clears the token synchronously before the (best effort) API call.
@@ -125,6 +132,7 @@ export function AppShell() {
         <Outlet />
       </main>
       {showChangePassword && <ChangePasswordDialog onClose={() => setShowChangePassword(false)} />}
+      {showApiTokens && <ApiTokensDialog onClose={() => setShowApiTokens(false)} />}
     </div>
   );
 }

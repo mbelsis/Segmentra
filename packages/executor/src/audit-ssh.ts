@@ -12,7 +12,7 @@ import {
   type ExecResult,
   type SshConnectionOptions
 } from './ssh-options.js';
-import { SEGMENTRA_IPTABLES_SH, segmentraIptablesCommand } from './iptables-scripts.js';
+import { IPV6_KERNEL_OFF_MSG, KERNEL_HAS_IPV6_SH, SEGMENTRA_IPTABLES_SH, segmentraIptablesCommand } from './iptables-scripts.js';
 import { SEGMENTRA_BACKUP_DIR, installHostScriptsSnippet, persistSnippet, scopedBackupSnippet, scopedRestoreSnippet } from './firewall-backup.js';
 import { parsePersistenceOutput, type PersistenceResult } from './persist-scripts.js';
 
@@ -442,7 +442,7 @@ export async function deployLogOnlyPolicy(
             `seg_is=$(mktemp) && printf '%s' ${shq(SEGMENTRA_IPTABLES_SH)} > "$seg_is"`,
             `/bin/sh "$seg_is" apply-audit iptables ${shq(AUDIT_POLICY_PATH)}`,
             // Only when the IPv6 state was backed up at the start (ip6tables-save present), so it can be restored.
-            `if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables-save >/dev/null 2>&1; then /bin/sh "$seg_is" apply-audit ip6tables ${shq(AUDIT_POLICY_PATH6)}; else echo "warning: ip6tables-restore not found; IPv6 traffic is not captured" >&2; fi`,
+            `if ! ${KERNEL_HAS_IPV6_SH}; then echo ${shq(`warning: ${IPV6_KERNEL_OFF_MSG}`)} >&2; elif command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables-save >/dev/null 2>&1; then /bin/sh "$seg_is" apply-audit ip6tables ${shq(AUDIT_POLICY_PATH6)}; else echo "warning: ip6tables-restore not found; IPv6 traffic is not captured" >&2; fi`,
             'rm -f "$seg_is"'
           ].join('\n')
         : segmentraIptablesCommand(['apply-audit', 'iptables', AUDIT_POLICY_PATH]);

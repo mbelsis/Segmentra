@@ -509,24 +509,76 @@ export function regexDangerReason(pattern: string): string | null {
   return null;
 }
 
+const FIXED_PROBE_CHARS = ['a', '0', '-', '.', ' ', '_', 'A', 'z', '9', ':'];
+const MAX_PATTERN_PROBE_CHARS = 12;
+/** Inputs per character of the pattern's own repeats in the per-input cost probe (see validateRegexPattern). */
+export const REGEX_COST_PROBE_INPUTS = 40;
+
+/**
+ * Characters the pattern's own repeated parts match (one per repeated part, at most MAX_PATTERN_PROBE_CHARS).
+ * A slow pattern is slow on long runs of the characters ITS repeats accept: `b+c?b+c?d` backtracks on "bbbb...",
+ * not on "aaaa...", so probing with a fixed alphabet alone lets it through. Exported for tests.
+ */
+export function patternProbeChars(pattern: string): string[] {
+  const shape = new RegexShape(pattern);
+  try {
+    shape.parse();
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const seq of shape.sequences) {
+    for (const it of seq) {
+      if (it.kind !== 'atom' || !(isVariable(it.quant) || it.containsVariable)) continue;
+      // One character this repeat accepts that no earlier repeat already contributed.
+      for (const idx of it.chars) {
+        const c = PROBE_CHARS[idx];
+        if (out.includes(c)) continue;
+        out.push(c);
+        break;
+      }
+      if (out.length >= MAX_PATTERN_PROBE_CHARS) return out;
+    }
+  }
+  return out;
+}
+
 /** Inputs used to probe a new pattern within the time budget before it is stored. */
 function probeInputs(): string[] {
   const n = MAX_REGEX_INPUT_LENGTH - 1;
-  return ['a', '0', '-', '.', ' ', '_', 'A', 'z', '9', ':'].flatMap((c) => [c.repeat(n) + '!', c.repeat(n)]).concat(['web-01.prod.example.com', '10.0.0.1', 'fe80::1']);
+  return FIXED_PROBE_CHARS.flatMap((c) => [c.repeat(n) + '!', c.repeat(n)]).concat(['web-01.prod.example.com', '10.0.0.1', 'fe80::1']);
 }
 
+const tooSlow = 'regex is too slow (catastrophic backtracking) on test inputs';
+
 /**
- * Validate a regex for storage: the static check plus a budgeted trial run against adversarial
- * sample inputs. Returns a reason string when rejected.
+ * Validate a regex for storage: the static check plus budgeted trial runs against adversarial sample inputs.
+ * Returns a reason string when rejected.
+ *
+ * Two kinds of trial run:
+ *  1. the fixed inputs (long runs of common characters and a few realistic names), one batch;
+ *  2. per character of the pattern's own repeats (patternProbeChars), REGEX_COST_PROBE_INPUTS long runs of that
+ *     character, one batch each. An evaluation gives a pattern REGEX_TIME_BUDGET_MS plus about a millisecond per
+ *     distinct input, so a pattern that needs several milliseconds for ONE hostname (polynomial backtracking such
+ *     as `b+c?b+c?d` on "bbbb...") passes a single trial but exhausts the budget of every evaluation as soon as a
+ *     handful of such hostnames exist, which freezes tag rules for the whole fleet. Many inputs in one budget
+ *     measure the cost per input instead.
  */
 export function validateRegexPattern(pattern: string): string | null {
   const reason = regexDangerReason(pattern);
   if (reason) return reason;
-  const r = regexTestBatch(pattern, probeInputs(), REGEX_VALIDATION_BUDGET_MS);
-  if (!r.ok) {
-    if (r.reason === 'timeout') return 'regex is too slow (catastrophic backtracking) on test inputs';
-    if (r.reason === 'invalid') return 'invalid regex';
-    return 'regex engine unavailable; try again';
+  const n = MAX_REGEX_INPUT_LENGTH - 1;
+  const batches: string[][] = [
+    probeInputs(),
+    ...patternProbeChars(pattern).map((c) => Array.from({ length: REGEX_COST_PROBE_INPUTS }, (_, j) => c.repeat(n - j) + '!')),
+  ];
+  for (const inputs of batches) {
+    const r = regexTestBatch(pattern, inputs, REGEX_VALIDATION_BUDGET_MS);
+    if (!r.ok) {
+      if (r.reason === 'timeout') return tooSlow;
+      if (r.reason === 'invalid') return 'invalid regex';
+      return 'regex engine unavailable; try again';
+    }
   }
   return null;
 }

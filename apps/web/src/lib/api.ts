@@ -246,6 +246,7 @@ export const api = {
     request<any>(`/policy-sets/import?dryRun=${!!opts.dryRun}&updateScope=${!!opts.updateScope}`, { method: 'POST', body: JSON.stringify({ content }) }),
   policySet: (id: string) => request<{ policySet: any }>(`/policy-sets/${id}`),
   createPolicySet: (b: any) => request<{ policySet: any }>('/policy-sets', { method: 'POST', body: JSON.stringify(b) }),
+  updatePolicySet: (id: string, b: any) => request<{ policySet: any }>(`/policy-sets/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
   deletePolicySet: (id: string) => request<{ ok: boolean }>(`/policy-sets/${id}`, { method: 'DELETE' }),
   versions: (policySetId: string) => request<{ versions: any[] }>(`/policy-sets/${policySetId}/versions`),
   createVersion: (policySetId: string, b: any) =>
@@ -303,8 +304,8 @@ export const api = {
   archiveVersion: (versionId: string) =>
     request<{ version: any }>(`/policy-versions/${versionId}/archive`, { method: 'POST' }),
 
-  render: (versionId: string, hostId: string) =>
-    request<{ backend: string; sha256: string; text: string }>(`/policy-versions/${versionId}/render/host/${hostId}`),
+  render: (versionId: string, hostId: string, deploymentId?: string) =>
+    request<{ backend: string; sha256: string; text: string }>(`/policy-versions/${versionId}/render/host/${hostId}${deploymentId ? `?deploymentId=${encodeURIComponent(deploymentId)}` : ''}`),
 
   deployments: (params?: {
     search?: string;
@@ -593,6 +594,53 @@ export const api = {
     error: string | null;
     readAt: string;
   }>(`/compliance/hosts/${hostId}/firewall-logs?limit=${limit}`),
+  // Personal API tokens (for scripts and CI). The token itself is only in the create response.
+  apiTokens: () => request<{ tokens: Array<{
+    id: string; name: string; tokenPrefix: string; scope: 'full' | 'read_only'; createdAt: string; expiresAt: string;
+    lastUsedAt: string | null; revokedAt: string | null; username: string;
+  }> }>('/auth/tokens'),
+  createApiToken: (b: { name: string; scope: 'full' | 'read_only'; expiresInDays: number }) =>
+    request<{ token: string; apiToken: { id: string } }>('/auth/tokens', { method: 'POST', body: JSON.stringify(b) }),
+  revokeApiToken: (id: string) => request<{ ok: boolean }>(`/auth/tokens/${id}`, { method: 'DELETE' }),
+
+  /** Hosts whose deployed rules no longer match what their version compiles to with today's inventory (operator/admin). */
+  outdatedPolicies: () => request<{
+    intervalMinutes: number;
+    checkedAt: string | null;
+    hostsChecked: number;
+    hosts: Array<{
+      hostId: string;
+      hostname: string;
+      status: 'outdated' | 'error';
+      message: string | null;
+      checkedAt: string;
+      outdatedSince: string | null;
+      deploymentId: string;
+      policyVersionId: string;
+      versionNumber: number;
+      versionStatus: string;
+      policySetId: string;
+      policySetName: string;
+    }>;
+  }>('/compliance/outdated'),
+  recheckOutdatedPolicies: () => request<{ summary: { checked: number; outdated: number; errors: number } }>('/compliance/outdated/run', { method: 'POST' }),
+  /** Scheduled drift detection: stored result of the last automatic check per host (operator/admin). */
+  driftStatus: () => request<{
+    intervalMinutes: number;
+    running: boolean;
+    drifted: number;
+    hosts: Array<{
+      hostId: string;
+      hostname: string;
+      status: 'compliant' | 'drifted';
+      reason: string | null;
+      message: string | null;
+      checkedAt: string;
+      driftedSince: string | null;
+      lastError: string | null;
+    }>;
+  }>('/compliance/drift'),
+  runDriftCheck: () => request<{ started: boolean }>('/compliance/drift/run', { method: 'POST' }),
   bulkCheckCompliance: (hostIds: string[]) => request<{
     results: Array<{
       hostId: string;

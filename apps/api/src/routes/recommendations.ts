@@ -5,6 +5,7 @@ import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { generateRecommendations, applyRecommendation, RecommendationError } from '../services/recommendation-engine.js';
 import { rejectNulBodies } from '../lib/policy-editors.js';
+import { canSeeSessionTraffic, SESSION_TRAFFIC_RESTRICTED_MESSAGE } from '../lib/session-data-access.js';
 
 export const recommendationsRouter = Router();
 recommendationsRouter.use(requireAuth);
@@ -32,11 +33,45 @@ recommendationsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'ad
     query += ` AND pr.host_id = $${paramIdx++}`;
     params.push(hostId);
   }
-  query += ` ORDER BY pr.created_at DESC`;
+  // Paging: ?limit= (1..RECOMMENDATIONS_MAX_LIMIT, default RECOMMENDATIONS_DEFAULT_LIMIT) and ?offset=.
+  const limit = clampInt(req.query.limit, RECOMMENDATIONS_DEFAULT_LIMIT, 1, RECOMMENDATIONS_MAX_LIMIT);
+  const offset = clampInt(req.query.offset, 0, 0, 10_000_000);
+  query += ` ORDER BY pr.created_at DESC, pr.id DESC LIMIT $${paramIdx++} OFFSET $${paramIdx++}`;
+  params.push(limit + 1, offset);
 
   const { rows } = await pool.query(query, params);
-  res.json({ recommendations: rows });
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const full = canSeeSessionTraffic(req.auth);
+  res.json({ recommendations: full ? page : page.map(redactRecommendation), limit, offset, hasMore });
 });
+
+export const RECOMMENDATIONS_DEFAULT_LIMIT = 200;
+export const RECOMMENDATIONS_MAX_LIMIT = 1000;
+
+function clampInt(raw: unknown, def: number, min: number, max: number): number {
+  const n = parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * A recommendation without the traffic it was built from. Its rules name the observed peers (as /32 or /128
+ * sources), ports and flow counts of a learning session, which lib/session-data-access.ts keeps to operators,
+ * approvers and admins: a viewer gets the status, the confidence and the number of rules only.
+ */
+export function redactRecommendation<T extends Record<string, any>>(row: T): T {
+  const rules = typeof row.recommended_rules === 'string'
+    ? (() => { try { return JSON.parse(row.recommended_rules); } catch { return []; } })()
+    : row.recommended_rules;
+  return {
+    ...row,
+    recommended_rules: [],
+    rule_count: Array.isArray(rules) ? rules.length : 0,
+    restricted: true,
+    restricted_message: SESSION_TRAFFIC_RESTRICTED_MESSAGE,
+  };
+}
 
 // Get single recommendation
 recommendationsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
@@ -46,7 +81,7 @@ recommendationsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 
     [req.params.id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
-  res.json({ recommendation: rows[0] });
+  res.json({ recommendation: canSeeSessionTraffic(req.auth) ? rows[0] : redactRecommendation(rows[0]) });
 });
 
 // Generate recommendations from audit session

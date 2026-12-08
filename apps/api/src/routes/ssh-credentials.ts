@@ -170,28 +170,49 @@ sshCredentialsRouter.post('/', async (req, res) => {
     passphrase = check.encrypted ? b.passphrase : undefined;
   }
 
-  const keySecret = b.authMethod === 'KEY'
-    ? await createSecret({ name: `${b.name}_key`, type: 'SSH_KEY', plaintext: Buffer.from(b.privateKeyPem, 'utf8') })
-    : null;
-  const passphraseSecret = passphrase
-    ? await createSecret({ name: `${b.name}_passphrase`, type: 'SSH_KEY_PASSPHRASE', plaintext: Buffer.from(passphrase, 'utf8') })
-    : null;
-  const passwordSecret = b.authMethod === 'PASSWORD'
-    ? await createSecret({ name: `${b.name}_password`, type: 'SSH_PASSWORD', plaintext: Buffer.from(b.password, 'utf8') })
-    : null;
-  const sudoSecret = b.sudoMode === 'SUDO_PASSWORD' && b.sudoPassword
-    ? await createSecret({ name: `${b.name}_sudo_password`, type: 'SUDO_PASSWORD', plaintext: Buffer.from(b.sudoPassword, 'utf8') })
-    : null;
+  // The secrets are stored before the credential row that references them. When a later step fails (a duplicate
+  // name, a scope target deleted meanwhile, the database going away), the secrets stored so far are removed
+  // again, so no encrypted key or password is left behind without a credential.
+  const createdSecretIds: string[] = [];
+  const store = async (params: Parameters<typeof createSecret>[0]) => {
+    const secret = await createSecret(params);
+    createdSecretIds.push(secret.id);
+    return secret;
+  };
+  let passphraseSecret: { id: string } | null = null;
+  let rows: any[];
+  try {
+    const keySecret = b.authMethod === 'KEY'
+      ? await store({ name: `${b.name}_key`, type: 'SSH_KEY', plaintext: Buffer.from(b.privateKeyPem, 'utf8') })
+      : null;
+    passphraseSecret = passphrase
+      ? await store({ name: `${b.name}_passphrase`, type: 'SSH_KEY_PASSPHRASE', plaintext: Buffer.from(passphrase, 'utf8') })
+      : null;
+    const passwordSecret = b.authMethod === 'PASSWORD'
+      ? await store({ name: `${b.name}_password`, type: 'SSH_PASSWORD', plaintext: Buffer.from(b.password, 'utf8') })
+      : null;
+    const sudoSecret = b.sudoMode === 'SUDO_PASSWORD' && b.sudoPassword
+      ? await store({ name: `${b.name}_sudo_password`, type: 'SUDO_PASSWORD', plaintext: Buffer.from(b.sudoPassword, 'utf8') })
+      : null;
 
-  const { rows } = await pool.query(
-    `INSERT INTO ssh_credentials
-      (name, username, auth_method, private_key_secret_id, passphrase_secret_id, password_secret_id,
-       sudo_mode, sudo_password_secret_id, scope_type, scope_id, priority)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-     RETURNING id`,
-    [b.name, b.username, b.authMethod, keySecret?.id ?? null, passphraseSecret?.id ?? null, passwordSecret?.id ?? null,
-      b.sudoMode, sudoSecret?.id ?? null, b.scopeType, scope.scopeId, b.priority]
-  );
+    ({ rows } = await pool.query(
+      `INSERT INTO ssh_credentials
+        (name, username, auth_method, private_key_secret_id, passphrase_secret_id, password_secret_id,
+         sudo_mode, sudo_password_secret_id, scope_type, scope_id, priority)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       RETURNING id`,
+      [b.name, b.username, b.authMethod, keySecret?.id ?? null, passphraseSecret?.id ?? null, passwordSecret?.id ?? null,
+        b.sudoMode, sudoSecret?.id ?? null, b.scopeType, scope.scopeId, b.priority]
+    ));
+  } catch (e) {
+    if (createdSecretIds.length) {
+      await pool.query(`DELETE FROM secret_store WHERE id = ANY($1::uuid[])`, [createdSecretIds]).catch((cleanupError: any) => {
+        // eslint-disable-next-line no-console
+        console.error(`[SSH credentials] Could not remove ${createdSecretIds.length} secret(s) of a failed create:`, cleanupError?.message ?? cleanupError);
+      });
+    }
+    throw e;
+  }
   await pool.query(
     `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
      VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,

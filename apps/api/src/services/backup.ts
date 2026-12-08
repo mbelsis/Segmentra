@@ -1158,6 +1158,37 @@ export async function importBackup(
           await client.query(`UPDATE policy_versions SET is_high_risk = $2 WHERE id = $1`, [versionId, highRisk]);
           if (highRisk) warnings.push(`${vWhere}: classified as high risk from its rules`);
         }
+        // A version only waits for approval when it could have been submitted through the API: the same checks as
+        // POST /policy-versions/:id/submit-approval (rules that validate, references that exist, not empty), and
+        // every rule of the backup present. Otherwise an approver would be shown a version that looks complete
+        // while a rule (e.g. a DENY ahead of a broad ALLOW) was dropped. Such a version is imported as a DRAFT.
+        if (imp.status === 'PENDING_APPROVAL') {
+          const reasons: string[] = [];
+          const lost = v.rules.length - inserted;
+          if (lost > 0) reasons.push(`${lost} of its ${v.rules.length} rule(s) could not be imported`);
+          if (inserted === 0) reasons.push('it has no rules');
+          try {
+            const { versionSubmitProblems } = await import('../routes/policies/policy-versions.js');
+            const check = await versionSubmitProblems(client, {
+              id: versionId,
+              interface_scope_type: v.interfaceScope.type ?? null,
+              interface_scope_roles: v.interfaceScope.roles ?? null,
+              interface_scope_names: v.interfaceScope.names ?? null
+            });
+            if (check.problems.length) {
+              reasons.push(`it cannot be submitted as it is: ${check.problems.slice(0, 5).join('; ')}${check.problems.length > 5 ? `; and ${check.problems.length - 5} more` : ''}`);
+            }
+          } catch (e: any) {
+            reasons.push(`the submit checks could not be run (${e?.message ?? e})`);
+          }
+          if (reasons.length) {
+            await client.query(
+              `UPDATE policy_versions SET status = 'DRAFT', submitted_by = NULL, submitted_at = NULL WHERE id = $1`,
+              [versionId]
+            );
+            warnings.push(`${vWhere}: imported as DRAFT instead of PENDING_APPROVAL, because ${reasons.join(', and ')}. Review and complete it, then submit it for approval.`);
+          }
+        }
         // The importer brought this content in: for separation of duties they count as an editor of every version that
         // can still be submitted or approved, including the ones imported as PENDING_APPROVAL (they may not approve them).
         if (imp.status === 'DRAFT' || imp.status === 'REJECTED' || imp.status === 'PENDING_APPROVAL') {

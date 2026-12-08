@@ -31,6 +31,7 @@ async function validateChannelConfig(type: string, config: Record<string, any>):
   try {
     if (type === 'slack' && config.webhookUrl) await validateWebhookUrl(config.webhookUrl, { resolveDns: false });
     if (type === 'webhook' && config.url) await validateWebhookUrl(config.url, { resolveDns: false });
+    if (type === 'email') (await import('../services/email.js')).emailRecipients(config);
   } catch (e: any) {
     return e.message;
   }

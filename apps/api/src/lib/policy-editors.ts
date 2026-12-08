@@ -107,6 +107,13 @@ export async function versionContentHash(db: Queryable, versionId: string): Prom
     [versionId]
   );
   if (!v.rows[0]) return null;
+  // The base policy set the version is layered on (services/policy-layers.ts) is part of what is approved. It is
+  // added to the hash only when there is one, so the hashes of versions without a base are unchanged.
+  const baseRes = await db.query(
+    `SELECT ps.base_policy_set_id FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id = $1`,
+    [versionId]
+  );
+  const baseSetId: string | null = baseRes.rows[0]?.base_policy_set_id ? String(baseRes.rows[0].base_policy_set_id) : null;
   const rules = await db.query(
     `SELECT order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value,
             log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names
@@ -120,6 +127,7 @@ export async function versionContentHash(db: Queryable, versionId: string): Prom
       r.destination_type ?? null, r.destination_value ?? null, r.log_mode ?? 'NONE', r.comment ?? null,
       r.use_policy_interface_scope !== false, r.interface_scope_type ?? null, r.interface_scope_roles ?? null, r.interface_scope_names ?? null,
     ]),
+    ...(baseSetId ? { basePolicySetId: baseSetId } : {}),
   });
   return createHash('sha256').update(canonical).digest('hex');
 }

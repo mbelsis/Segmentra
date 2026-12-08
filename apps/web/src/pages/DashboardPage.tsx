@@ -17,6 +17,8 @@ import {
   AreaChart
 } from 'recharts';
 
+import { DriftStatusCard } from '../components/DriftStatusCard';
+import { OutdatedPoliciesCard } from '../components/OutdatedPoliciesCard';
 import { MyApprovalRequests } from '../components/MyApprovalRequests';
 import { api } from '../lib/api';
 
@@ -251,6 +253,8 @@ export function DashboardPage() {
       </div>
 
       <MyApprovalRequests />
+      <OutdatedPoliciesCard />
+      <DriftStatusCard />
 
       {/* Current Deployments Progress */}
       {stats.currentDeployments.length > 0 && (

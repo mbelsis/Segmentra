@@ -6,7 +6,8 @@ import {
   LEGACY_POLICY_FILE,
   LEGACY_POLICY_FILE6,
   preserveLegacyPolicyScript,
-  retireLegacyPolicyScript
+  retireLegacyPolicyScript,
+  KERNEL_HAS_IPV6_SH
 } from './iptables-scripts.js';
 import {
   HOST_IPTABLES_SCRIPT,
@@ -99,7 +100,7 @@ export async function removeSegmentraPolicy(host: SshHostInfo, opts: SshConnecti
     // A host still on the legacy full-table design: its installed policy identifies the legacy rules
     `  ${preserveLegacyPolicyScript().split('\n').join('\n  ')}`,
     `  /bin/sh ${shq(HOST_IPTABLES_SCRIPT)} remove iptables ${shq(LEGACY_POLICY_FILE)}`,
-    '  if command -v ip6tables-save >/dev/null 2>&1 && command -v ip6tables-restore >/dev/null 2>&1; then',
+    `  if ${KERNEL_HAS_IPV6_SH} && command -v ip6tables-save >/dev/null 2>&1 && command -v ip6tables-restore >/dev/null 2>&1; then`,
     `    /bin/sh ${shq(HOST_IPTABLES_SCRIPT)} remove ip6tables ${shq(LEGACY_POLICY_FILE6)}`,
     '  fi',
     `  ${retireLegacyPolicyScript().split('\n').join('\n  ')}`,

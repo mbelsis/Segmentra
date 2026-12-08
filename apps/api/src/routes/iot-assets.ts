@@ -313,12 +313,20 @@ iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
           return res.status(403).json(iotVlanForbiddenBody(refs));
         }
       }
-      // Disabling the asset drops its default deny on the gateways that enforce it.
-      if (b.enabled === false && cur[0].enabled) {
+      // Disabling the asset drops its default deny on the gateways that enforce it. So does clearing or changing
+      // its address: the default deny is built for the stored address, so the real device (still at the old
+      // address) loses it at the gateways' next deployment.
+      if ((b.enabled === false && cur[0].enabled) || addressChanged) {
         const gateways = await enforcingGateways(client, req.params.id);
         if (gateways.length) {
           await client.query('ROLLBACK');
-          return res.status(403).json(iotProtectionForbiddenBody(gateways));
+          const body = iotProtectionForbiddenBody(gateways);
+          return res.status(403).json(addressChanged && !(b.enabled === false && cur[0].enabled)
+            ? {
+                ...body,
+                message: `Gateway(s) ${gateways.join(', ')} enforce the default deny for this device at its current address. Changing or clearing the address drops that protection for the device at their next deployment. Only admins can do that.`
+              }
+            : body);
         }
       }
     }

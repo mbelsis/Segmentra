@@ -312,6 +312,21 @@ Firewalld uses reserved native policy objects; UFW uses marked blocks in its bef
 
 ---
 
+### Layering: a shared baseline under several policy sets
+
+Each deployment writes a host's whole Segmentra ruleset, so without layering every policy set has to repeat the rules all servers need (SSH from the bastion, monitoring). With layering you keep those in one policy set and let the others build on it:
+
+1. Create the baseline policy set, add its rules and get a version approved, as for any other set.
+2. On another policy set, choose it under **Builds on** (when creating the set, or on the set's page) and get a version of that set approved.
+
+From then on a deployment of the second set puts both on the hosts as one ruleset: the baseline's newest approved version first, then the set's own rules. How it behaves:
+
+- **Order.** Baseline rules are evaluated first, so a baseline DENY cannot be overridden by the set. In Active Rules they are listed as "base".
+- **Approvals.** Nothing new: the baseline and the set are each approved as before. The base a set builds on is part of what an approval covers, so after changing **Builds on**, the set's approved versions answer `version_changed_since_approval` until a version is approved again (clone the current one and submit it).
+- **Changing the baseline.** Approve a new baseline version. Nothing is deployed automatically: within minutes the Dashboard lists the hosts of every set built on it as out of date, and **Redeploy** brings them up to date with a normal deployment.
+- **One version per deployment.** The baseline version is fixed when the deployment is created and shown on its page; retries and resumes use the same one. An expiry REVERT puts back the previous deployment's rules with the baseline version it had.
+- **Limits.** One level only (a baseline cannot build on another set). The link is not part of policy-as-code documents or the configuration backup yet: set it again after an import. Kubernetes manifests, the IoT coverage view, the excessive-rules audit and recommendation de-duplication look at each set's own rules only.
+
 ## 6. Using Policy Templates
 
 Templates let you create reusable policy blueprints for common server roles.
@@ -1026,7 +1041,7 @@ This is the recommended approach for production environments as it keeps the ful
 2. Click **+ New Channel** and choose:
    - **Slack** — provide an incoming webhook URL
    - **HTTP Webhook** — provide an endpoint URL and optional auth header (Segmentra POSTs JSON)
-   - **Email** is listed as *planned* and cannot be selected yet
+   - **Email** — provide the recipients (`{"to": "secops@example.com"}`, or a list). Messages are plain text and go through the SMTP server set on the API with `SEGMENTRA_SMTP_URL` and `SEGMENTRA_SMTP_FROM`; without those, sends are logged as failed with that reason
 3. Click **Send Test** to verify connectivity
 4. Under **Event Subscriptions**, click **+ Add Event** to choose which events trigger notifications on this channel
 
@@ -1086,6 +1101,8 @@ Segmentra runs several background jobs automatically:
 | **Deployment expiry** | 1 min | Runs the expiry action (notify / remove / revert) for expired deployments, sends 24h expiry warnings |
 | **Discovery scheduler** | 1 min | Starts discovery runs whose schedule is due (at startup, runs whose heartbeat is stale are marked FAILED) |
 | **Policy test expiry** | 1 min | Restores the original rules and collects logs for test sessions past their end time (retried with backoff if the restore fails), and restores tests whose start was interrupted |
+| **Out-of-date policies** | 10 min (`SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES`) | Recompiles the version each host runs with today's inventory and flags hosts whose deployed rules would change; newly flagged hosts get an audit entry and one `POLICY_OUT_OF_DATE` notification per run. No host is contacted |
+| **Scheduled drift detection** | off unless `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` is set | Reads the live rules of every host with a deployed policy over SSH (read-only) and compares them with the last deployment; newly drifted hosts get an audit entry and one `COMPLIANCE_DRIFT` notification per run |
 | **Operational log retention** | daily (and at start) | Deletes notification log, integration event and security-audit result rows older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (default 180; the newest scan is kept) |
 
 These jobs run as `setInterval` callbacks in the API process — no external scheduler needed. Only one API process per database runs them (the *primary instance*, holding a PostgreSQL advisory lock): it also runs restart recovery (interrupted deployments, expiry actions, session restore leases, discovery runs, leftover secrets) and the SIEM forwarder. A second process on the same database serves requests, logs a warning and takes over if the primary stops. A single API instance is the supported setup.

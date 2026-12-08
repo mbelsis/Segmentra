@@ -163,10 +163,12 @@
       script: "files/segmentra-iptables.sh backup iptables {{ segmentra_backup_dir }}/iptables.{{ segmentra_ts }}"
       changed_when: true
 
+    # "no" also on a kernel without IPv6 (ipv6.disable=1; KERNEL_HAS_IPV6_SH in packages/executor/src/iptables-scripts.ts):
+    # ip6tables cannot load its tables there, so it is never called (backup, apply, persist, rollback).
     - name: Detect ip6tables-save / ip6tables-restore
       when: iptables_will_apply
       become: true
-      shell: "PATH=\"$PATH:/usr/sbin:/sbin\"; command -v ip6tables-save >/dev/null 2>&1 && command -v ip6tables-restore >/dev/null 2>&1 && echo yes || echo no"
+      shell: "PATH=\"$PATH:/usr/sbin:/sbin\"; [ -e /proc/net/if_inet6 ] && command -v ip6tables-save >/dev/null 2>&1 && command -v ip6tables-restore >/dev/null 2>&1 && echo yes || echo no"
       register: ip6_tools_detect
       changed_when: false
 
@@ -177,7 +179,8 @@
       when: ip6_will_apply and ip6_tools_detect.stdout != 'yes'
       shell: |
         PATH="$PATH:/usr/sbin:/sbin"
-        if command -v ip6tables-restore >/dev/null 2>&1; then echo present
+        if ! [ -e /proc/net/if_inet6 ]; then echo kernel-off
+        elif command -v ip6tables-restore >/dev/null 2>&1; then echo present
         elif awk '$6 != "lo" { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null; then echo missing
         else echo no-ipv6; fi
       register: ip6_missing_detect
@@ -243,10 +246,10 @@
           {% if nft_will_apply %}rc=0; /bin/sh {{ (d ~ '/segmentra-nft.sh') | quote }} restore {{ (d ~ '/nft.ruleset.' ~ segmentra_ts) | quote }} || rc=$?;
           /bin/sh {{ (d ~ '/segmentra-nft.sh') | quote }} persist || :;
           {% else %}rc=0; /bin/sh {{ (d ~ '/segmentra-iptables.sh') | quote }} restore iptables {{ (d ~ '/iptables.' ~ segmentra_ts) | quote }} || rc=$?;
-          if [ -s {{ (d ~ '/ip6tables.' ~ segmentra_ts) | quote }} ] && command -v ip6tables-restore >/dev/null 2>&1; then
+          if [ -s {{ (d ~ '/ip6tables.' ~ segmentra_ts) | quote }} ] && [ -e /proc/net/if_inet6 ] && command -v ip6tables-restore >/dev/null 2>&1; then
           /bin/sh {{ (d ~ '/segmentra-iptables.sh') | quote }} restore ip6tables {{ (d ~ '/ip6tables.' ~ segmentra_ts) | quote }} || rc=$?; fi;
           /bin/sh {{ (d ~ '/segmentra-iptables.sh') | quote }} persist iptables || :;
-          if command -v ip6tables-save >/dev/null 2>&1; then /bin/sh {{ (d ~ '/segmentra-iptables.sh') | quote }} persist ip6tables || :; fi;
+          if [ -e /proc/net/if_inet6 ] && command -v ip6tables-save >/dev/null 2>&1; then /bin/sh {{ (d ~ '/segmentra-iptables.sh') | quote }} persist ip6tables || :; fi;
           {% endif %}echo "$rc" > {{ (seg_revert_marker ~ '.rc') | quote }}; rm -f {{ (seg_revert_marker ~ '.sh') | quote }}; exit $rc
 
 - name: Segmentra apply firewall rules (lockout-protected apply, in batches)
@@ -392,7 +395,8 @@
           become: true
           shell: |
             PATH="$PATH:/usr/sbin:/sbin"
-            if command -v ip6tables-restore >/dev/null 2>&1; then echo yes
+            if ! [ -e /proc/net/if_inet6 ]; then echo kernel-off
+            elif command -v ip6tables-restore >/dev/null 2>&1; then echo yes
             elif awk '$6 != "lo" { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null; then echo missing
             else echo no-ipv6; fi
           register: ip6_detect
@@ -416,6 +420,11 @@
           when: ip6_will_apply and ip6_detect.stdout == 'no-ipv6'
           debug:
             msg: "warning: ip6tables-restore not found; the host has no IPv6 address, IPv6 rules not applied"
+
+        - name: Warn when the kernel has no IPv6
+          when: ip6_will_apply and ip6_detect.stdout == 'kernel-off'
+          debug:
+            msg: "warning: IPv6 is disabled in the kernel of this host (no /proc/net/if_inet6); IPv6 rules are not applied"
 
         - name: Close the pre-apply SSH connection
           meta: reset_connection

@@ -327,8 +327,14 @@ function sendTcp(host: string, port: number, message: string): Promise<void> {
 
     client.connect({ port, host, lookup: safeLookup as any }, () => {
       // TCP syslog with octet-counting framing (RFC 6587): MSG-LEN SP SYSLOG-MSG
-      client.write(`${Buffer.byteLength(message, 'utf8')} ${message}`, () => {
+      client.write(`${Buffer.byteLength(message, 'utf8')} ${message}`, (err) => {
         clearTimeout(timeout);
+        if (err) {
+          // The write failed (connection reset, ...): the event was not delivered and must stay unforwarded.
+          client.destroy();
+          reject(err);
+          return;
+        }
         client.end();
         resolve();
       });

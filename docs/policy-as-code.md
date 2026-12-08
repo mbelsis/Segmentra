@@ -147,7 +147,7 @@ Each import is written to the audit log (`POLICY_IMPORT`), and the importing use
 
 ## Command-line tool
 
-`scripts/segmentra-policy.mjs` has no dependencies (Node 20+). Connection: `SEGMENTRA_URL` (default `http://localhost:8080`) and either `SEGMENTRA_TOKEN` or `SEGMENTRA_USER` + `SEGMENTRA_PASSWORD`. Use an account with the `operator` role for `plan` and `apply` (`viewer` is enough for `export`).
+`scripts/segmentra-policy.mjs` has no dependencies (Node 20+). Connection: `SEGMENTRA_URL` (default `http://localhost:8080`) and either `SEGMENTRA_TOKEN` (an API token created under **API tokens** in the sidebar, or a session token) or `SEGMENTRA_USER` + `SEGMENTRA_PASSWORD`. Use an account with the `operator` role for `plan` and `apply` (`viewer` is enough for `export`).
 
 ```bash
 # Export one policy set (a file, or stdout), or all of them into a directory
@@ -177,7 +177,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       SEGMENTRA_URL: ${{ vars.SEGMENTRA_URL }}
-      SEGMENTRA_TOKEN: ${{ secrets.SEGMENTRA_TOKEN }}   # a short-lived token of a dedicated operator account
+      SEGMENTRA_TOKEN: ${{ secrets.SEGMENTRA_TOKEN }}   # an API token of a dedicated operator account (sidebar -> API tokens)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

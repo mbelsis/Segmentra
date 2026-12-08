@@ -57,8 +57,14 @@ export type Host = {
   mgmtIp: string | null;
   firewallBackend: FirewallBackend;
   interfaces: Array<{ name: string; role: string; enabled: boolean }>;
-  /** SSH port used for the management baseline rule. Defaults to 22. */
+  /** SSH port Segmentra connects to (inventory). Used for the management baseline rule unless sshListenPort is set. Defaults to 22. */
   sshPort?: number | null;
+  /**
+   * Port sshd listens on on the host itself, when it differs from the port Segmentra connects to (a port forward
+   * through a NAT gateway or bastion: Segmentra dials gateway:2222, the host's sshd listens on 22). The management
+   * baseline rule filters on the host, so it must name this port. Unset / null: sshPort is used.
+   */
+  sshListenPort?: number | null;
 };
 
 /**
@@ -358,10 +364,10 @@ function sanitizeText(value: string | null | undefined, maxBytes: number): strin
   return truncateUtf8(cleaned, maxBytes).trim();
 }
 
-function validateSshPort(port: number | null | undefined): number {
+function validateSshPort(port: number | null | undefined, what = 'SSH port'): number {
   if (port === undefined || port === null) return 22;
   const p = Number(port);
-  if (!Number.isInteger(p) || p < 1 || p > 65535) throw new CompileError(`Invalid SSH port: "${port}"`);
+  if (!Number.isInteger(p) || p < 1 || p > 65535) throw new CompileError(`Invalid ${what}: "${port}"`);
   return p;
 }
 
@@ -453,7 +459,10 @@ function prepareSets(sets: Record<string, string[]>): PreparedSets {
 type MgmtBaseline = { port: number; v4: string[]; v6: string[]; fallbackV4: boolean; fallbackV6: boolean };
 
 function prepareMgmt(input: CompileInput): MgmtBaseline {
-  const port = validateSshPort(input.host.sshPort);
+  // The rule runs on the host: it must match the port sshd listens on there, not the forwarded port Segmentra dials.
+  const connectPort = validateSshPort(input.host.sshPort);
+  const port = input.host.sshListenPort === undefined || input.host.sshListenPort === null
+    ? connectPort : validateSshPort(input.host.sshListenPort, 'SSH listen port');
   const addrs = dedupeAddrs((input.baseline?.mgmtSshCidrs ?? []).map((c) => parseAddr(c, 'management SSH CIDR')));
   const v4 = addrs.filter((a) => a.family === 4).map((a) => a.text);
   const v6 = addrs.filter((a) => a.family === 6).map((a) => a.text);
@@ -1346,6 +1355,13 @@ function compileFirewalld(input: CompileInput): string {
   // DHCPv6 replies from a link-local server (the policy's DROP target is evaluated before the zone's dhcpv6-client
   // service). A rich rule takes one port element, so the server source port is not matched (as in that service).
   emit('segmentra-in', 6, 'fe80::/10', null, 'udp', [[546, 546]], 'ALLOW');
+  // MLD (130/131/132/143), accepted on input by every other backend: without it the policy's DROP target discards the
+  // querier's queries and the host's group memberships (including the solicited-node groups neighbour discovery needs)
+  // time out on MLD-snooping switches. firewalld's allow-host-ipv6 policy covers ND only, and the MLD icmp-type names
+  // are missing in older releases (see below), so MLD is matched by what it always has: a link-local source (RFC 3810
+  // section 5) and a multicast destination (queries: ff02::1 or the group, reports: the group / ff02::16, done:
+  // ff02::2). This also admits other link-local ICMPv6 sent to multicast groups (e.g. an on-link ping of ff02::1).
+  emit('segmentra-in', 6, 'fe80::/10', 'ff00::/8', 'ipv6-icmp', null, 'ALLOW');
   // The host's own IPv6 control traffic, ahead of every OUT rule (see compileNft). firewalld's built-in
   // allow-host-ipv6 policy only covers ANY -> HOST, nothing covers the output path. ND by icmp-type (the names
   // allow-host-ipv6 itself uses); MLDv2 reports by their destination ff02::16 and MLD done / router solicitations by

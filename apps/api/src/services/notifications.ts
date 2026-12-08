@@ -60,6 +60,8 @@ export const NOTIFICATION_EVENT_TYPES = [
   'DEPLOYMENT_COMPLETED',
   'DEPLOYMENT_FAILED',
   'COMPLIANCE_DRIFT',
+  // Deployed rules no longer match what the version compiles to with today's inventory (services/policy-staleness.ts).
+  'POLICY_OUT_OF_DATE',
   'POLICY_EXPIRING_SOON',
   'POLICY_EXPIRED',
   'EXCESSIVE_RULES_DETECTED',
@@ -109,7 +111,7 @@ const NOTIFICATION_RETRY_DELAY_MS = 2_000;
 
 /**
  * True for a failure worth one retry: network errors, timeouts, HTTP 429 and 5xx. Configuration
- * errors (missing URL, blocked destination, email not implemented) and other 4xx answers are not retried.
+ * errors (missing URL, blocked destination, email not configured) and other 4xx answers are not retried.
  */
 export function isRetryableNotificationError(e: unknown): boolean {
   const msg = String((e as any)?.message ?? e ?? '');
@@ -264,7 +266,7 @@ async function createLogEntry(channelId: string, payload: NotificationPayload): 
  * Escape text for Slack message formatting (https://api.slack.com/reference/surfaces/formatting#escaping): &, < and >
  * become HTML entities, so a policy set name or a remote error such as "<!channel>" or "<https://x|label>" is shown
  * literally instead of becoming a mention or a disguised link. Applied to every value Segmentra puts into a Slack
- * payload. (Webhook channels receive JSON data, not markup; email is not implemented; there is no Teams channel.)
+ * payload. (Webhook channels receive JSON data, not markup; email is plain text, see services/email.ts; there is no Teams channel.)
  */
 export function escapeSlackText(value: unknown): string {
   return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -299,14 +301,9 @@ async function sendSlack(config: any, payload: NotificationPayload): Promise<voi
 }
 
 async function sendEmail(config: any, payload: NotificationPayload): Promise<void> {
-  // Email sending would require an SMTP library (nodemailer)
-  // For now, log the notification — SMTP integration can be added later
-  const to = config.to || config.email;
-  if (!to) throw new Error('Email recipient not configured');
-
-  // No SMTP client is bundled yet. Fail loudly instead of recording the notification as SENT
-  // when nothing was delivered.
-  throw new Error(`Email delivery is not implemented yet (no SMTP support); nothing was sent to ${to}. Use a Slack or webhook channel.`);
+  // SMTP server from the environment, recipients from the channel (services/email.ts). Loaded on first use.
+  const { sendEmailNotification } = await import('./email.js');
+  await sendEmailNotification(config, payload);
 }
 
 async function sendWebhook(config: any, payload: NotificationPayload): Promise<void> {

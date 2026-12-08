@@ -651,7 +651,7 @@ export function DeploymentsPage() {
                     On expiry Segmentra connects to every host where this deployment succeeded (using each host's SSH credential) and removes the Segmentra nftables table / iptables chains, so the host falls back to its non-Segmentra rules. Hosts whose rules were since replaced by a later deployment are skipped. Per-host results appear on the deployment page and a notification is sent; hosts where removal failed still enforce the expired policy and need manual cleanup.
                   </span>)}
                   {formExpiryAction === 'REVERT' && (<span>
-                    On expiry Segmentra finds the most recent earlier deployment of the same policy set (a different version that succeeded on these hosts) and automatically starts a new deployment of that version to the hosts that ran it. The expiry is pre-authorised by this deployment, so no new approval is needed, but the previous version must still be APPROVED or DEPLOYED. If there is no previous version, nothing is changed and a notification is sent instead.
+                    On expiry Segmentra looks, per host, for what was applied there before this deployment and automatically starts a new deployment of that version to the hosts that ran it. Hosts that already ran this same version through a deployment that does not expire are left as they are, and a host whose rules were last removed by an earlier expiry has nothing to go back to. The expiry is pre-authorised by this deployment, so no new approval is needed, but the previous version must still be APPROVED or DEPLOYED. If there is no previous version, nothing is changed and a notification is sent instead.
                   </span>)}
                 </small>
               </div>

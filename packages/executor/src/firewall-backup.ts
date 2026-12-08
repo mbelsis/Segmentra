@@ -9,7 +9,7 @@
  */
 import { shq } from './ssh-options.js';
 import { SEGMENTRA_NFT_SH, segmentraNftCommand } from './nft-scripts.js';
-import { SEGMENTRA_IPTABLES_SH, segmentraIptablesCommand } from './iptables-scripts.js';
+import { KERNEL_HAS_IPV6_SH, SEGMENTRA_IPTABLES_SH, segmentraIptablesCommand } from './iptables-scripts.js';
 import type { FirewallBackend } from './types.js';
 import { HOST_MANAGER_SCRIPT, SEGMENTRA_MANAGER_PY, isManagedBackend, managerCommand } from './manager-scripts.js';
 
@@ -73,7 +73,8 @@ export function scopedBackupSnippet(
   if (!file6) return v4;
   return [
     `${v4} || exit $?`,
-    `if command -v ip6tables-save >/dev/null 2>&1; then ${iptCmd(['backup', 'ip6tables', file6, ...extra], src)} || exit $?; fi`
+    // Not on a kernel without IPv6 (KERNEL_HAS_IPV6_SH): ip6tables-save fails there and would fail the whole backup.
+    `if ${KERNEL_HAS_IPV6_SH} && command -v ip6tables-save >/dev/null 2>&1; then ${iptCmd(['backup', 'ip6tables', file6, ...extra], src)} || exit $?; fi`
   ].join('\n');
 }
 
@@ -120,7 +121,7 @@ export function scopedRestoreSnippet(
   return [
     `seg_rc=0; seg_rc6=0`,
     `${v4} || seg_rc=$?`,
-    `if [ -s ${shq(file6)} ] && command -v ip6tables-restore >/dev/null 2>&1; then ${iptCmd(['restore', 'ip6tables', file6], src)} || seg_rc6=$?; fi`,
+    `if [ -s ${shq(file6)} ] && ${KERNEL_HAS_IPV6_SH} && command -v ip6tables-restore >/dev/null 2>&1; then ${iptCmd(['restore', 'ip6tables', file6], src)} || seg_rc6=$?; fi`,
     `if [ "$seg_rc" = 0 ]; then seg_rc=$seg_rc6; fi`,
     `(exit $seg_rc)`
   ].join('\n');
@@ -140,7 +141,7 @@ export function persistSnippet(
 ): string {
   if (isManagedBackend(backend)) return managerCommand(backend, mode === 'unpersist' ? 'remove' : mode, undefined, src === 'installed');
   if (backend === 'nftables') return `${nftCmd([mode], src)} || :`;
-  const v6 = 'if command -v ip6tables-save >/dev/null 2>&1; then';
+  const v6 = `if ${KERNEL_HAS_IPV6_SH} && command -v ip6tables-save >/dev/null 2>&1; then`;
   if (src === 'installed') {
     return [`${iptCmd([mode, 'iptables'], src)} || :`, `${v6} ${iptCmd([mode, 'ip6tables'], src)} || :; fi`].join('\n');
   }

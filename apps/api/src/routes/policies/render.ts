@@ -1,3 +1,4 @@
+import { currentBaseVersionIdOrNull, layeredRuleRows } from '../../services/policy-layers.js';
 import { Router } from 'express';
 
 import { compileHostPolicy, firewallBackend, type RuleDirection } from '@segmentra/compiler';
@@ -12,26 +13,28 @@ import { RULE_ORDER_SQL } from '../../lib/policy-editors.js';
 export const policyRenderRouter = Router();
 policyRenderRouter.use(requireAuth);
 
+async function baseForRender(versionId: string, deploymentId: string | null): Promise<string | null> {
+  if (deploymentId && /^[0-9a-f-]{36}$/i.test(deploymentId)) {
+    const d = await pool.query(`SELECT base_policy_version_id FROM deployments WHERE id = $1 AND policy_version_id = $2`, [deploymentId, versionId]);
+    if (d.rows[0]) return d.rows[0].base_policy_version_id ?? null;
+  }
+  return currentBaseVersionIdOrNull(pool, versionId);
+}
+
 policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requireRole('operator', 'approver', 'admin'), async (req, res) => {
   const { versionId, hostId } = req.params;
 
   const [hostRes, ifRes, vRes, rRes] = await Promise.all([
-    pool.query(`SELECT id, hostname, mgmt_ip, ssh_port, firewall_backend FROM hosts WHERE id=$1`, [hostId]),
+    pool.query(`SELECT id, hostname, mgmt_ip, ssh_port, ssh_listen_port, firewall_backend FROM hosts WHERE id=$1`, [hostId]),
     pool.query(`SELECT name, role, enabled FROM host_interfaces WHERE host_id=$1`, [hostId]),
     pool.query(
       `SELECT interface_scope_type, interface_scope_roles, interface_scope_names
        FROM policy_versions WHERE id=$1`,
       [versionId]
     ),
-    pool.query(
-      `SELECT id, order_index, action, protocol, ports, source_type, source_value, log_mode, comment,
-              use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names, direction,
-              destination_type, destination_value
-       FROM policy_rules
-       WHERE policy_version_id=$1
-       ORDER BY ${RULE_ORDER_SQL}`,
-      [versionId]
-    )
+    // With the base set's newest approved version underneath (policy layering), as a deployment created now would.
+    // ?deploymentId= (Active Rules): the base version that deployment of this version recorded instead.
+    baseForRender(versionId, typeof req.query.deploymentId === 'string' ? req.query.deploymentId : null).then(async (baseId) => ({ rows: await layeredRuleRows(pool, versionId, baseId) }))
   ]);
 
   if (!hostRes.rows[0] || !vRes.rows[0]) return res.status(404).json({ error: 'not_found' });
@@ -63,13 +66,14 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
       const q = await pool.query(
         `SELECT h.mgmt_ip FROM hosts h
          JOIN host_tags ht ON ht.host_id=h.id
-         WHERE ht.tag_id=$1 AND h.mgmt_ip IS NOT NULL AND h.enabled=true`,
+         WHERE ht.tag_id=$1 AND h.mgmt_ip IS NOT NULL AND h.enabled=true
+         ORDER BY h.mgmt_ip`,
         [ruleRow.source_value]
       );
       ips = q.rows.map((x) => String(x.mgmt_ip));
     } else if (ruleRow.source_type === 'VLAN') {
       const q = await pool.query(
-        `SELECT mgmt_ip FROM hosts WHERE vlan_id=$1 AND mgmt_ip IS NOT NULL AND enabled=true`,
+        `SELECT mgmt_ip FROM hosts WHERE vlan_id=$1 AND mgmt_ip IS NOT NULL AND enabled=true ORDER BY mgmt_ip`,
         [ruleRow.source_value]
       );
       ips = q.rows.map((x) => String(x.mgmt_ip));
@@ -82,6 +86,11 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
     return { kind: 'SET', setName };
   }
 
+  // Sets are resolved one rule after the other, in rule order: the compiler declares them in insertion order, so
+  // resolving them concurrently would give a ruleset (and hash) that differs from the deployment bundle's.
+  const remotes = new Map<string, Awaited<ReturnType<typeof resolveRemote>>>();
+  for (const r of rRes.rows) remotes.set(r.id, await resolveRemote(r));
+
   const rules = await Promise.all(
     rRes.rows.map(async (r) => {
     const ruleScope =
@@ -93,7 +102,7 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
             ? { type: 'INTERFACE_ROLE' as const, roles: (r.interface_scope_roles ?? []) as string[] }
             : undefined;
 
-    const remote = await resolveRemote(r);
+    const remote = remotes.get(r.id)!;
     return {
       id: r.id, // compiler tie-break key (same order as ORDER BY order_index, id)
       orderIndex: Number(r.order_index),
@@ -133,6 +142,7 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
       hostname: hostRes.rows[0].hostname,
       mgmtIp: hostRes.rows[0].mgmt_ip ? String(hostRes.rows[0].mgmt_ip) : null,
       sshPort: hostRes.rows[0].ssh_port ? Number(hostRes.rows[0].ssh_port) : undefined,
+      sshListenPort: hostRes.rows[0].ssh_listen_port ? Number(hostRes.rows[0].ssh_listen_port) : undefined,
       firewallBackend: backend,
       interfaces: ifRes.rows.map((i) => ({ name: i.name, role: i.role, enabled: i.enabled }))
     },
