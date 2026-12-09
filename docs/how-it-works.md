@@ -19,7 +19,7 @@ Segmentra never changes a firewall on its own. Every change goes through the sam
 **2. Create a policy set and choose its scope** (*Policy Sets*)
 A policy set decides **where** its rules apply: all hosts with certain **tags**, hosts in a **VLAN**, or a **specific list of hosts**. A deployment can still target hosts outside the scope, but then it needs a deployment approval by a second person (step 5). You can start from scratch, from a **Template** (a reusable rule set such as "Web Server"; a template with auto-apply creates a DRAFT policy when its tag is first assigned), from the **Topology** page (draw flows between groups and generate a draft policy from them), from recommendations after **Firewall Learning**, or from a YAML file ([Policy as Code](policy-as-code.md)). All of these only ever produce a `DRAFT`.
 
-**3. Add rules to a version** (*Policy Sets → New Version*)
+**3. Add rules to a version** (*Policy Sets → Edit rules*)
 Each change is a new version. Add allow/deny rules (direction, protocol, ports, source; on gateways also FORWARD rules with a destination or IoT device). Before asking for approval you can check the effect with **Policy Impact Analysis**, **Troubleshoot** (would this traffic be allowed?) and the **Security Audit** for risky rules.
 
 **4. Request approval** (*Submit for Approval*, then *Approvals*)
@@ -70,7 +70,7 @@ When you run many copies of one layout (per customer or project, with names like
 
 ### 4. Versions and rules: describe the access (`operator` or `admin`)
 
-- Open the policy set and click **+ New Version** (or **Clone** an existing version to change it). A new version starts as `DRAFT`.
+- Click **Edit rules** on the policy set (in the list or on its page). It opens the draft; when the newest version is approved or deployed it first makes a new `DRAFT` with the same rules, because an approved version is frozen. The arrow in front of a policy set in the list shows all its versions and where each stands.
 - Add **rules**: direction (in / out / both, or FORWARD on gateways), allow or deny, protocol, ports, and source (CIDR, tag, VLAN or host). Rules are evaluated in order. Anything not allowed inbound is dropped; outbound is allowed by default.
 - You never need rules for loopback, established connections or management SSH. Segmentra adds those automatically.
 - On IoT/OT gateways (hosts tagged `iot-gateway`), use direction **FORWARD (through gateway)** for traffic routed *through* the gateway. A FORWARD rule has a source and a **destination** (CIDR, tag, VLAN, host or IoT device). Traffic to the IoT devices assigned to that gateway is denied unless a FORWARD rule allows it. Other forwarded traffic is not affected. See [docs/iot.md](iot.md).
