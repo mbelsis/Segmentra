@@ -610,6 +610,7 @@ The tables below list the main columns; migrations 033–050 added, among others
 - `created_by` (uuid, FK → users.id)
 - `created_at` (timestamptz)
 - `source_template_id` (uuid, FK → policy_templates.id, nullable)
+- `is_addon` (boolean, default false; migration 069) — add-on policy: never deployed by itself, its rules are added to the other policies of the hosts in its scope (see [Add-on Policies](#add-on-policies))
 - `base_policy_set_id` (uuid, FK → policy_sets.id, nullable; migration 062) — the set this one builds on (one level; see [Policy Layering](#policy-layering))
 - `last_version_number` (int, default 0) — highest version number ever used, kept by trigger `trg_policy_versions_last_number`, so numbers of deleted versions are not reused (migration 046)
 
@@ -1245,6 +1246,18 @@ A policy set can build on one base set (`policy_sets.base_policy_set_id`; one le
 - **Approvals:** the base set id is part of `versionContentHash` only when there is one. Changing a set's base therefore invalidates its approvals (`409 version_changed_since_approval`), while hashes of sets without a base are unchanged.
 - **Expiry:** a REVERT copies the previous deployment's base version, and "same version" also compares it.
 - **Not layer-aware:** policy-as-code documents, the configuration backup, Kubernetes generation, IoT coverage, the excessive-rules audit and recommendation de-duplication.
+
+### Add-on Policies
+
+A policy set marked `policy_sets.is_addon` (migration 069; `isAddon` on policy set create/update) is never deployed by itself (`409 addon_policy_not_deployable`). The rules of its newest `APPROVED`/`DEPLOYED` version are added to the ruleset of every host in its scope, whatever policy that host is deployed with. `services/policy-addons.ts`:
+
+- **Compile input:** every compile site calls `withAddons(db, ctx, hostId, rows, sharedSets)`. It returns the (layered) rules plus the host's add-on rules (`layer: 'addon'`, order indexes from `ADDON_ORDER_BASE` = 1,000,000, add-on sets in name order, the add-on version's interface scope written onto rules that used "the policy's scope") and the address sets in a fixed order: shared sets, the add-on rules' sets, then the host's "same project" sets. For a host no add-on applies to, rows and sets are exactly what they were, so its hash does not change.
+- **Which versions:** `deployments.addon_policy_version_ids` (sorted uuid array) is fixed at create: the newest approved version of every add-on set with a target host in its scope (`addonVersionIdsForDeployment`). The run start checks them again (`addonVersionProblem`: still approved, unchanged, still an add-on). Which of them apply to a host is its scope membership when the ruleset is compiled. Preview, safety check, policy tests and the out-of-date check use the current versions (`'current'`); Active Rules and a preview with `?deploymentId=` use what the deployment recorded.
+- **Approvals:** the switch is part of `versionContentHash` only when set. A host that joined an add-on's scope after the add-on version's approval, or whose add-on scope changed after it, is returned by `hostsOutsideScope` with reason `addon_joined_after_approval` / `addon_scope_changed_after_approval` and goes through the existing deployment approval, including coverage (`approved_out_of_scope_host_ids`) and withdrawal at start.
+- **Staleness:** a newer approved add-on version, or a host entering or leaving an add-on's scope, changes the recompiled hash, so the host is listed as out of date. Nothing deploys by itself (the project template auto-update, where enabled, treats it like any other `outdated` host).
+- **Expiry:** a REVERT copies the previous deployment's add-on versions, and "same version" also compares them.
+- **Limits:** no base and not a base (`assertAddonAllowed`, `assertBaseAllowed`), not a project-template set or baseline, not a set that was already deployed by itself (`409 addon_policy_has_deployments`). Nothing is added to an add-on version itself (preview or test of it). Not add-on-aware: policy-as-code, backup, Kubernetes generation, IoT coverage, excessive-rules audit, recommendation de-duplication.
+- **Tests:** `tests/policy-addons.test.mjs`.
 
 ### Projects
 

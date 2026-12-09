@@ -13,12 +13,15 @@ type HostPolicy = {
   deployment: { id: string; status: string; mode: string; createdAt: string; startedAt: string | null; finishedAt: string | null };
   policyVersion: { id: string; versionNumber: number; status: string; policySetName: string };
   basePolicyVersion?: { id: string; versionNumber: number; policySetName: string } | null;
+  addonPolicies?: Array<{ id: string; versionNumber: number; policySetName: string }>;
   hostDeploymentStatus: string;
   hostDeploymentMessage: string | null;
   current?: boolean;
   rules: Array<{
     id: string;
-    layer?: 'base' | 'own';
+    layer?: 'base' | 'own' | 'addon';
+    addonPolicySetName?: string;
+    addonVersionNumber?: number;
     orderIndex: number;
     action: string;
     protocol: string;
@@ -255,7 +258,11 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
         <tbody>
           {rules.map((r) => (
             <tr key={r.id}>
-              <td>{r.layer === 'base' ? <span title="Rule of the base policy set (layer underneath)">base {r.orderIndex}</span> : r.orderIndex}</td>
+              <td>{r.layer === 'base'
+                ? <span title="Rule of the base policy set (layer underneath)">base {r.orderIndex}</span>
+                : r.layer === 'addon'
+                  ? <span title={`Rule of the add-on policy "${r.addonPolicySetName ?? ''}" v${r.addonVersionNumber ?? ''}, added after the policy's own rules`} style={{ color: '#2c6e49' }}>add-on: {r.addonPolicySetName}</span>
+                  : r.orderIndex}</td>
               <td>{directionLabel(r.direction)}</td>
               <td>
                 <span className={`active-rules-action ${r.action === 'ALLOW' ? 'allow' : 'deny'}`}>{r.action}</span>
@@ -299,7 +306,7 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
                 {current ? (
                   <>
                     <div className="active-rules-summary">
-                      <div><span className="active-rules-label">Policy set</span><strong>{current.policyVersion.policySetName}</strong>{current.basePolicyVersion ? <span> on top of {current.basePolicyVersion.policySetName} v{current.basePolicyVersion.versionNumber}</span> : null}</div>
+                      <div><span className="active-rules-label">Policy set</span><strong>{current.policyVersion.policySetName}</strong>{current.basePolicyVersion ? <span> on top of {current.basePolicyVersion.policySetName} v{current.basePolicyVersion.versionNumber}</span> : null}{current.addonPolicies?.length ? <span> plus add-on {current.addonPolicies.map((a) => `${a.policySetName} v${a.versionNumber}`).join(', ')}</span> : null}</div>
                       <div><span className="active-rules-label">Version</span>v{current.policyVersion.versionNumber} <code>{current.policyVersion.status}</code></div>
                       <div><span className="active-rules-label">Deployed</span>{fmtDate(current.deployment.finishedAt ?? current.deployment.startedAt ?? current.deployment.createdAt)}</div>
                       <div><span className="active-rules-label">Deployment</span><code>{shortId(current.deployment.id)}</code> ({current.deployment.mode}, host status <span style={{ color: statusColor(current.hostDeploymentStatus) }}>{current.hostDeploymentStatus}</span>)</div>

@@ -13,7 +13,8 @@ import { DEFAULT_ANSIBLE_TIMEOUT_MS, SEGMENTRA_MANAGER_PY } from '@segmentra/exe
 import { parseAnsibleRecap, runAnsiblePlaybook, runSshDeployment, checkHostReadiness, checkHostPersistence, checkPrivateKey, persistenceSummary, readHostFirewallRules, type AnsibleAgentKey, type PersistenceResult, type SshHost, type SshHostInfo } from '@segmentra/executor';
 
 import { PolicyLayerError, baseVersionProblem, currentBaseVersionId, layeredRuleRows } from '../services/policy-layers.js';
-import { isSameProjectRule, sameProjectSets, sourceSetName } from '../services/host-projects.js';
+import { isSameProjectRule, sourceSetName } from '../services/host-projects.js';
+import { addonScopeIssues, addonVersionIdsForDeployment, addonVersionProblem, loadAddonContext, normalizeAddonIds, versionIsAddon, withAddons } from '../services/policy-addons.js';
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
 import { clampPagination, countHostStatuses, finalDeploymentStatus, hostDeploymentTimeoutMs, isSafeAnsibleUsername, type FinalDeploymentStatus, type HostStatusCounts } from '../lib/deployment-status.js';
@@ -744,13 +745,14 @@ export function validateDeploymentTimes(
   return { ok: true, scheduledAt, expiresAt };
 }
 
-export type OutOfScopeReason = 'not_in_scope' | 'joined_after_approval' | 'scope_changed_after_approval';
+export type OutOfScopeReason = 'not_in_scope' | 'joined_after_approval' | 'scope_changed_after_approval'
+  | 'addon_joined_after_approval' | 'addon_scope_changed_after_approval';
 export interface ScopeCheck {
   scopeType: string | null;
   policySetName: string | null;
   /** The policy set's scope (type / tag / VLAN) changed after the version was approved, or it has no approval time. */
   scopeChangedAfterApproval: boolean;
-  outside: Array<{ id: string; hostname: string; reason: OutOfScopeReason }>;
+  outside: Array<{ id: string; hostname: string; reason: OutOfScopeReason; addonName?: string }>;
 }
 
 /**
@@ -767,7 +769,20 @@ export interface ScopeCheck {
  * from before migration 051 count as old ('-infinity'). An unknown scope type or a scope without its tag/VLAN puts every
  * host outside. All comparisons are done in SQL (microsecond timestamps).
  */
-export async function hostsOutsideScope(policyVersionId: string, hostIds: string[]): Promise<ScopeCheck> {
+/**
+ * `addonVersionIds` (deployments.addon_policy_version_ids): hosts an add-on policy applies to although they were not in
+ * the add-on's scope when it was approved count as outside too (reasons addon_*), unless already outside for the
+ * policy set itself. Same approval, same coverage rules.
+ */
+export async function hostsOutsideScope(policyVersionId: string, hostIds: string[], addonVersionIds: string[] | null = []): Promise<ScopeCheck> {
+  const check = await hostsOutsideOwnScope(policyVersionId, hostIds);
+  const addon = await addonScopeIssues(pool, addonVersionIds, hostIds);
+  if (addon.length === 0) return check;
+  const have = new Set(check.outside.map((h) => h.id));
+  return { ...check, outside: [...check.outside, ...addon.filter((h) => !have.has(h.id))] };
+}
+
+async function hostsOutsideOwnScope(policyVersionId: string, hostIds: string[]): Promise<ScopeCheck> {
   const setRes = await pool.query(
     `SELECT ps.id, ps.name, ps.scope_type, ps.scope_tag_id, ps.scope_vlan_id,
             (pv.approved_at IS NULL OR (ps.scope_changed_at IS NOT NULL AND ps.scope_changed_at > pv.approved_at)) AS scope_changed_after_approval
@@ -817,16 +832,29 @@ export function outOfScopeReason(scope: Pick<ScopeCheck, 'scopeType' | 'policySe
   };
   const set = `policy set "${scope.policySetName ?? '?'}"`;
   const type = scope.scopeType ?? 'unknown';
+  // Add-on policies (services/policy-addons.ts): one line per add-on.
+  const isAddonReason = (h: { reason?: string }) => h.reason === 'addon_joined_after_approval' || h.reason === 'addon_scope_changed_after_approval';
+  const addonParts: string[] = [];
+  const byAddon = new Map<string, Array<{ hostname: string }>>();
+  for (const h of scope.outside as Array<{ hostname: string; reason?: string; addonName?: string }>) {
+    if (!isAddonReason(h)) continue;
+    const key = h.addonName ?? '?';
+    byAddon.set(key, [...(byAddon.get(key) ?? []), h]);
+  }
+  for (const [name, hosts] of byAddon) {
+    addonParts.push(`${hosts.length} target host(s) get the rules of add-on policy "${name}" but were not in its scope when it was approved: ${list(hosts)}`);
+  }
+  const own = (scope.outside as Array<{ hostname: string; reason?: string }>).filter((h) => !isAddonReason(h));
   if (scope.scopeChangedAfterApproval) {
-    return `The ${type} scope of ${set} changed after this version was approved (or the version has no approval time): ` +
-      `${scope.outside.length} target host(s) need a deployment approval: ${list(scope.outside)}`;
+    return [`The ${type} scope of ${set} changed after this version was approved (or the version has no approval time): ` +
+      `${own.length} target host(s) need a deployment approval: ${list(own)}`, ...addonParts].join('\n');
   }
   const parts: string[] = [];
-  const notIn = scope.outside.filter((h) => h.reason !== 'joined_after_approval');
-  const joined = scope.outside.filter((h) => h.reason === 'joined_after_approval');
+  const notIn = own.filter((h) => h.reason !== 'joined_after_approval');
+  const joined = own.filter((h) => h.reason === 'joined_after_approval');
   if (notIn.length) parts.push(`${notIn.length} target host(s) outside the ${type} scope of ${set}: ${list(notIn)}`);
   if (joined.length) parts.push(`${joined.length} target host(s) joined the ${type} scope of ${set} after this version was approved: ${list(joined)}`);
-  return parts.join('\n');
+  return [...parts, ...addonParts].join('\n');
 }
 
 /**
@@ -855,7 +883,8 @@ export function outOfScopeNotCoveredByApproval(outsideIds: string[], approvedIds
  */
 async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string | null> {
   const depRes = await pool.query(
-    `SELECT policy_version_id, requires_approval, approved_by, approved_out_of_scope_host_ids, revert_of_deployment_id
+    `SELECT policy_version_id, requires_approval, approved_by, approved_out_of_scope_host_ids, revert_of_deployment_id,
+            addon_policy_version_ids
        FROM deployments WHERE id=$1`,
     [deploymentId]
   );
@@ -865,7 +894,7 @@ async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string 
     `SELECT host_id FROM deployment_hosts WHERE deployment_id=$1 AND status='PENDING'`,
     [deploymentId]
   );
-  const scope = await hostsOutsideScope(dep.policy_version_id, hostRes.rows.map((r: any) => String(r.host_id)));
+  const scope = await hostsOutsideScope(dep.policy_version_id, hostRes.rows.map((r: any) => String(r.host_id)), dep.addon_policy_version_ids ?? []);
   if (scope.outside.length === 0) return null;
   let reason: string;
   if (dep.approved_by) {
@@ -1044,8 +1073,24 @@ export async function createDeploymentRecord(
     return reply(400, { error: 'no_targets', message: 'No enabled hosts match the target query' });
   }
 
+  // Add-on policies (services/policy-addons.ts): the newest approved version of every add-on set with a target host in
+  // its scope is fixed for this deployment now. An add-on policy itself is never deployed.
+  if (await versionIsAddon(pool, b.policyVersionId)) {
+    return reply(409, {
+      error: 'addon_policy_not_deployable',
+      message: 'This is an add-on policy: it is not deployed by itself. Its rules are added whenever the servers in its scope are deployed with their own policy.'
+    });
+  }
+  const addonPolicyVersionIds = await addonVersionIdsForDeployment(pool, b.policyVersionId, targetIds);
+  for (const addonId of addonPolicyVersionIds) {
+    if (await versionChangedSinceApproval(addonId)) {
+      const e = new VersionChangedSinceApprovalError('An add-on policy version');
+      return reply(409, { error: e.code, message: e.message });
+    }
+  }
+
   // Targets outside the policy set's scope are allowed, but need a deployment approval by a second person.
-  const scope = await hostsOutsideScope(b.policyVersionId, targetIds);
+  const scope = await hostsOutsideScope(b.policyVersionId, targetIds, addonPolicyVersionIds);
 
   // Evaluate high-risk status based on policy version and target count
   // Note: This re-evaluates in case target count changes the risk level
@@ -1159,10 +1204,10 @@ export async function createDeploymentRecord(
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, requires_approval, approval_reason, base_policy_version_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, requires_approval, approval_reason, base_policy_version_id, addon_policy_version_ids)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::uuid[])
        RETURNING *`,
-      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason, basePolicyVersionId]
+      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason, basePolicyVersionId, addonPolicyVersionIds]
     );
     deployment = rows[0];
     await client.query(
@@ -1361,7 +1406,11 @@ deploymentsRouter.get('/deployments/:deploymentId', requireRole('viewer', 'opera
   const { rows } = await pool.query(
     `SELECT d.*, u.username AS created_by_username, u.display_name AS created_by_display_name,
             ua.username AS approved_by_username, ps.name AS policy_set_name, pv.version_number,
-            bps.name AS base_policy_set_name, bpv.version_number AS base_version_number
+            bps.name AS base_policy_set_name, bpv.version_number AS base_version_number,
+            (SELECT COALESCE(json_agg(json_build_object('versionId', apv.id, 'versionNumber', apv.version_number, 'policySetId', aps.id, 'policySetName', aps.name)
+                                      ORDER BY lower(aps.name), aps.id), '[]'::json)
+               FROM policy_versions apv JOIN policy_sets aps ON aps.id = apv.policy_set_id
+              WHERE apv.id = ANY(d.addon_policy_version_ids)) AS addon_policies
      FROM deployments d
      LEFT JOIN users u ON u.id = d.created_by
      LEFT JOIN users ua ON ua.id = d.approved_by
@@ -1651,6 +1700,8 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
 
   // The version's rules, on top of the base version recorded for this deployment (policy layering).
   const rRes = { rows: await layeredRuleRows(pool, String(dep.policy_version_id), dep.base_policy_version_id ?? null) };
+  // Add-on policies recorded for this deployment; which of them apply is decided per host (withAddons, below).
+  const addonCtx = await loadAddonContext(pool, String(dep.policy_version_id), hostRows.rows.map((h: any) => String(h.id)), normalizeAddonIds(dep.addon_policy_version_ids));
 
   const policyInterfaceScope =
     v.interface_scope_type === 'ALL_INTERFACES'
@@ -1762,7 +1813,9 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
       checkedCount++;
       await updateProgress(deploymentId, { phase: 'checking', checked: checkedCount, totalToCheck: totalHosts, deployed: 0, totalToDeploy: totalHosts, currentHost: h.hostname, warnings });
 
-      const rules = (rRes.rows as any[]).map((r) => {
+      // This host's rules and address sets: the version's (layered) rules plus the add-on policies it is in scope of.
+      const hostLayer = await withAddons(pool, addonCtx, String(h.id), rRes.rows as any[], sets);
+      const rules = (hostLayer.rows as any[]).map((r) => {
         const ruleScope =
           r.interface_scope_type === 'ALL_INTERFACES'
             ? { type: 'ALL_INTERFACES' as const }
@@ -1808,7 +1861,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
           },
           policyInterfaceScope,
           rules,
-          sets: { ...sets, ...(await sameProjectSets(pool, rRes.rows, h.id)) },
+          sets: hostLayer.sets,
           baseline: { mgmtSshCidrs },
           protectedDestinations,
           ...(await getDockerCompileInput(h.id))
@@ -2109,6 +2162,10 @@ async function executeDeploymentStartInner(
     const baseRow = await pool.query(`SELECT base_policy_version_id FROM deployments WHERE id=$1`, [deploymentId]);
     const baseProblem = await baseVersionProblem(pool, baseRow.rows[0]?.base_policy_version_id ?? null, (id) => versionChangedSinceApproval(id));
     if (baseProblem) throw new Error(baseProblem);
+    // Add-on policies: the versions recorded at creation must still be approved, unchanged add-ons.
+    const addonRow = await pool.query(`SELECT addon_policy_version_ids FROM deployments WHERE id=$1`, [deploymentId]);
+    const addonProblem = await addonVersionProblem(pool, addonRow.rows[0]?.addon_policy_version_ids ?? [], (id) => versionChangedSinceApproval(id));
+    if (addonProblem) throw new Error(addonProblem);
 
     // Get executor setting
     const executorRes = await pool.query(
@@ -2695,7 +2752,7 @@ deploymentsRouter.post('/deployments/:deploymentId/approve', requireRole('approv
   const approverId = req.auth!.userId;
   if (!approverId) return res.status(401).json({ error: 'user_not_found' });
 
-  const depRes = await pool.query(`SELECT status, created_by, requires_approval, approved_by, policy_version_id FROM deployments WHERE id=$1`, [deploymentId]);
+  const depRes = await pool.query(`SELECT status, created_by, requires_approval, approved_by, policy_version_id, addon_policy_version_ids FROM deployments WHERE id=$1`, [deploymentId]);
   const dep = depRes.rows[0];
   if (!dep) return res.status(404).json({ error: 'not_found' });
   if (!dep.requires_approval) return res.status(409).json({ error: 'approval_not_required', message: 'This deployment does not require approval.' });
@@ -2711,7 +2768,7 @@ deploymentsRouter.post('/deployments/:deploymentId/approve', requireRole('approv
   // retry of a failed one is covered too). A host that leaves the scope later needs a new approval (see
   // scopeApprovalNeededAtStart).
   const allHosts = await pool.query(`SELECT host_id FROM deployment_hosts WHERE deployment_id=$1`, [deploymentId]);
-  const scopeNow = await hostsOutsideScope(String(dep.policy_version_id), allHosts.rows.map((r: any) => String(r.host_id)));
+  const scopeNow = await hostsOutsideScope(String(dep.policy_version_id), allHosts.rows.map((r: any) => String(r.host_id)), dep.addon_policy_version_ids ?? []);
 
   const { rows } = await pool.query(
     `UPDATE deployments SET approved_by=$2, approved_at=now(), approved_out_of_scope_host_ids=$3::uuid[]

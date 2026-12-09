@@ -200,7 +200,7 @@ test('migration 051 adds the membership times, triggers and may_be_applied idemp
 const fakeVersionDb = (stored) => ({
   query: async (sql) => {
     if (/approved_rules_hash FROM policy_versions/.test(sql)) return { rows: [{ approved_rules_hash: stored }] };
-    if (/ps\.base_policy_set_id FROM policy_versions pv JOIN policy_sets ps/.test(sql)) return { rows: [{ base_policy_set_id: null }] }; // no base layer
+    if (/ps\.base_policy_set_id, ps\.is_addon FROM policy_versions pv JOIN policy_sets ps/.test(sql)) return { rows: [{ base_policy_set_id: null, is_addon: false }] }; // no base layer, not an add-on
     if (/interface_scope_type, interface_scope_roles, interface_scope_names FROM policy_versions/.test(sql)) {
       return { rows: [{ interface_scope_type: 'ALL_INTERFACES', interface_scope_roles: null, interface_scope_names: null }] };
     }

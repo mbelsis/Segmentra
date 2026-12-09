@@ -203,7 +203,7 @@ export function DeploymentDetailPage() {
           </button>
           <h2>Deployment Details</h2>
           {deployment.policy_set_name && (
-            <div style={{ color: '#5c4633', marginTop: 2 }}>{deployment.policy_set_name} v{deployment.version_number}{deployment.base_policy_set_name ? ` on top of ${deployment.base_policy_set_name} v${deployment.base_version_number}` : ''}</div>
+            <div style={{ color: '#5c4633', marginTop: 2 }}>{deployment.policy_set_name} v{deployment.version_number}{deployment.base_policy_set_name ? ` on top of ${deployment.base_policy_set_name} v${deployment.base_version_number}` : ''}{Array.isArray(deployment.addon_policies) && deployment.addon_policies.length ? ` plus add-on ${deployment.addon_policies.map((a: any) => `${a.policySetName} v${a.versionNumber}`).join(', ')} (for the servers in each add-on's scope)` : ''}</div>
           )}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

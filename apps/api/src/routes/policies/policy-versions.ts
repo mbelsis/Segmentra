@@ -222,7 +222,10 @@ policyVersionsRouter.get('/policy-versions/my-requests', requireRole('viewer', '
 });
 
 policyVersionsRouter.get('/policy-versions/:versionId', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
-  const { rows } = await pool.query(`SELECT * FROM policy_versions WHERE id=$1`, [req.params.versionId]);
+  const { rows } = await pool.query(
+    `SELECT pv.*, ps.is_addon AS policy_set_is_addon FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id=$1`,
+    [req.params.versionId]
+  );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
   res.json({ version: rows[0] });
 });

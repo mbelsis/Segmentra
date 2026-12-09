@@ -1,4 +1,5 @@
 import { layeredRuleRows } from '../services/policy-layers.js';
+import { addonRowsForHost, addonVersionsOfHost, loadAddonContext, normalizeAddonIds } from '../services/policy-addons.js';
 import { acquireHostLock, activeFirewallSession, describeActiveSession } from '../services/host-lock.js';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -271,14 +272,24 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
     else rulesByVersion.set(key, [r]);
   }
 
+  // Add-on policies each deployment recorded, limited to those this host is in scope of now.
+  const addonByDeployment = new Map<string, { rows: any[]; versions: Array<{ versionId: string; versionNumber: number; policySetName: string }> }>();
+  for (const dep of deploymentRows as any[]) {
+    const ids = normalizeAddonIds(dep.addon_policy_version_ids);
+    if (ids.length === 0) continue;
+    const ctx = await loadAddonContext(pool, String(dep.policy_version_id), [hostId], ids);
+    addonByDeployment.set(String(dep.id), { rows: addonRowsForHost(ctx, hostId), versions: addonVersionsOfHost(ctx, hostId) });
+  }
+
   const results = deploymentRows.map((dep: any) => {
-    // Base layer first (policy layering), then the version's own rules.
+    // Base layer first (policy layering), then the version's own rules, then the add-on policies.
     const baseId = dep.base_policy_version_id ? String(dep.base_policy_version_id) : null;
     const base = baseId ? baseLabels.get(baseId) ?? null : null;
     const rulesRes = {
       rows: [
         ...(baseId ? (rulesByVersion.get(baseId) ?? []).map((r: any) => ({ ...r, layer: 'base' })) : []),
         ...(rulesByVersion.get(String(dep.policy_version_id)) ?? []).map((r: any) => ({ ...r, layer: 'own' })),
+        ...(addonByDeployment.get(String(dep.id))?.rows ?? []),
       ],
     };
 
@@ -298,6 +309,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
         policySetName: dep.policy_set_name
       },
       basePolicyVersion: base ? { id: baseId, versionNumber: base.versionNumber, policySetName: base.name } : null,
+      addonPolicies: (addonByDeployment.get(String(dep.id))?.versions ?? []).map((v) => ({ id: v.versionId, versionNumber: v.versionNumber, policySetName: v.policySetName })),
       hostDeploymentStatus: dep.host_deployment_status,
       hostDeploymentMessage: dep.message,
       current: dep.id === currentDeploymentId,
@@ -316,7 +328,8 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
         destinationValue: r.destination_value ?? null,
         direction: r.direction,
         comment: r.comment,
-        layer: r.layer
+        layer: r.layer,
+        ...(r.layer === 'addon' ? { addonPolicySetName: r.addon_policy_set_name, addonVersionNumber: r.addon_version_number } : {})
       }))
     };
   });
@@ -416,7 +429,7 @@ type SimRule = {
  *  anything, so the host is treated as having no deployed policy. */
 async function effectivePolicyForHost(hostId: string) {
   const { rows } = await pool.query(
-    `SELECT d.policy_version_id, d.base_policy_version_id, d.id AS deployment_id, d.status AS deployment_status, dh.expiry_status,
+    `SELECT d.policy_version_id, d.base_policy_version_id, d.addon_policy_version_ids, d.id AS deployment_id, d.status AS deployment_status, dh.expiry_status,
             pv.version_number, pv.status AS version_status, ps.name AS policy_set_name
        FROM deployments d
        JOIN deployment_hosts dh ON dh.deployment_id = d.id
@@ -431,6 +444,8 @@ async function effectivePolicyForHost(hostId: string) {
   if (!rows[0]) return null;
   // Including the base layer this deployment put on the host (policy layering).
   const layered = await layeredRuleRows(pool, String(rows[0].policy_version_id), rows[0].base_policy_version_id ?? null);
+  const addonIds = normalizeAddonIds(rows[0].addon_policy_version_ids);
+  if (addonIds.length) layered.push(...addonRowsForHost(await loadAddonContext(pool, String(rows[0].policy_version_id), [hostId], addonIds), hostId));
   return { policy: rows[0], rules: layered as SimRule[] };
 }
 

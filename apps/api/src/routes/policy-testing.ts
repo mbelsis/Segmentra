@@ -1,4 +1,5 @@
 import { currentBaseVersionIdOrNull, layeredRuleRows } from '../services/policy-layers.js';
+import { addonRowsForHost, loadAddonContext } from '../services/policy-addons.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import fs from 'node:fs';
@@ -262,6 +263,8 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
     await pool.query(`UPDATE policy_test_sessions SET rules_hash = $2 WHERE id = $1`, [session.id, testedRulesHash(versions[0], rules)]);
     // What a deployment would put on the host: the version's rules on top of its base set's newest approved version.
     const layeredRules = await layeredRuleRows(pool, b.policyVersionId, await currentBaseVersionIdOrNull(pool, b.policyVersionId));
+    // ...plus the add-on policies this host is in scope of (services/policy-addons.ts).
+    layeredRules.push(...addonRowsForHost(await loadAddonContext(pool, b.policyVersionId, [String(host.id)], 'current'), String(host.id)));
 
     // Resolve TAG/VLAN/HOST sources to IP sets (same pattern as render.ts)
     const sets: Record<string, string[]> = {};

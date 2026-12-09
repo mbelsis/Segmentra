@@ -8,6 +8,7 @@ import { PolicySetNameTakenError, assertPolicySetNameAvailable } from '../../lib
 import { ScopeError, readPolicySetScope, replaceHostList, resolveScope, type ScopeType } from '../../lib/policy-scope.js';
 import { auditRequest } from '../../services/audit.js';
 import { PolicyLayerError, assertBaseAllowed } from '../../services/policy-layers.js';
+import { AddonPolicyError, assertAddonAllowed } from '../../services/policy-addons.js';
 
 export const policySetsRouter = Router();
 policySetsRouter.use(requireAuth);
@@ -46,7 +47,9 @@ const createPolicySetSchema = z.object({
   scopeVlanId: z.string().guid().optional().nullable(),
   hostIds: z.array(z.string().guid()).optional(),
   /** Layering: the policy set whose newest approved version is deployed underneath this set's rules. null = none. */
-  basePolicySetId: z.string().guid().optional().nullable()
+  basePolicySetId: z.string().guid().optional().nullable(),
+  /** Add-on policy (services/policy-addons.ts): never deployed by itself; its rules are added to the other policies of the hosts in its scope. */
+  isAddon: z.boolean().optional()
 });
 
 // Write operations require operator/admin
@@ -66,11 +69,12 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
       hostIds: b.scopeType === 'HOST_LIST' ? b.hostIds ?? [] : null
     });
     if (b.basePolicySetId) await assertBaseAllowed(client, null, b.basePolicySetId);
+    if (b.isAddon) await assertAddonAllowed(client, null, b.basePolicySetId ?? null);
     const ps = await client.query(
-      `INSERT INTO policy_sets (name, description, scope_type, scope_tag_id, scope_vlan_id, created_by, base_policy_set_id)
-       VALUES ($1,$2,$3,$4,$5,(SELECT id FROM users WHERE username=$6 LIMIT 1),$7)
+      `INSERT INTO policy_sets (name, description, scope_type, scope_tag_id, scope_vlan_id, created_by, base_policy_set_id, is_addon)
+       VALUES ($1,$2,$3,$4,$5,(SELECT id FROM users WHERE username=$6 LIMIT 1),$7,$8)
        RETURNING *`,
-      [b.name, b.description ?? null, b.scopeType, scope.scopeTagId, scope.scopeVlanId, req.auth!.username, b.basePolicySetId ?? null]
+      [b.name, b.description ?? null, b.scopeType, scope.scopeTagId, scope.scopeVlanId, req.auth!.username, b.basePolicySetId ?? null, b.isAddon === true]
     );
     const policySet = ps.rows[0];
 
@@ -79,7 +83,7 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
        VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-      [req.auth!.username, 'POLICY_SET_CREATE', 'policy_set', policySet.id, JSON.stringify({ name: b.name, scopeType: b.scopeType, ...(b.basePolicySetId ? { basePolicySetId: b.basePolicySetId } : {}) })]
+      [req.auth!.username, 'POLICY_SET_CREATE', 'policy_set', policySet.id, JSON.stringify({ name: b.name, scopeType: b.scopeType, ...(b.basePolicySetId ? { basePolicySetId: b.basePolicySetId } : {}), ...(b.isAddon ? { isAddon: true } : {}) })]
     );
 
     await client.query('COMMIT');
@@ -88,6 +92,7 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
     await client.query('ROLLBACK').catch(() => {});
     if (e instanceof ScopeError) return res.status(400).json({ error: e.code, message: e.message });
     if (e instanceof PolicyLayerError) return res.status(e.status).json({ error: e.code, message: e.message });
+    if (e instanceof AddonPolicyError) return res.status(e.status).json({ error: e.code, message: e.message });
     if (e instanceof PolicySetNameTakenError) return res.status(409).json({ error: e.code, message: e.message });
     throw e; // pg errors (unique / FK violations, ...) are mapped to 4xx by the global error handler
   } finally {
@@ -140,6 +145,11 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
     const baseTouched = b.basePolicySetId !== undefined && (b.basePolicySetId ?? null) !== (current.base_policy_set_id ?? null);
     const newBaseId: string | null = b.basePolicySetId !== undefined ? b.basePolicySetId ?? null : current.base_policy_set_id ?? null;
     if (baseTouched && newBaseId) await assertBaseAllowed(client, current.id, newBaseId);
+    // Add-on switch: like the base, it is part of what an approval covers (versionContentHash), so the set's approved
+    // versions need a new approval after it changes.
+    const newIsAddon: boolean = b.isAddon !== undefined ? b.isAddon : current.is_addon === true;
+    const addonTouched = newIsAddon !== (current.is_addon === true);
+    if (newIsAddon && (addonTouched || baseTouched)) await assertAddonAllowed(client, current.id, newBaseId);
 
     // Scope changes need a deployment approval afterwards (deployments.ts hostsOutsideScope): a changed type / tag /
     // VLAN stamps policy_sets.scope_changed_at (trigger, migration 051), and hosts added to a HOST_LIST get a fresh
@@ -151,10 +161,11 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
            scope_type = $4,
            scope_tag_id = $5,
            scope_vlan_id = $6,
-           base_policy_set_id = $7
+           base_policy_set_id = $7,
+           is_addon = $8
        WHERE id=$1
        RETURNING *`,
-      [req.params.id, b.name ?? null, b.description ?? null, scopeType, scope.scopeTagId, scope.scopeVlanId, newBaseId]
+      [req.params.id, b.name ?? null, b.description ?? null, scopeType, scope.scopeTagId, scope.scopeVlanId, newBaseId, newIsAddon]
     );
 
     if (!scopeTouched) {
@@ -176,6 +187,7 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
         scopeChanged,
         ...(scopeChanged ? { oldScope, newScope } : {}),
         ...(baseTouched ? { basePolicySetChanged: true, oldBasePolicySetId: current.base_policy_set_id ?? null, newBasePolicySetId: newBaseId } : {}),
+        ...(addonTouched ? { addonChanged: true, isAddon: newIsAddon } : {}),
         ...(rows[0].name !== current.name ? { oldName: current.name, newName: rows[0].name } : {}),
         ...((rows[0].description ?? null) !== (current.description ?? null) ? { descriptionChanged: true } : {})
       }
@@ -186,6 +198,7 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
     await client.query('ROLLBACK').catch(() => {});
     if (e instanceof ScopeError) return res.status(400).json({ error: e.code, message: e.message });
     if (e instanceof PolicyLayerError) return res.status(e.status).json({ error: e.code, message: e.message });
+    if (e instanceof AddonPolicyError) return res.status(e.status).json({ error: e.code, message: e.message });
     if (e instanceof PolicySetNameTakenError) return res.status(409).json({ error: e.code, message: e.message });
     throw e;
   } finally {

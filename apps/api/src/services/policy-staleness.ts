@@ -7,7 +7,8 @@ import { addDestinationSets, compilerDestination, getProtectedDestinations } fro
 import { getManagementVlanCidrs } from './management-vlan.js';
 import { sendNotification } from './notifications.js';
 import { getDockerCompileInput } from './swarm.js';
-import { isSameProjectRule, sameProjectSets, sourceSetName } from './host-projects.js';
+import { isSameProjectRule, sourceSetName } from './host-projects.js';
+import { loadAddonContext, withAddons, type AddonContext } from './policy-addons.js';
 
 /**
  * Out-of-date policies. Tags, VLANs, hosts and IoT assets in rules are resolved to addresses when a deployment is
@@ -103,7 +104,7 @@ async function versionInput(versionId: string) {
     sets[setName] = ips;
   }
   await addDestinationSets(rRes.rows, sets);
-  const rules = (rRes.rows as any[]).map((r) => ({
+  const toRule = (r: any) => ({
     id: r.id,
     orderIndex: Number(r.order_index),
     direction: (r.direction ?? 'IN') as RuleDirection,
@@ -120,10 +121,11 @@ async function versionInput(versionId: string) {
       ? ({ kind: 'CIDR' as const })
       : ({ kind: 'SET' as const, setName: sourceSetName(r) }),
     ...compilerDestination(r),
-  }));
+  });
+  const rules = (rRes.rows as any[]).map(toRule);
   const policyInterfaceScope = scope(v.interface_scope_type, v.interface_scope_roles, v.interface_scope_names)
     ?? { type: 'INTERFACE_ROLE' as const, roles: (v.interface_scope_roles ?? []) as string[] };
-  return { policyInterfaceScope, rules, sets, ruleRows: rRes.rows as any[] };
+  return { policyInterfaceScope, rules, sets, ruleRows: rRes.rows as any[], toRule };
 }
 
 /** What a comparison of the recorded and the recompiled hash means (exported for tests). */
@@ -169,6 +171,11 @@ export async function computeStaleness(): Promise<HostStaleness[]> {
   }
 
   const versions = new Map<string, Awaited<ReturnType<typeof versionInput>>>();
+  // Add-on policies as a deployment created today would add them: a newer approved add-on version, or a host that
+  // entered or left an add-on's scope, makes the host out of date. One context per deployed version.
+  const addonContexts = new Map<string, AddonContext>();
+  const hostsOfVersion = new Map<string, string[]>();
+  for (const r of rows as any[]) hostsOfVersion.set(String(r.policy_version_id), [...(hostsOfVersion.get(String(r.policy_version_id)) ?? []), String(r.host_id)]);
   const out: HostStaleness[] = [];
   for (const r of rows as any[]) {
     const base = {
@@ -186,6 +193,9 @@ export async function computeStaleness(): Promise<HostStaleness[]> {
       } else {
         try {
           const ifs = await pool.query(`SELECT name, role, enabled FROM host_interfaces WHERE host_id=$1`, [r.host_id]);
+          const versionKey = String(r.policy_version_id);
+          if (!addonContexts.has(versionKey)) addonContexts.set(versionKey, await loadAddonContext(pool, versionKey, hostsOfVersion.get(versionKey) ?? [], 'current'));
+          const hostLayer = await withAddons(pool, addonContexts.get(versionKey)!, String(r.host_id), input.ruleRows, input.sets);
           const result = compileHostPolicy({
             host: {
               id: r.host_id,
@@ -197,8 +207,8 @@ export async function computeStaleness(): Promise<HostStaleness[]> {
               interfaces: ifs.rows.map((i: any) => ({ name: i.name, role: i.role, enabled: i.enabled })),
             },
             policyInterfaceScope: input.policyInterfaceScope,
-            rules: input.rules,
-            sets: { ...input.sets, ...(await sameProjectSets(pool, input.ruleRows, r.host_id)) },
+            rules: hostLayer.addonRows.length ? hostLayer.rows.map(input.toRule) : input.rules,
+            sets: hostLayer.sets,
             baseline: { mgmtSshCidrs },
             protectedDestinations: await getProtectedDestinations(r.host_id),
             ...(await getDockerCompileInput(r.host_id)),

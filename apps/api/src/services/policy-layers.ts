@@ -30,12 +30,17 @@ export async function assertBaseAllowed(db: Queryable, policySetId: string | nul
   if (policySetId && policySetId === baseSetId) {
     throw new PolicyLayerError('base_policy_set_invalid', 'A policy set cannot build on itself.', 400);
   }
-  const base = await db.query(`SELECT id, name, base_policy_set_id FROM policy_sets WHERE id = $1`, [baseSetId]);
+  const base = await db.query(`SELECT id, name, base_policy_set_id, is_addon FROM policy_sets WHERE id = $1`, [baseSetId]);
   if (!base.rows[0]) throw new PolicyLayerError('base_policy_set_not_found', 'The base policy set does not exist.', 400);
+  if (base.rows[0].is_addon) {
+    throw new PolicyLayerError('base_policy_set_invalid', `"${base.rows[0].name}" is an add-on policy; an add-on cannot be used as a base.`, 400);
+  }
   if (base.rows[0].base_policy_set_id) {
     throw new PolicyLayerError('base_policy_set_invalid', `"${base.rows[0].name}" builds on another policy set itself; only one level of layering is supported.`, 400);
   }
   if (policySetId) {
+    const self = await db.query(`SELECT is_addon FROM policy_sets WHERE id = $1`, [policySetId]);
+    if (self.rows[0]?.is_addon) throw new PolicyLayerError('base_policy_set_invalid', 'An add-on policy cannot build on a base policy set.', 400);
     const used = await db.query(`SELECT name FROM policy_sets WHERE base_policy_set_id = $1 ORDER BY name LIMIT 5`, [policySetId]);
     if (used.rows.length) {
       throw new PolicyLayerError(

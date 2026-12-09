@@ -65,6 +65,25 @@ export function PolicySetDetailPage() {
     }
   }
 
+  async function saveAddon(next: boolean) {
+    if (!policySetId || !policySet) return;
+    const approved = versions.some((v) => v.status === 'APPROVED' || v.status === 'DEPLOYED');
+    const text = next
+      ? 'Make this an add-on policy? It will no longer be deployed by itself: its rules are added to the servers in its scope whenever they are deployed with their own policy.'
+      : 'Stop using this as an add-on policy? Its rules are then no longer added to other policies; the servers that have them show as out of date until they are deployed again.';
+    if (!confirm(text + (approved ? '\n\nThis setting is part of what an approval covers: the approved versions of this policy set need a new approval afterwards (clone the version and have it approved).' : ''))) return;
+    setSavingBase(true);
+    try {
+      await api.updatePolicySet(policySetId, { isAddon: next });
+      setError('');
+      await loadData();
+    } catch (e: any) {
+      setError(errorMessage(e));
+    } finally {
+      setSavingBase(false);
+    }
+  }
+
   async function loadData() {
     if (!policySetId) return;
     try {
@@ -210,6 +229,18 @@ export function PolicySetDetailPage() {
             Change the project template's list instead of editing the rules here: the next "Generate policies" adds a new draft version with the project template's rules.
           </div>
         )}
+        {policySet.is_addon && (
+          <div style={{ background: '#e8f3ec', border: '1px solid #b7d7c2', padding: '10px 12px', borderRadius: 6, marginBottom: 12, fontSize: '13px', lineHeight: 1.5 }}>
+            <strong>Add-on policy.</strong> These rules are added to the servers in the scope below, on top of the policy each server already has
+            (for example the one a project template generated). How it reaches the servers:
+            <ol style={{ margin: '6px 0 0 18px', padding: 0 }}>
+              <li>Write the rules in a version and have it approved, as for any policy.</li>
+              <li>Nothing is deployed from here. Within a few minutes the servers in the scope show as <strong>out of date</strong> (Dashboard, and "Keep the servers up to date" on a project template).</li>
+              <li>Deploy those servers with their own policy as usual: the add-on rules are included, after the rules of their own policy.</li>
+            </ol>
+            A server that has no policy of its own gets nothing from an add-on.
+          </div>
+        )}
         <div className="form-grid">
           <div className="form-group">
             <label><strong>Name</strong></label>
@@ -228,6 +259,17 @@ export function PolicySetDetailPage() {
             <div>{new Date(policySet.created_at).toLocaleString()}</div>
           </div>
           <div className="form-group">
+            <label><strong>Add-on policy</strong></label>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span>{policySet.is_addon ? 'Yes: added to the servers\' other policies' : 'No: deployed by itself'}</span>
+              {canManage && !policySet.blueprint_id && (
+                <button className="btn-small btn-secondary" disabled={savingBase} onClick={() => saveAddon(!policySet.is_addon)}>
+                  {policySet.is_addon ? 'Turn off' : 'Make it an add-on'}
+                </button>
+              )}
+            </div>
+          </div>
+          {!policySet.is_addon && <div className="form-group">
             <label><strong>Builds on</strong></label>
             {(() => {
               const dependents = allSets.filter((p) => p.base_policy_set_id === policySet.id);
@@ -239,7 +281,7 @@ export function PolicySetDetailPage() {
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <select value={baseChoice} onChange={(e) => setBaseChoice(e.target.value)}>
                     <option value="">Nothing — stands alone</option>
-                    {allSets.filter((p) => p.id !== policySet.id && !p.base_policy_set_id).map((p) => (
+                    {allSets.filter((p) => p.id !== policySet.id && !p.base_policy_set_id && !p.is_addon).map((p) => (
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </select>
@@ -252,7 +294,7 @@ export function PolicySetDetailPage() {
             <small style={{ color: '#666', fontSize: '0.85em' }}>
               Layering: deployments of this set put the newest approved version of the base set on the hosts first, then this set's rules.
             </small>
-          </div>
+          </div>}
         </div>
       </div>
 

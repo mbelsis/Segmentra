@@ -422,7 +422,8 @@ export const PREVIOUS_PER_HOST_SQL = `
          dhp.host_id, d.id AS deployment_id, d.policy_version_id, pv.version_number, pv.status AS version_status,
          d.expires_at, d.expiry_action, ps.name AS policy_set_name,
          (d.policy_version_id = de.policy_version_id
-          AND d.base_policy_version_id IS NOT DISTINCT FROM de.base_policy_version_id) AS same_version
+          AND d.base_policy_version_id IS NOT DISTINCT FROM de.base_policy_version_id
+          AND d.addon_policy_version_ids = de.addon_policy_version_ids) AS same_version
     FROM deployment_hosts dhe
     JOIN deployments de ON de.id = dhe.deployment_id
     JOIN deployment_hosts dhp ON dhp.host_id = dhe.host_id AND dhp.deployment_id <> dhe.deployment_id
@@ -608,9 +609,10 @@ async function createRevertDeployment(dep: any, prev: PreviousRow, groupHosts: E
     const ins = await client.query(
       `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, status,
                                 requires_approval, notes, revert_of_deployment_id, expires_at, expiry_action,
-                                base_policy_version_id)
+                                base_policy_version_id, addon_policy_version_ids)
        VALUES ($1, 'FULL', $2, $3, $4, 'QUEUED', false, $5, $6, $7, $8,
-               (SELECT p.base_policy_version_id FROM deployments p WHERE p.id = $9))
+               (SELECT p.base_policy_version_id FROM deployments p WHERE p.id = $9),
+               COALESCE((SELECT p.addon_policy_version_ids FROM deployments p WHERE p.id = $9), '{}'))
        RETURNING *`,
       [prev.policy_version_id, { tags: [], vlans: [], hosts: hostIds }, hostIds.length, dep.created_by ?? null, notes, dep.id,
         inheritExpiry?.expiresAt ?? null, inheritExpiry?.action ?? 'NOTIFY_ONLY', prev.deployment_id]
