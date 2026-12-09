@@ -519,11 +519,30 @@ hostsRouter.get('/projects/overview', requireRole('viewer', 'operator', 'approve
       GROUP BY h.id
       ORDER BY h.hostname`
   );
+  // The policy each host runs now: its latest successful deployment, unless expiry removed the rules afterwards
+  // (the same rule as Active Rules, GET /troubleshoot/hosts/:id/policies), with that policy set's baseline.
+  const current = new Map<string, any>((await pool.query(
+    `SELECT * FROM (
+       SELECT DISTINCT ON (dh.host_id)
+              dh.host_id, dh.expiry_status, ps.id AS policy_set_id, ps.name AS policy_set_name, pv.version_number,
+              (SELECT b.name FROM policy_versions bv JOIN policy_sets b ON b.id = bv.policy_set_id WHERE bv.id = d.base_policy_version_id) AS base_name
+         FROM deployment_hosts dh
+         JOIN deployments d ON d.id = dh.deployment_id
+         JOIN policy_versions pv ON pv.id = d.policy_version_id
+         JOIN policy_sets ps ON ps.id = pv.policy_set_id
+        WHERE dh.status = 'SUCCEEDED'
+        ORDER BY dh.host_id, COALESCE(dh.applied_at, dh.finished_at, d.created_at) DESC, d.created_at DESC
+     ) cur WHERE cur.expiry_status IS DISTINCT FROM 'REMOVED'`
+  )).rows.map((r: any) => [r.host_id, r]));
   const projects = new Map<string, any[]>();
   const noProject: any[] = [];
   for (const r of rows) {
     const host = { id: r.id, hostname: r.hostname, mgmtIp: r.mgmt_ip, enabled: r.enabled, firewallBackend: r.firewall_backend,
-      setByHand: r.project_override != null, tags: r.tags as string[] };
+      setByHand: r.project_override != null, tags: r.tags as string[],
+      // null: Segmentra has no rules on this host (nothing deployed, or removed on expiry)
+      currentPolicy: current.has(r.id)
+        ? { policySetId: current.get(r.id).policy_set_id, name: current.get(r.id).policy_set_name, version: current.get(r.id).version_number, baseName: current.get(r.id).base_name ?? null }
+        : null };
     if (!r.project) { noProject.push(host); continue; }
     if (!projects.has(r.project)) projects.set(r.project, []);
     projects.get(r.project)!.push(host);
