@@ -146,7 +146,32 @@ function logPageQuery(page: { flowOffset?: number; flowLimit?: number; entryOffs
   return q.toString();
 }
 
-type HostListParams = { hostname?: string; ip?: string; tag?: string; vlan?: string; enabled?: boolean; page?: number; limit?: number };
+type HostListParams = { hostname?: string; ip?: string; tag?: string; vlan?: string; group?: string; nogroup?: boolean; enabled?: boolean; page?: number; limit?: number };
+
+export type ProjectGroupHost = { id: string; hostname: string; mgmtIp: string; enabled: boolean; firewallBackend: string; setByHand: boolean; tags: string[] };
+export type BlueprintLine = { fromType: 'NAME' | 'CIDR'; fromValue: string; toType: 'NAME' | 'CIDR'; toValue: string; protocol: 'tcp' | 'udp' | 'icmp' | 'any'; ports: string | null; comment: string | null };
+type BlueprintVersion = { id: string; number: number; status: string; submittedAt: string | null; rules: number };
+export type BlueprintOverview = {
+  blueprint: { id: string; name: string; description: string | null; allGroups: boolean; createdAt: string; updatedAt: string; generatedAt: string | null; generatedCurrent: boolean };
+  lines: BlueprintLine[];
+  groups: string[];
+  availableGroups: Array<{ name: string; hostCount: number }>;
+  knownServerNames: string[];
+  serverNames: Array<{
+    name: string; tag: string; policySet: { id: string; name: string } | null;
+    latest: BlueprintVersion | null; draft: BlueprintVersion | null; pending: BlueprintVersion | null; deployable: BlueprintVersion | null;
+    inbound: number;
+    hosts: Array<{ id: string; hostname: string; mgmtIp: string; enabled: boolean; group: string; tagged: boolean }>;
+  }>;
+  projects: Array<{ group: string; hostCount: number; missingNames: string[]; notCovered: string[] }>;
+  noLongerInList: Array<{ serverName: string; policySetId: string; policySetName: string }>;
+  hostsWithoutGroup: string[];
+};
+export type ProjectGroupsOverview = {
+  pattern: string;
+  groups: Array<{ name: string; hostCount: number; enabledCount: number; tags: Array<{ name: string; count: number }>; hosts: ProjectGroupHost[] }>;
+  ungrouped: ProjectGroupHost[];
+};
 
 function fetchHosts(params?: HostListParams) {
   const query = new URLSearchParams();
@@ -154,6 +179,8 @@ function fetchHosts(params?: HostListParams) {
   if (params?.ip) query.append('ip', params.ip);
   if (params?.tag) query.append('tag', params.tag);
   if (params?.vlan) query.append('vlan', params.vlan);
+  if (params?.nogroup) query.append('nogroup', 'true');
+  else if (params?.group) query.append('group', params.group);
   if (params?.enabled !== undefined) query.append('enabled', String(params.enabled));
   if (params?.page) query.append('page', String(params.page));
   if (params?.limit) query.append('limit', String(params.limit));
@@ -202,6 +229,15 @@ export const api = {
   /** All hosts (pages through the API). Use for pickers. */
   swarms: () => request<{ swarms: Array<{ name: string; nodes: any[] }> }>('/hosts/swarms/overview'),
   allHosts: (params?: Omit<HostListParams, 'page' | 'limit'>) => fetchAllHosts(params),
+  projectGroups: () => request<ProjectGroupsOverview>('/hosts/project-groups/overview'),
+  projectBlueprints: {
+    list: () => request<{ blueprints: any[] }>('/project-blueprints'),
+    get: (id: string) => request<BlueprintOverview>(`/project-blueprints/${id}`),
+    create: (b: any) => request<BlueprintOverview>('/project-blueprints', { method: 'POST', body: JSON.stringify(b) }),
+    update: (id: string, b: any) => request<BlueprintOverview>(`/project-blueprints/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
+    remove: (id: string) => request<{ ok: boolean; policySetsKept: string[] }>(`/project-blueprints/${id}`, { method: 'DELETE' }),
+    generate: (id: string) => request<{ policies: any[]; tagsCreated: string[]; tagRulesCreated: string[]; taggingError: string | null; overview: BlueprintOverview }>(`/project-blueprints/${id}/generate`, { method: 'POST', body: '{}' })
+  },
   createHost: (b: any) => request<{ host: any }>('/hosts', { method: 'POST', body: JSON.stringify(b) }),
   updateHost: (id: string, b: any) => request<{ host: any }>(`/hosts/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteHost: (id: string) => request<{ ok: boolean }>(`/hosts/${id}`, { method: 'DELETE' }),

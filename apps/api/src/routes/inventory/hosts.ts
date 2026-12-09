@@ -20,6 +20,7 @@ import { SecretDecryptError } from '../../services/crypto.js';
 import { acquireRuleGuardLock, createSharedRuleMatcher, evaluateHostAgainstRules, ruleTagScopeGuard, TAG_RULE_EVALUATION_INCOMPLETE } from '../../services/tag-rule-engine.js';
 import { triggerTemplateAutoApply } from '../../services/template-engine.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
+import { getHostGroupPattern } from '../../services/host-groups.js';
 
 /** Re-run tag rules for a host after attributes changed; never fails the request. */
 function reevaluateHostTags(hostId: string) {
@@ -213,6 +214,9 @@ hostsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), asy
   const ip = String(req.query.ip ?? '');
   const env = String(req.query.env ?? '');
   const backend = String(req.query.backend ?? '');
+  // group: the hosts of one project group; nogroup=true: the hosts that have none
+  const group = String(req.query.group ?? '').trim().toLowerCase();
+  const noGroup = req.query.nogroup === 'true' || req.query.nogroup === '1';
   const enabled = req.query.enabled !== undefined ? req.query.enabled === 'true' || req.query.enabled === '1' : undefined;
   const parsedPage = parseInt(String(req.query.page ?? '1'), 10);
   const parsedLimit = parseInt(String(req.query.limit ?? '50'), 10);
@@ -250,6 +254,12 @@ hostsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), asy
   if (enabled !== undefined) {
     params.push(enabled);
     where.push(`h.enabled = $${params.length}`);
+  }
+  if (noGroup) {
+    where.push(`segmentra_host_group(h.hostname, h.group_override) IS NULL`);
+  } else if (group) {
+    params.push(group);
+    where.push(`segmentra_host_group(h.hostname, h.group_override) = $${params.length}`);
   }
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
@@ -493,6 +503,46 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   reevaluateHostTags(hostRow.id);
   const [hostOut] = await withEffectiveCredentials([{ ...hostRow, tags: tagRows }]);
   res.status(201).json({ host: hostOut });
+});
+
+// Project groups overview: every group with its hosts, and the hosts without a group. Read live with the same SQL
+// function the compile sites use, so what is shown here is what a "Same project group only" rule resolves to.
+// Must stay above '/:id'.
+hostsRouter.get('/project-groups/overview', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
+  const { rows } = await pool.query(
+    `SELECT h.id, h.hostname, host(h.mgmt_ip) AS mgmt_ip, h.enabled, h.firewall_backend, h.group_override,
+            segmentra_host_group(h.hostname, h.group_override) AS project_group,
+            COALESCE(array_agg(t.name ORDER BY t.name) FILTER (WHERE t.id IS NOT NULL), '{}') AS tags
+       FROM hosts h
+       LEFT JOIN host_tags ht ON ht.host_id = h.id
+       LEFT JOIN tags t ON t.id = ht.tag_id
+      GROUP BY h.id
+      ORDER BY h.hostname`
+  );
+  const groups = new Map<string, any[]>();
+  const ungrouped: any[] = [];
+  for (const r of rows) {
+    const host = { id: r.id, hostname: r.hostname, mgmtIp: r.mgmt_ip, enabled: r.enabled, firewallBackend: r.firewall_backend,
+      setByHand: r.group_override != null, tags: r.tags as string[] };
+    if (!r.project_group) { ungrouped.push(host); continue; }
+    if (!groups.has(r.project_group)) groups.set(r.project_group, []);
+    groups.get(r.project_group)!.push(host);
+  }
+  res.json({
+    pattern: await getHostGroupPattern(pool),
+    groups: [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, hosts]) => {
+      const tagCounts = new Map<string, number>();
+      for (const h of hosts) for (const t of h.tags) tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
+      return {
+        name,
+        hostCount: hosts.length,
+        enabledCount: hosts.filter((h) => h.enabled).length,
+        tags: [...tagCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([tag, count]) => ({ name: tag, count })),
+        hosts
+      };
+    }),
+    ungrouped
+  });
 });
 
 // Docker Swarm overview: hosts that carry a Swarm name, grouped by swarm, with the time of their last successful deployment.

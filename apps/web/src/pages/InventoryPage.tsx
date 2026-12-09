@@ -20,8 +20,11 @@ import { HostFirewallLogsPanel } from '../components/HostFirewallLogsPanel';
 import { RowActionsMenu } from '../components/RowActionsMenu';
 import { ReadinessSummary } from '../components/ReadinessSummary';
 import { DiscoveryTab } from '../components/DiscoveryTab';
+import { ProjectGroupsTab } from '../components/ProjectGroupsTab';
 
-type Tab = 'hosts' | 'tags' | 'vlans' | 'tag-rules' | 'discovery';
+type Tab = 'hosts' | 'groups' | 'tags' | 'vlans' | 'tag-rules' | 'discovery';
+/** Filter value for "hosts without a project group". Not a valid group name (groups have no spaces). */
+const NO_GROUP = '(no group)';
 
 export function InventoryPage() {
   const { roles } = useAuth();
@@ -39,6 +42,11 @@ export function InventoryPage() {
   // Project group set by hand (admin); empty = derived from the hostname. hostDerivedGroup: what the server computed.
   const [hostGroupOverride, setHostGroupOverride] = useState<string>('');
   const [hostDerivedGroup, setHostDerivedGroup] = useState<string>('');
+  // Host form: "Add a new group..." was chosen, so the name is typed instead of picked
+  const [hostGroupNew, setHostGroupNew] = useState(false);
+  // Existing project group names (dropdown in the host form, filter on the Hosts list)
+  const [groupNames, setGroupNames] = useState<string[]>([]);
+  const [filterGroup, setFilterGroup] = useState<string>('');
   const [hostVlanId, setHostVlanId] = useState<string>('');
   const [hostTagIds, setHostTagIds] = useState<string[]>([]);
   const [hostFirewallBackend, setHostFirewallBackend] = useState<string>('auto');
@@ -147,13 +155,18 @@ export function InventoryPage() {
       loadHosts();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterEnabled]);
+  }, [activeTab, currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterGroup, filterEnabled]);
 
   // A bulk selection only ever covers hosts on screen: changing the search, a filter, the page or the
   // page size clears it, so a bulk delete/disable/VLAN change never hits hosts the user can't see.
   useEffect(() => {
     setSelectedHostIds(new Set());
-  }, [currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterEnabled]);
+  }, [currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterGroup, filterEnabled]);
+
+  // Group names change when hosts are added, renamed or regrouped: reload them with every host list load.
+  function loadGroupNames() {
+    api.projectGroups().then((r) => setGroupNames(r.groups.map((g) => g.name))).catch(() => {});
+  }
 
   async function loadData() {
     try {
@@ -384,6 +397,9 @@ export function InventoryPage() {
       }
       if (filterTag) params.tag = filterTag;
       if (filterVlan) params.vlan = filterVlan;
+      if (filterGroup === NO_GROUP) params.nogroup = true;
+      else if (filterGroup) params.group = filterGroup;
+      loadGroupNames();
       if (filterEnabled !== 'all') params.enabled = filterEnabled === 'true';
       
       const hostsRes = await api.hosts(params);
@@ -412,6 +428,7 @@ export function InventoryPage() {
     setHostSshListenPort('');
     setHostGroupOverride('');
     setHostDerivedGroup('');
+    setHostGroupNew(false);
     setHostVlanId('');
     setHostTagIds([]);
     setHostFirewallBackend('auto');
@@ -517,6 +534,7 @@ export function InventoryPage() {
     setHostSshListenPort(host.ssh_listen_port ? String(host.ssh_listen_port) : '');
     setHostGroupOverride(host.group_override || '');
     setHostDerivedGroup(host.group_override ? '' : (host.project_group || ''));
+    setHostGroupNew(false);
     setHostVlanId(host.vlan_id || '');
     setHostTagIds((host.tags || []).map((t: any) => t.id));
     setHostFirewallBackend(host.firewall_backend || 'auto');
@@ -820,6 +838,13 @@ export function InventoryPage() {
           Hosts
         </button>
         <button
+          onClick={() => setActiveTab('groups')}
+          className={activeTab === 'groups' ? 'btn-primary' : 'btn-secondary'}
+          style={{ borderBottom: activeTab === 'groups' ? '2px solid #646cff' : 'none', borderRadius: 0, marginBottom: -2 }}
+        >
+          Project Groups
+        </button>
+        <button
           onClick={() => setActiveTab('tags')}
           className={activeTab === 'tags' ? 'btn-primary' : 'btn-secondary'}
           style={{ borderBottom: activeTab === 'tags' ? '2px solid #646cff' : 'none', borderRadius: 0, marginBottom: -2 }}
@@ -884,9 +909,30 @@ export function InventoryPage() {
               )}
               {isAdmin && (
                 <div className="form-group">
-                  <label>Project group (optional)</label>
-                  <input type="text" value={hostGroupOverride} onChange={(e) => setHostGroupOverride(e.target.value)} placeholder={hostDerivedGroup ? `from the hostname: ${hostDerivedGroup}` : 'from the hostname'} maxLength={253} />
-                  <small>Rules with "Same project group only" allow only hosts of the same group. Leave empty to take the group from the hostname (by default the part after the first dot); fill it in only for a host whose name does not follow the pattern.</small>
+                  <label>Project group</label>
+                  <select
+                    value={hostGroupNew ? '__new__' : hostGroupOverride}
+                    onChange={(e) => {
+                      if (e.target.value === '__new__') { setHostGroupNew(true); setHostGroupOverride(''); }
+                      else { setHostGroupNew(false); setHostGroupOverride(e.target.value); }
+                    }}
+                  >
+                    <option value="">Automatic: read it from the hostname{hostDerivedGroup ? ` (${hostDerivedGroup})` : ''}</option>
+                    {[...new Set([...groupNames, ...(hostGroupOverride && !hostGroupNew ? [hostGroupOverride] : [])])].sort().map((g) => (
+                      <option key={g} value={g}>{g}</option>
+                    ))}
+                    <option value="__new__">Add a new group...</option>
+                  </select>
+                  {hostGroupNew && (
+                    <input type="text" value={hostGroupOverride} onChange={(e) => setHostGroupOverride(e.target.value.toLowerCase())} placeholder="new group name, e.g. customer.country.project" maxLength={253} style={{ marginTop: 6 }} autoFocus />
+                  )}
+                  {hostGroupNew && hostGroupOverride.trim() !== '' && !/^[a-z0-9][a-z0-9._-]*$/.test(hostGroupOverride.trim()) && (
+                    <small style={{ color: '#a33', display: 'block' }}>Use lower-case letters, digits, dots, hyphens and underscores, starting with a letter or digit.</small>
+                  )}
+                  {hostGroupNew && groupNames.includes(hostGroupOverride.trim()) && (
+                    <small style={{ display: 'block' }}>This group already exists; the host will join it.</small>
+                  )}
+                  <small>Leave on Automatic unless the hostname does not show the project. Rules with "Same project group only" allow only hosts of the same group. Pick an existing group to avoid spelling differences; names are stored in lower case.</small>
                 </div>
               )}
               <div className="form-group">
@@ -1131,6 +1177,20 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                   </select>
                 </div>
                 <div>
+                  <label style={{ display: 'block', marginBottom: 4, fontSize: '0.9em', fontWeight: 500 }}>Filter by Project Group</label>
+                  <select
+                    value={filterGroup}
+                    onChange={(e) => { setFilterGroup(e.target.value); setCurrentPage(1); }}
+                    style={{ width: '100%', padding: '6px 8px', border: '1px solid #ddd', borderRadius: 4 }}
+                  >
+                    <option value="">All Groups</option>
+                    {groupNames.map((g) => (
+                      <option key={g} value={g}>{g}</option>
+                    ))}
+                    <option value={NO_GROUP}>Hosts without a group</option>
+                  </select>
+                </div>
+                <div>
                   <label style={{ display: 'block', marginBottom: 4, fontSize: '0.9em', fontWeight: 500 }}>Status</label>
                   <select
                     value={filterEnabled}
@@ -1331,7 +1391,7 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                 {hosts.length === 0 && (
                   <tr>
                     <td colSpan={11} className="empty-state">
-                      No hosts found. {searchQuery || filterTag || filterVlan || filterEnabled !== 'all' ? 'Try adjusting your filters.' : 'Add a host above.'}
+                      No hosts found. {searchQuery || filterTag || filterVlan || filterGroup || filterEnabled !== 'all' ? 'Try adjusting your filters.' : 'Add a host above.'}
                     </td>
                   </tr>
                 )}
@@ -1747,6 +1807,10 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
             </p>
           </div>
         </>
+      )}
+
+      {activeTab === 'groups' && (
+        <ProjectGroupsTab onShowHosts={(g) => { setFilterGroup(g ?? NO_GROUP); setCurrentPage(1); setActiveTab('hosts'); }} />
       )}
 
       {activeTab === 'discovery' && (

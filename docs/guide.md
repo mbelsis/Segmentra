@@ -328,13 +328,60 @@ From then on a deployment of the second set puts both on the hosts as one rulese
 - **One version per deployment.** The baseline version is fixed when the deployment is created and shown on its page; retries and resumes use the same one. An expiry REVERT puts back the previous deployment's rules with the baseline version it had.
 - **Limits.** One level only (a baseline cannot build on another set). The link is not part of policy-as-code documents or the configuration backup yet: set it again after an import. Kubernetes manifests, the IoT coverage view, the excessive-rules audit and recommendation de-duplication look at each set's own rules only.
 
+### Project blueprints: one list of who may talk to whom, for every project
+
+**Policies → Project Blueprints** is the simple way to use project groups. Instead of creating tags, auto-tagging rules and one policy set per role by hand, you write one list and Segmentra creates them.
+
+A blueprint always means **inside the same project**. With the line "worker-1 to pgsql01, tcp 5432", the `pgsql01` of each project accepts only the `worker-1` of its own project.
+
+**1. Who may talk to whom.** One line per allowed communication:
+
+| From | To | Protocol | Ports |
+|---|---|---|---|
+| Server `worker-1` | Server `pgsql01` | TCP | 5432 |
+| Server `worker-1` | Server `worker-2` | TCP | 8080 |
+| Outside address `10.99.0.5` | Server `pgsql01` | TCP | 9100 |
+
+- A **server** is named by its hostname up to the first dot: `worker-1.customer.country.project1` is `worker-1`. The field suggests the names that exist in your inventory.
+- A name ending in `*` means any ending: `worker-*` covers `worker-1`, `worker-2` and so on. A server must match one name only, so `worker-*` and `worker-1` cannot be used in the same blueprint.
+- **Outside address** is for something fixed outside the projects, for example a monitoring server or a SOC collector.
+- Everything inbound that is not listed is blocked on the servers named in the list. Segmentra's own management SSH always stays open. A server that appears only in the From column gets a policy that allows nothing in.
+
+**2. Which projects.** Tick the project groups the blueprint applies to, or choose "All projects, including ones added later". Hosts without a project group are not covered by blueprints.
+
+**3. Policies.** After **Save**, click **Generate policies**. Segmentra creates, per server name, a tag `bp-<name>`, an auto-tagging rule that gives the tag to every server with that name, and a policy set `<blueprint>: <name>` with a draft version. Nothing is active yet. Then:
+
+- **Submit drafts for approval** submits every draft version.
+- **Approve waiting versions** (approver or admin) approves them through the normal approval. As everywhere, you cannot approve a version you created, edited or submitted yourself.
+- **Create deployments** creates one deployment per server name for the servers in the selected projects. They are only created: start each one on the Deployments page, where the readiness check and, if needed, the deployment approval apply as usual.
+
+**4. Check the projects.** The last card lists, per project, the names in the list that have no server there and the servers there that the list does not name. Look at it before deploying.
+
+**Changing the list.** Edit the lines, save, and click **Generate policies** again. Only the server names whose rules changed get a new draft version; it must be approved and deployed like the first one. Servers keep their current rules until then.
+
+**Adding a project.** Add its servers to the inventory with the usual names. They get their tags automatically. Tick the new project in the blueprint (not needed with "All projects") and click **Create deployments**. Because the servers joined after the versions were approved, these deployments need the usual deployment approval.
+
+**What to know**
+
+- The generated policy sets are ordinary policy sets, marked "Generated from a Project Blueprint". Do not edit their rules by hand: the next Generate adds a new draft with the blueprint's rules.
+- One server gets its rules from one policy set. If a server is covered by two blueprints, or by a blueprint and a hand-made policy set, the one deployed last replaces the other.
+- A line between two servers creates only the inbound rule on the destination. Segmentra does not restrict outbound traffic unless a policy contains a deny rule, so nothing is needed on the source.
+- Removing a name from the list does not delete its policy set or change any firewall. The screen lists such policy sets under "No longer in the list".
+- Deleting a blueprint deletes only the list. The policy sets, tags and auto-tagging rules it generated stay.
+- A version that is high-risk by the normal rules (for example a line without ports) makes its deployment need approval, as for any policy.
+- Blueprints are not included in the configuration backup or in policy as code. The policy sets they generated are.
+
 ### Project groups: one policy for many projects with the same layout
 
 Use this when you run several copies of one layout (one per customer, country or project) whose servers have look-alike names but different addresses: `worker-1.customer.country.project1`, `worker-2.customer.country.project1`, `pgsql01.customer.country.project1`, `barman.customer.country.project1`, and the same again for `customer.country2.project1` and `customer.country.project2`. The communication inside each copy is always the same, and copies must not reach each other.
 
 A rule that allows "from tag `worker`" normally means every host with that tag, in every project. With **Same project group only** ticked on the rule's tag source, each host gets only the workers of **its own project**. So the policy is written and approved once and serves every project.
 
-**How a host gets its group.** By default it is everything after the first dot of the hostname: `worker-1.customer.country.project1` and `pgsql01.customer.country.project1` are both in group `customer.country.project1`; `worker1.customer.country.project2` is in `customer.country.project2`. The Inventory shows each host's group under its name. An admin can change the pattern under **Admin → Project groups** (with a preview of the result for the current hostnames), and can set the group of a single host by hand in the host form when its name does not fit.
+**How a host gets its group.** By default it is everything after the first dot of the hostname: `worker-1.customer.country.project1` and `pgsql01.customer.country.project1` are both in group `customer.country.project1`; `worker1.customer.country.project2` is in `customer.country.project2`. The Inventory shows each host's group under its name. An admin can change the pattern under **Admin → Project groups** (with a preview of the result for the current hostnames).
+
+**Reviewing the groups before you deploy.** **Inventory → Project Groups** lists every group with the number of hosts and the roles (tags) found in it; click a group to see its hosts, their addresses, tags and whether the group came from the hostname or was set by hand. Hosts without a group are listed separately. A group with a single host is marked, because it is usually a misspelled name. **Show in Hosts list** opens the Hosts tab filtered to that group (the Hosts tab also has a **Filter by Project Group** box). Groups are not stored anywhere: the list is read from the hostnames each time, so it always shows exactly what a deployment will use.
+
+**A host whose name does not show its project.** In the host form, an admin picks the group in the **Project group** dropdown: *Automatic* (read it from the hostname, the normal choice), one of the existing groups, or *Add a new group...* to type a name. Picking from the list avoids spelling differences. Group names are stored in lower case, so `Project1` and `project1` are the same group; `project1` and `projekt1` are two different groups, which the Project Groups tab makes visible.
 
 **Setting it up**
 
@@ -348,7 +395,8 @@ A rule that allows "from tag `worker`" normally means every host with that tag, 
    | `barman` (tag `barman`) | ALLOW tcp/xxx from tag `pgsql`, same project group only |
 
 3. Traffic from fixed places outside the project (monitoring, the SOC) goes in a baseline policy set that these sets **build on** (see Layering above), with ordinary CIDR sources.
-4. Submit, get each version approved, deploy.
+4. Check **Inventory → Project Groups**: every project should show the hosts and roles you expect.
+5. Submit, get each version approved, deploy.
 
 **Day to day**
 

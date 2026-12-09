@@ -58,6 +58,7 @@ export function AppShell() {
         {sectionLabel('Policies')}
         <NavLink to="/policies">Policy Sets{rejectedCount > 0 && <span className="nav-badge nav-badge-warn" title="Rejected policy versions of yours that still need a fix">{rejectedCount}</span>}</NavLink>
         <NavLink to="/policy-templates">Templates</NavLink>
+        <NavLink to="/project-blueprints">Project Blueprints</NavLink>
         {isApprover && <NavLink to="/approvals">Approvals{pendingCount > 0 && <span className="nav-badge" title="Versions waiting for review">{pendingCount}</span>}</NavLink>}
         {isViewer && <NavLink to="/deployments">Deployments</NavLink>}
 

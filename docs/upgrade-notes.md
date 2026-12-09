@@ -2,6 +2,12 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Release with migration 064 (project blueprints)
+
+- Migration 064 adds three tables (`project_blueprints`, `project_blueprint_lines`, `project_blueprint_groups`) and two columns on `policy_sets` (`blueprint_id`, `blueprint_role`). Nothing existing changes; no compiled ruleset changes.
+- New: Policies → Project Blueprints, Inventory → Project Groups, a project group filter on the Hosts list, and a group dropdown in the host form (see the user guide).
+- A blueprint creates tags named `bp-<server name>` and auto-tagging rules named "Blueprint: servers named ...". If you already have tags starting with `bp-`, a blueprint reuses a tag with exactly the same name.
+
 ## Release with migration 063 (project groups)
 
 **Migration.** `063_host_groups` adds `policy_rules.source_same_group` and the same column on template rules (both `false` for every existing rule), `hosts.group_override`, the setting `host_group_pattern` and the SQL function `segmentra_host_group`. Nothing existing changes: no rule uses the option until someone ticks it, so compiled rules, approval hashes and drift baselines stay as they were.

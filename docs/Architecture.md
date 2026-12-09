@@ -1257,6 +1257,19 @@ For fleets made of many copies of one layout (`worker-1.customer.country.project
 - **Admin:** `GET`/`PUT /admin/host-group-setting` and `POST /admin/host-group-setting/preview` (`{ pattern }`; `400 invalid_pattern` unless it is a valid PostgreSQL regular expression with a capture group; audit `HOST_GROUP_PATTERN_UPDATE`). Host list and detail return `project_group`.
 - **Not group-aware:** FORWARD destinations, VLAN and HOST sources, IoT coverage, the excessive-rules audit, recommendations.
 
+- **Review:** `GET /hosts/project-groups/overview` returns every group with its hosts and tag counts and the hosts without a group, computed live with the same SQL function (there is no groups table); `GET /hosts?group=` / `?nogroup=true` filter the host list. UI: Inventory → Project Groups.
+
+### Project Blueprints
+
+A blueprint is a convenience layer over project groups; the compiler and the deployment path do not know about it. `services/project-blueprints.ts`, `routes/project-blueprints.ts`, migration 064.
+
+- **Data:** `project_blueprints` (name, `all_groups`, `generated_at`, `generated_hash`), `project_blueprint_lines` (position, from/to as `NAME` or `CIDR`, protocol, ports, comment), `project_blueprint_groups` (the selected project groups), and `policy_sets.blueprint_id` / `blueprint_role` marking the policy sets a blueprint generated.
+- **Server name:** the hostname up to the first dot, lower case; a trailing `*` matches any ending. `lineProblems` refuses a blueprint in which one name covers another, because a host takes its rules from one policy set.
+- **Generate** (`POST /project-blueprints/:id/generate`, operator/admin, one transaction): per name a tag `bp-<name>` and a tag rule on the hostname; per name a policy-as-code document (inbound ALLOW on the destination; a server-name source is a TAG source with `sameProjectGroup: true`; outside addresses are CIDR; server → outside address is an OUT ALLOW) applied with `applyPolicy`, which creates the policy set or a DRAFT version and is idempotent. Tag rules are evaluated right after the commit. Non-admins pass the credential-scope guard.
+- **Approval and deployment:** unchanged. The page calls `submit-approval`, `approve` and `POST /deployments` once per generated policy set; separation of duties, high-risk approval, scope approval for hosts that joined after approval, and the readiness check all apply.
+- **Overview** (`GET /project-blueprints/:id`): per name the policy set, its draft / pending / deployable versions and the hosts in the selected groups (with whether the tag is already assigned); per project the names without a server and the servers the list does not name.
+- **Not covered:** hosts without a project group; backup and policy as code (the generated policy sets are covered, the list is not); layering is set on the generated policy sets by hand.
+
 ### Safety Guardrails
 
 Segmentra includes pre-deployment safety checks to prevent administrators from locking themselves out.

@@ -1,0 +1,395 @@
+/**
+ * Project blueprints (migration 064): one list of allowed communications between servers of the same project,
+ * written by server name, applied to the project groups the user selects.
+ *
+ * A blueprint adds no enforcement logic. "Generate" turns the list into things Segmentra already has:
+ *   - per server name: a tag `bp-<name>` and an auto-tagging rule (hostname starts with `<name>.`);
+ *   - per server name: a policy set scoped to that tag, created or given a new DRAFT version through the
+ *     policy-as-code import (`applyPolicy`), so it is idempotent and never approves anything;
+ *   - a line "A -> B" becomes, on B's policy set, ALLOW from tag `bp-A` with "same project group only"
+ *     (services/host-groups.ts), so each B only admits the A of its own project.
+ * Approval and deployment stay the ordinary ones; the UI only loops over the generated versions.
+ *
+ * A "server name" is the hostname up to the first dot, lower case. A trailing `*` matches any ending
+ * (`worker-*` = worker-1, worker-2, ...).
+ */
+import crypto from 'node:crypto';
+import type { PoolClient } from 'pg';
+
+import { pool } from '../db/pool.js';
+import { hostGroupSql } from './host-groups.js';
+import { isValidCidr, isValidPortSpec } from './ip-utils.js';
+import { applyPolicy, ImportError, normalizeDocument, POLICY_API_VERSION, type ApplyResult } from './policy-as-code.js';
+import { credentialScopedIds } from './ssh-credentials.js';
+import { CREDENTIAL_SCOPE_CHANGE_FORBIDDEN } from './ssh-credentials.js';
+import { ruleTagScopeGuard, validateRegexPattern } from './tag-rule-engine.js';
+
+type Queryable = { query: (sql: string, params?: any[]) => Promise<{ rows: any[] }> };
+
+export const BLUEPRINT_TAG_PREFIX = 'bp-';
+export const MAX_BLUEPRINT_LINES = 200;
+export const MAX_BLUEPRINT_NAMES = 60;
+/** A server name: a hostname label in lower case, optionally ending in * (any ending). */
+export const SERVER_NAME_REGEX = /^[a-z0-9][a-z0-9_-]{0,62}\*?$/;
+
+export type EndpointType = 'NAME' | 'CIDR';
+export type BlueprintLine = {
+  fromType: EndpointType; fromValue: string;
+  toType: EndpointType; toValue: string;
+  protocol: 'tcp' | 'udp' | 'icmp' | 'any';
+  ports: string | null;
+  comment: string | null;
+};
+
+export class BlueprintError extends Error {
+  constructor(public status: number, public code: string, message: string, public details?: unknown) {
+    super(message);
+  }
+}
+
+/** The part of a hostname a blueprint line names: everything before the first dot, lower case. */
+export function serverNameOf(hostname: string): string {
+  return String(hostname ?? '').trim().toLowerCase().split('.')[0];
+}
+
+/** Does a blueprint name (exact, or a prefix ending in *) cover this server name? */
+export function nameCovers(blueprintName: string, serverName: string): boolean {
+  return blueprintName.endsWith('*') ? serverName.startsWith(blueprintName.slice(0, -1)) : serverName === blueprintName;
+}
+
+/** The auto-tagging pattern for a blueprint name, matched against the whole hostname (case-insensitively). */
+export function hostnamePatternFor(blueprintName: string): string {
+  // Names are limited to [a-z0-9_-], none of which is special in a regular expression outside a character class.
+  return blueprintName.endsWith('*') ? `^${blueprintName.slice(0, -1)}[^.]*(\\.|$)` : `^${blueprintName}(\\.|$)`;
+}
+
+export function tagNameFor(blueprintName: string): string {
+  return `${BLUEPRINT_TAG_PREFIX}${blueprintName}`;
+}
+
+/** Server names used by the lines, in order of first appearance. */
+export function namesOf(lines: BlueprintLine[]): string[] {
+  const seen = new Set<string>();
+  for (const l of lines) {
+    if (l.fromType === 'NAME') seen.add(l.fromValue);
+    if (l.toType === 'NAME') seen.add(l.toValue);
+  }
+  return [...seen];
+}
+
+/** Lower-cases names, trims, turns empty ports/comments into null. Does not validate. */
+export function normalizeLines(lines: Array<Partial<BlueprintLine>>): BlueprintLine[] {
+  const end = (type: unknown, value: unknown) => (type === 'NAME' ? String(value ?? '').trim().toLowerCase() : String(value ?? '').trim());
+  return lines.map((l) => ({
+    fromType: l.fromType as EndpointType, fromValue: end(l.fromType, l.fromValue),
+    toType: l.toType as EndpointType, toValue: end(l.toType, l.toValue),
+    protocol: l.protocol as BlueprintLine['protocol'],
+    ports: l.ports == null || String(l.ports).trim() === '' ? null : String(l.ports).replace(/\s+/g, ''),
+    comment: l.comment == null || String(l.comment).trim() === '' ? null : String(l.comment).trim()
+  }));
+}
+
+/** Problems that make a list unusable, with the line number (1-based) they are on. */
+export function lineProblems(lines: BlueprintLine[]): Array<{ line: number | null; message: string }> {
+  const problems: Array<{ line: number | null; message: string }> = [];
+  if (lines.length > MAX_BLUEPRINT_LINES) problems.push({ line: null, message: `At most ${MAX_BLUEPRINT_LINES} lines` });
+  const seen = new Set<string>();
+  lines.forEach((l, i) => {
+    const n = i + 1;
+    const endpoint = (side: 'From' | 'To', type: EndpointType, value: string) => {
+      if (type === 'NAME') {
+        if (!SERVER_NAME_REGEX.test(value)) {
+          problems.push({ line: n, message: `${side}: "${value}" is not a server name. Use the hostname up to the first dot (letters, digits, - and _), optionally ending in * for "any ending".` });
+        } else if (validateRegexPattern(hostnamePatternFor(value))) {
+          problems.push({ line: n, message: `${side}: "${value}" cannot be used as a server name` });
+        }
+      } else if (!isValidCidr(value) || value.includes('%')) {
+        problems.push({ line: n, message: `${side}: "${value}" is not an IP address or network (for example 10.1.2.3 or 10.1.0.0/24)` });
+      }
+    };
+    endpoint('From', l.fromType, l.fromValue);
+    endpoint('To', l.toType, l.toValue);
+    if (l.fromType === 'CIDR' && l.toType === 'CIDR') problems.push({ line: n, message: 'At least one side must be a server of the project' });
+    if (l.protocol === 'icmp' || l.protocol === 'any') {
+      if (l.ports) problems.push({ line: n, message: `Ports are not used with protocol ${l.protocol}` });
+    } else if (l.ports && !isValidPortSpec(l.ports)) {
+      problems.push({ line: n, message: `"${l.ports}" is not a port list (for example 5432 or 80,443 or 8000-8100)` });
+    }
+    const key = [l.fromType, l.fromValue, l.toType, l.toValue, l.protocol, l.ports ?? ''].join('|');
+    if (seen.has(key)) problems.push({ line: n, message: 'This line is repeated' });
+    seen.add(key);
+  });
+  // One host must fall under one name only: its rules come from one policy set, and a second one would replace them.
+  const names = namesOf(lines);
+  if (names.length > MAX_BLUEPRINT_NAMES) problems.push({ line: null, message: `At most ${MAX_BLUEPRINT_NAMES} different server names` });
+  for (const a of names) {
+    for (const b of names) {
+      if (a !== b && a.endsWith('*') && nameCovers(a, b.endsWith('*') ? b.slice(0, -1) : b)) {
+        problems.push({ line: null, message: `"${a}" also covers "${b}": a server must match one name only. Use one of them, or make the names distinct.` });
+      }
+    }
+  }
+  return problems;
+}
+
+/** Fingerprint of a list: changes when a generate would produce different policies. */
+export function linesHash(lines: BlueprintLine[]): string {
+  return crypto.createHash('sha256').update(JSON.stringify(lines.map((l) => [l.fromType, l.fromValue, l.toType, l.toValue, l.protocol, l.ports, l.comment]))).digest('hex');
+}
+
+/** The policy document (policy-as-code shape) for one server name. */
+export function policyDocumentFor(blueprintName: string, policySetName: string, serverName: string, lines: BlueprintLine[]) {
+  const rules: any[] = [];
+  const push = (rule: any) => rules.push({ order: (rules.length + 1) * 10, ...rule });
+  for (const l of lines) {
+    const base = { action: 'ALLOW', protocol: l.protocol, ...(l.ports ? { ports: l.ports } : {}), log: 'NONE' };
+    if (l.toType === 'NAME' && l.toValue === serverName) {
+      // Inbound on the destination; a server-name source is narrowed to the destination's own project.
+      push(l.fromType === 'NAME'
+        ? { ...base, direction: 'IN', source: { type: 'TAG', name: tagNameFor(l.fromValue) }, sameProjectGroup: true, comment: l.comment ?? `${l.fromValue} to ${l.toValue}` }
+        : { ...base, direction: 'IN', source: { type: 'CIDR', value: l.fromValue }, comment: l.comment ?? `${l.fromValue} to ${l.toValue}` });
+    }
+    if (l.fromType === 'NAME' && l.fromValue === serverName && l.toType === 'CIDR') {
+      // Outbound to a fixed outside address. For OUT rules the rule's "source" field is the remote end.
+      push({ ...base, direction: 'OUT', source: { type: 'CIDR', value: l.toValue }, comment: l.comment ?? `${l.fromValue} to ${l.toValue}` });
+    }
+  }
+  return {
+    apiVersion: POLICY_API_VERSION,
+    kind: 'PolicySet',
+    metadata: { name: policySetName, description: `Generated from project blueprint "${blueprintName}" for servers named ${serverName}. Edit the blueprint, not this policy set.` },
+    spec: { scope: { type: 'TAG', tag: tagNameFor(serverName) }, interfaceScope: { type: 'ALL_INTERFACES' }, changeSummary: `Project blueprint "${blueprintName}"`, rules }
+  };
+}
+
+export async function loadBlueprint(db: Queryable, id: string): Promise<{ blueprint: any; lines: BlueprintLine[]; groups: string[] } | null> {
+  const bp = (await db.query(`SELECT * FROM project_blueprints WHERE id::text = $1`, [id])).rows[0];
+  if (!bp) return null;
+  const lines = (await db.query(
+    `SELECT from_type, from_value, to_type, to_value, protocol, ports, comment FROM project_blueprint_lines WHERE blueprint_id = $1 ORDER BY position, id`, [bp.id]
+  )).rows.map((r) => ({ fromType: r.from_type, fromValue: r.from_value, toType: r.to_type, toValue: r.to_value, protocol: r.protocol, ports: r.ports, comment: r.comment }));
+  const groups = (await db.query(`SELECT group_name FROM project_blueprint_groups WHERE blueprint_id = $1 ORDER BY group_name`, [bp.id])).rows.map((r) => r.group_name);
+  return { blueprint: bp, lines, groups };
+}
+
+export async function replaceLines(db: Queryable, blueprintId: string, lines: BlueprintLine[]): Promise<void> {
+  await db.query(`DELETE FROM project_blueprint_lines WHERE blueprint_id = $1`, [blueprintId]);
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    await db.query(
+      `INSERT INTO project_blueprint_lines (blueprint_id, position, from_type, from_value, to_type, to_value, protocol, ports, comment)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [blueprintId, i, l.fromType, l.fromValue, l.toType, l.toValue, l.protocol, l.ports, l.comment]
+    );
+  }
+}
+
+export async function replaceGroups(db: Queryable, blueprintId: string, groups: string[]): Promise<void> {
+  await db.query(`DELETE FROM project_blueprint_groups WHERE blueprint_id = $1`, [blueprintId]);
+  for (const g of [...new Set(groups.map((x) => x.trim().toLowerCase()).filter(Boolean))]) {
+    await db.query(`INSERT INTO project_blueprint_groups (blueprint_id, group_name) VALUES ($1, $2)`, [blueprintId, g]);
+  }
+}
+
+export type GenerateResult = {
+  tagsCreated: string[];
+  tagRulesCreated: string[];
+  policies: Array<{ serverName: string; policySetId: string | null; policySetName: string; action: ApplyResult['action']; versionNumber: number | null; versionStatus: string | null; rules: number; warnings: string[] }>;
+  /** Policy sets this blueprint generated earlier for names that are no longer in the list. Left as they are. */
+  noLongerInList: Array<{ serverName: string; policySetId: string; policySetName: string }>;
+};
+
+/**
+ * Turns the list into tags, auto-tagging rules and policy sets, inside the caller's transaction. Idempotent: a second
+ * run with an unchanged list creates nothing. Never approves, never deploys. The caller re-evaluates the tag rules
+ * after COMMIT (services/tag-rule-engine.ts `evaluateAllRules`) so the hosts get their tags at once.
+ */
+export async function generateFromBlueprint(client: PoolClient, blueprintId: string, opts: { userId: string | null; username: string; isAdmin: boolean }): Promise<GenerateResult> {
+  // Non-admins: the guard's advisory lock goes first, before any row lock (see acquireRuleGuardLock).
+  const ruleGuard = opts.isAdmin ? null : await ruleTagScopeGuard(client);
+  const loaded = await loadBlueprint(client, blueprintId);
+  if (!loaded) throw new BlueprintError(404, 'not_found', 'Blueprint not found');
+  await client.query(`SELECT 1 FROM project_blueprints WHERE id = $1 FOR UPDATE`, [loaded.blueprint.id]);
+  const { blueprint, lines } = loaded;
+  if (lines.length === 0) throw new BlueprintError(400, 'empty_blueprint', 'The blueprint has no lines yet');
+  const problems = lineProblems(lines);
+  if (problems.length) throw new BlueprintError(400, 'invalid_lines', 'The list has problems', problems);
+
+  const names = namesOf(lines);
+  const result: GenerateResult = { tagsCreated: [], tagRulesCreated: [], policies: [], noLongerInList: [] };
+
+  // 1. Tags and auto-tagging rules, one per server name.
+  const tagIds = new Map<string, string>();
+  for (const name of names) {
+    const tagName = tagNameFor(name);
+    let tag = (await client.query(`SELECT id FROM tags WHERE lower(name) = lower($1)`, [tagName])).rows[0];
+    if (!tag) {
+      tag = (await client.query(
+        `INSERT INTO tags (name, description) VALUES ($1, $2) RETURNING id`,
+        [tagName, `Servers named ${name} (the hostname up to the first dot). Managed by Project Blueprints.`]
+      )).rows[0];
+      result.tagsCreated.push(tagName);
+    }
+    tagIds.set(name, tag.id);
+    const pattern = hostnamePatternFor(name);
+    const criteria = { logic: 'AND', conditions: [{ field: 'hostname', operator: 'matches', value: pattern }] };
+    const rule = (await client.query(`SELECT id FROM tag_rules WHERE tag_id = $1 AND criteria = $2::jsonb LIMIT 1`, [tag.id, JSON.stringify(criteria)])).rows[0];
+    if (!rule) {
+      const ruleName = `Blueprint: servers named ${name}`;
+      await client.query(
+        `INSERT INTO tag_rules (name, description, tag_id, enabled, priority, criteria, created_by) VALUES ($1, $2, $3, true, 0, $4, $5)`,
+        [ruleName, `Gives tag ${tagName} to every server whose hostname starts with "${name.replace(/\*$/, '')}". Created by Project Blueprints.`, tag.id, JSON.stringify(criteria), opts.userId]
+      );
+      result.tagRulesCreated.push(ruleName);
+    }
+  }
+  // A tag that chooses an SSH credential is an admin matter, as everywhere else.
+  if (!opts.isAdmin) {
+    if ((await credentialScopedIds('TAG', [...tagIds.values()], client)).size > 0) throw new BlueprintError(403, CREDENTIAL_SCOPE_CHANGE_FORBIDDEN.error, CREDENTIAL_SCOPE_CHANGE_FORBIDDEN.message);
+    const blocked = ruleGuard ? await ruleGuard() : null;
+    if (blocked) throw new BlueprintError(403, blocked.error, blocked.message);
+  }
+
+  // 2. One policy set per server name.
+  for (const name of names) {
+    const own = (await client.query(`SELECT id, name FROM policy_sets WHERE blueprint_id = $1 AND blueprint_role = $2`, [blueprint.id, name])).rows[0];
+    const policySetName = own?.name ?? `${blueprint.name}: ${name}`;
+    if (!own) {
+      const clash = (await client.query(`SELECT name FROM policy_sets WHERE lower(name) = lower($1)`, [policySetName])).rows[0];
+      if (clash) {
+        throw new BlueprintError(409, 'policy_set_name_taken', `A policy set named "${clash.name}" already exists and does not belong to this blueprint. Rename it or the blueprint.`);
+      }
+    }
+    const doc = policyDocumentFor(blueprint.name, policySetName, name, lines);
+    const { policy, problems: docProblems } = await normalizeDocument(doc, client);
+    if (!policy) throw new BlueprintError(400, 'invalid_lines', `The lines for "${name}" cannot be turned into rules`, docProblems);
+    let applied: ApplyResult;
+    try {
+      applied = await applyPolicy(client, policy, { userId: opts.userId, updateScope: false, source: `project blueprint "${blueprint.name}" (${opts.username})` });
+    } catch (e) {
+      if (e instanceof ImportError) throw new BlueprintError(e.status, e.code, e.message);
+      throw e;
+    }
+    if (applied.policySetId && !own) {
+      await client.query(`UPDATE policy_sets SET blueprint_id = $2, blueprint_role = $3 WHERE id = $1`, [applied.policySetId, blueprint.id, name]);
+    }
+    result.policies.push({
+      serverName: name, policySetId: applied.policySetId, policySetName, action: applied.action,
+      versionNumber: applied.versionNumber, versionStatus: applied.versionStatus, rules: policy.rules.length, warnings: applied.warnings
+    });
+  }
+
+  result.noLongerInList = (await client.query(
+    `SELECT id, name, blueprint_role FROM policy_sets WHERE blueprint_id = $1 AND NOT (blueprint_role = ANY($2::text[])) ORDER BY name`, [blueprint.id, names]
+  )).rows.map((r) => ({ serverName: r.blueprint_role, policySetId: r.id, policySetName: r.name }));
+
+  await client.query(`UPDATE project_blueprints SET generated_at = now(), generated_hash = $2 WHERE id = $1`, [blueprint.id, linesHash(lines)]);
+  await client.query(
+    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata) VALUES ($1, 'PROJECT_BLUEPRINT_GENERATE', 'project_blueprint', $2, $3)`,
+    [opts.userId, blueprint.id, JSON.stringify({
+      name: blueprint.name, tagsCreated: result.tagsCreated, tagRulesCreated: result.tagRulesCreated.length,
+      policies: result.policies.map((p) => ({ serverName: p.serverName, action: p.action, version: p.versionNumber }))
+    })]
+  );
+  return result;
+}
+
+/**
+ * Everything the blueprint screen shows: the list, the selected projects, and per server name the generated policy
+ * set with its versions and the hosts it covers in the selected projects. Read-only.
+ */
+export async function blueprintOverview(db: Queryable, id: string) {
+  const loaded = await loadBlueprint(db, id);
+  if (!loaded) return null;
+  const { blueprint, lines, groups } = loaded;
+  const names = namesOf(lines);
+
+  const hosts = (await db.query(
+    `SELECT h.id, h.hostname, host(h.mgmt_ip) AS mgmt_ip, h.enabled, ${hostGroupSql('h')} AS project_group,
+            COALESCE(array_agg(t.name) FILTER (WHERE t.id IS NOT NULL), '{}') AS tags
+       FROM hosts h
+       LEFT JOIN host_tags ht ON ht.host_id = h.id
+       LEFT JOIN tags t ON t.id = ht.tag_id
+      GROUP BY h.id
+      ORDER BY h.hostname`
+  )).rows;
+  const allGroups = new Map<string, number>();
+  for (const h of hosts) if (h.project_group) allGroups.set(h.project_group, (allGroups.get(h.project_group) ?? 0) + 1);
+  const selected = blueprint.all_groups ? [...allGroups.keys()].sort() : groups;
+  const selectedSet = new Set(selected);
+
+  const nameOfHost = (hostname: string) => {
+    const sn = serverNameOf(hostname);
+    return names.find((n) => nameCovers(n, sn)) ?? null;
+  };
+
+  const sets = (await db.query(
+    `SELECT ps.id, ps.name, ps.blueprint_role,
+            (SELECT json_agg(json_build_object('id', v.id, 'number', v.version_number, 'status', v.status, 'submittedAt', v.submitted_at,
+                                               'rules', (SELECT count(*) FROM policy_rules r WHERE r.policy_version_id = v.id)) ORDER BY v.version_number DESC)
+               FROM policy_versions v WHERE v.policy_set_id = ps.id) AS versions
+       FROM policy_sets ps WHERE ps.blueprint_id = $1 ORDER BY ps.name`, [blueprint.id]
+  )).rows;
+  const setByName = new Map<string, any>(sets.map((s) => [s.blueprint_role, s]));
+
+  const serverNames = names.map((name) => {
+    const set = setByName.get(name);
+    const versions: any[] = set?.versions ?? [];
+    const pick = (...statuses: string[]) => versions.find((v) => statuses.includes(v.status)) ?? null;
+    const covered = hosts.filter((h) => h.project_group && selectedSet.has(h.project_group) && nameOfHost(h.hostname) === name);
+    return {
+      name,
+      tag: tagNameFor(name),
+      policySet: set ? { id: set.id, name: set.name } : null,
+      latest: versions[0] ?? null,
+      draft: pick('DRAFT'),
+      pending: pick('PENDING_APPROVAL'),
+      // the version a deployment would use: the newest approved or deployed one
+      deployable: pick('APPROVED', 'DEPLOYED'),
+      inbound: lines.filter((l) => l.toType === 'NAME' && l.toValue === name).length,
+      hosts: covered.map((h) => ({
+        id: h.id, hostname: h.hostname, mgmtIp: h.mgmt_ip, enabled: h.enabled, group: h.project_group,
+        // false until the auto-tagging rule has run for this host (a few minutes at most, or disabled hosts)
+        tagged: (h.tags as string[]).includes(tagNameFor(name))
+      }))
+    };
+  });
+
+  const projects = selected.map((group) => {
+    const inGroup = hosts.filter((h) => h.project_group === group);
+    return {
+      group,
+      hostCount: inGroup.length,
+      missingNames: names.filter((n) => !inGroup.some((h) => nameOfHost(h.hostname) === n)),
+      notCovered: inGroup.filter((h) => !nameOfHost(h.hostname)).map((h) => h.hostname)
+    };
+  });
+
+  return {
+    blueprint: {
+      id: blueprint.id, name: blueprint.name, description: blueprint.description, allGroups: blueprint.all_groups,
+      createdAt: blueprint.created_at, updatedAt: blueprint.updated_at, generatedAt: blueprint.generated_at,
+      // the list was edited after the policies were generated from it
+      generatedCurrent: !!blueprint.generated_hash && blueprint.generated_hash === linesHash(lines)
+    },
+    lines,
+    groups,
+    availableGroups: [...allGroups.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, hostCount]) => ({ name, hostCount })),
+    // server names that exist in the inventory, to pick from
+    knownServerNames: [...new Set(hosts.map((h) => serverNameOf(h.hostname)))].sort(),
+    serverNames,
+    projects,
+    noLongerInList: sets.filter((s) => !names.includes(s.blueprint_role)).map((s) => ({ serverName: s.blueprint_role, policySetId: s.id, policySetName: s.name })),
+    hostsWithoutGroup: hosts.filter((h) => !h.project_group && nameOfHost(h.hostname)).map((h) => h.hostname)
+  };
+}
+
+export async function listBlueprints(db: Queryable = pool) {
+  return (await db.query(
+    `SELECT b.id, b.name, b.description, b.all_groups AS "allGroups", b.updated_at AS "updatedAt", b.generated_at AS "generatedAt",
+            (SELECT count(*)::int FROM project_blueprint_lines l WHERE l.blueprint_id = b.id) AS "lineCount",
+            (SELECT count(*)::int FROM project_blueprint_groups g WHERE g.blueprint_id = b.id) AS "groupCount",
+            (SELECT count(*)::int FROM policy_sets ps WHERE ps.blueprint_id = b.id) AS "policySetCount"
+       FROM project_blueprints b ORDER BY lower(b.name)`
+  )).rows;
+}
