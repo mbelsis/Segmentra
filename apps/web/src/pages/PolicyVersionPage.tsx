@@ -451,7 +451,7 @@ export function PolicyVersionPage() {
               </div>
               <div className="form-group">
                 <label>Source Type</label>
-                <select value={formSourceType} onChange={(e) => setFormSourceType(e.target.value as any)}>
+                <select value={formSourceType} onChange={(e) => { if (e.target.value !== formSourceType) { setFormSourceValue(''); setFormSourceSameGroup(false); } setFormSourceType(e.target.value as any); }}>
                   <option value="CIDR">CIDR</option>
                   <option value="TAG">TAG</option>
                   <option value="VLAN">VLAN</option>

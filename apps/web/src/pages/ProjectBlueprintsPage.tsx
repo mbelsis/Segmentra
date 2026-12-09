@@ -1,0 +1,456 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { api, ApiError, errorMessage, type BlueprintLine, type BlueprintOverview } from '../lib/api';
+import { useAuth, hasRole } from '../lib/auth-context';
+
+/**
+ * Project Blueprints: one list of "who may talk to whom" between the servers of a project, written by server name,
+ * applied to the projects the user ticks. Generating turns the list into ordinary tags, auto-tagging rules and
+ * policy sets; submitting, approving and deploying use the ordinary endpoints, looped over the generated versions.
+ */
+
+type Line = BlueprintLine & { key: number };
+let nextKey = 1;
+const emptyLine = (): Line => ({ key: nextKey++, fromType: 'NAME', fromValue: '', toType: 'NAME', toValue: '', protocol: 'tcp', ports: '', comment: '' });
+const toLines = (lines: BlueprintLine[]): Line[] => lines.map((l) => ({ ...l, ports: l.ports ?? '', comment: l.comment ?? '', key: nextKey++ }));
+const lineText = (l: BlueprintLine) => JSON.stringify([l.fromType, l.fromValue.trim().toLowerCase(), l.toType, l.toValue.trim().toLowerCase(), l.protocol, (l.ports ?? '').replace(/\s+/g, ''), (l.comment ?? '').trim()]);
+
+function lineProblemsText(e: unknown): string {
+  const details = e instanceof ApiError ? e.body?.details : null;
+  if (e instanceof ApiError && e.body?.error === 'invalid_lines' && Array.isArray(details)) {
+    return details.map((d: any) => (d.line ? `Line ${d.line}: ${d.message}` : d.message)).join(' | ');
+  }
+  return errorMessage(e);
+}
+
+export function ProjectBlueprintsPage() {
+  const { roles } = useAuth();
+  const canEdit = hasRole(roles, 'operator', 'admin');
+  const canApprove = hasRole(roles, 'approver', 'admin');
+
+  // The open blueprint is kept in the address (?id=), so a reload or a shared link opens the same one.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [list, setList] = useState<any[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [data, setData] = useState<BlueprintOverview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [results, setResults] = useState<string[]>([]);
+
+  // Form
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [lines, setLines] = useState<Line[]>([emptyLine()]);
+  const [allGroups, setAllGroups] = useState(false);
+  const [groups, setGroups] = useState<Set<string>>(new Set());
+  const [availableGroups, setAvailableGroups] = useState<Array<{ name: string; hostCount: number }>>([]);
+  const [knownNames, setKnownNames] = useState<string[]>([]);
+
+  async function loadList() {
+    try { setList((await api.projectBlueprints.list()).blueprints); } catch (e) { setError(errorMessage(e)); }
+  }
+
+  function fill(o: BlueprintOverview) {
+    setData(o);
+    setName(o.blueprint.name);
+    setDescription(o.blueprint.description ?? '');
+    setLines(o.lines.length ? toLines(o.lines) : [emptyLine()]);
+    setAllGroups(o.blueprint.allGroups);
+    setGroups(new Set(o.groups));
+    setAvailableGroups(o.availableGroups);
+    setKnownNames(o.knownServerNames);
+  }
+
+  async function open(id: string) {
+    setError(null); setNotice(null); setResults([]); setCreating(false); setSelectedId(id);
+    setSearchParams({ id }, { replace: true });
+    try { fill(await api.projectBlueprints.get(id)); } catch (e) { setError(errorMessage(e)); }
+  }
+
+  async function startNew() {
+    setError(null); setNotice(null); setResults([]);
+    setCreating(true); setSelectedId(null); setData(null);
+    setSearchParams({}, { replace: true });
+    setName(''); setDescription(''); setLines([emptyLine()]); setAllGroups(false); setGroups(new Set());
+    try {
+      const g = await api.projectGroups();
+      setAvailableGroups(g.groups.map((x) => ({ name: x.name, hostCount: x.hostCount })));
+      setKnownNames([...new Set([...g.groups.flatMap((x) => x.hosts), ...g.ungrouped].map((h) => h.hostname.toLowerCase().split('.')[0]))].sort());
+    } catch (e) { setError(errorMessage(e)); }
+  }
+
+  useEffect(() => {
+    loadList();
+    const id = searchParams.get('id');
+    if (id) open(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const filledLines = useMemo(() => lines.filter((l) => l.fromValue.trim() || l.toValue.trim()), [lines]);
+  const dirty = useMemo(() => {
+    if (creating) return true;
+    if (!data) return false;
+    return name !== data.blueprint.name || description !== (data.blueprint.description ?? '') || allGroups !== data.blueprint.allGroups
+      || [...groups].sort().join('|') !== [...data.groups].sort().join('|')
+      || filledLines.map(lineText).join('\n') !== data.lines.map(lineText).join('\n');
+  }, [creating, data, name, description, allGroups, groups, filledLines]);
+
+  function setLine(key: number, patch: Partial<Line>) {
+    setLines((prev) => prev.map((l) => (l.key === key ? { ...l, ...patch } : l)));
+  }
+
+  async function save() {
+    setError(null); setNotice(null); setResults([]);
+    if (!name.trim()) { setError('Give the blueprint a name.'); return; }
+    const body = {
+      name: name.trim(),
+      description: description.trim() || null,
+      allGroups,
+      groups: [...groups],
+      lines: filledLines.map((l) => ({
+        fromType: l.fromType, fromValue: l.fromValue.trim(), toType: l.toType, toValue: l.toValue.trim(),
+        protocol: l.protocol, ports: (l.ports ?? '').trim() || null, comment: (l.comment ?? '').trim() || null
+      }))
+    };
+    setBusy(true);
+    try {
+      const o = creating ? await api.projectBlueprints.create(body) : await api.projectBlueprints.update(selectedId!, body);
+      fill(o); setCreating(false); setSelectedId(o.blueprint.id);
+      setSearchParams({ id: o.blueprint.id }, { replace: true });
+      setNotice(o.blueprint.generatedCurrent ? 'Saved.' : 'Saved. The policies do not contain these changes yet: click "Generate policies".');
+      await loadList();
+    } catch (e) { setError(lineProblemsText(e)); } finally { setBusy(false); }
+  }
+
+  async function generate() {
+    if (!selectedId) return;
+    setError(null); setNotice(null); setResults([]); setBusy(true);
+    try {
+      const r = await api.projectBlueprints.generate(selectedId);
+      fill(r.overview);
+      const made = r.policies.filter((p: any) => p.action === 'created' || p.action === 'new_version');
+      setNotice(made.length
+        ? `Generated ${made.length} draft version${made.length === 1 ? '' : 's'} (${made.map((p: any) => p.serverName).join(', ')}). Nothing is active until they are approved and deployed.`
+        : 'The policies already match the list. Nothing was changed.');
+      if (r.taggingError) setResults([`Tagging: ${r.taggingError}`]);
+      await loadList();
+    } catch (e) { setError(lineProblemsText(e)); } finally { setBusy(false); }
+  }
+
+  /** Runs one ordinary API call per item and reports each outcome; one failure does not stop the others. */
+  async function forEachPolicy<T>(items: T[], label: (t: T) => string, run: (t: T) => Promise<string>) {
+    setError(null); setNotice(null); setBusy(true);
+    const out: string[] = [];
+    for (const item of items) {
+      try { out.push(`${label(item)}: ${await run(item)}`); } catch (e) { out.push(`${label(item)}: FAILED - ${errorMessage(e)}`); }
+    }
+    setResults(out);
+    try { if (selectedId) fill(await api.projectBlueprints.get(selectedId)); } catch (e) { setError(errorMessage(e)); }
+    setBusy(false);
+  }
+
+  const drafts = data?.serverNames.filter((n) => n.draft) ?? [];
+  const pendings = data?.serverNames.filter((n) => n.pending) ?? [];
+  const deployables = data?.serverNames.filter((n) => n.deployable && n.hosts.some((h) => h.enabled)) ?? [];
+
+  async function remove() {
+    if (!selectedId || !data) return;
+    if (!confirm(`Delete the blueprint "${data.blueprint.name}"?\n\nOnly the list is deleted. The policy sets it generated, their tags and auto-tagging rules stay, and nothing changes on any firewall.`)) return;
+    try {
+      await api.projectBlueprints.remove(selectedId);
+      setSelectedId(null); setData(null); setNotice('Blueprint deleted. Its policy sets were kept.');
+      setSearchParams({}, { replace: true });
+      await loadList();
+    } catch (e) { setError(errorMessage(e)); }
+  }
+
+  const endpoint = (l: Line, side: 'from' | 'to') => {
+    const type = side === 'from' ? l.fromType : l.toType;
+    const value = side === 'from' ? l.fromValue : l.toValue;
+    const set = (patch: { type?: 'NAME' | 'CIDR'; value?: string }) =>
+      setLine(l.key, side === 'from'
+        ? { ...(patch.type ? { fromType: patch.type, fromValue: '' } : {}), ...(patch.value !== undefined ? { fromValue: patch.value } : {}) }
+        : { ...(patch.type ? { toType: patch.type, toValue: '' } : {}), ...(patch.value !== undefined ? { toValue: patch.value } : {}) });
+    return (
+      <div style={{ display: 'flex', gap: 4 }}>
+        <select value={type} disabled={!canEdit} onChange={(e) => set({ type: e.target.value as 'NAME' | 'CIDR' })} style={{ width: 175, flex: 'none' }} aria-label={`${side} type`}>
+          <option value="NAME">Server (by name)</option>
+          <option value="CIDR">Outside address</option>
+        </select>
+        <input
+          type="text" value={value} disabled={!canEdit} list={type === 'NAME' ? 'blueprint-server-names' : undefined}
+          placeholder={type === 'NAME' ? 'e.g. worker-1 or worker-*' : 'e.g. 10.50.0.10 or 10.50.0.0/24'}
+          onChange={(e) => set({ value: e.target.value })} aria-label={`${side} value`} style={{ flex: 1, minWidth: 0 }}
+        />
+      </div>
+    );
+  };
+
+  const versionText = (n: BlueprintOverview['serverNames'][number]) => {
+    if (!n.policySet) return <span style={{ color: '#a33' }}>not generated yet</span>;
+    const parts: string[] = [];
+    if (n.deployable) parts.push(`v${n.deployable.number} approved`);
+    if (n.pending) parts.push(`v${n.pending.number} waiting for approval`);
+    if (n.draft) parts.push(`v${n.draft.number} draft`);
+    return parts.length ? parts.join(', ') : `v${n.latest?.number} ${String(n.latest?.status ?? '').toLowerCase()}`;
+  };
+
+  return (
+    <div className="page">
+      <div className="page-header">
+        <h2>Project Blueprints</h2>
+      </div>
+      <p style={{ color: '#78644e', fontSize: '14px', maxWidth: 1000 }}>
+        A blueprint is one list of who may talk to whom between the servers of a project, written by server name
+        (the hostname up to the first dot). It always means <strong>inside the same project</strong>: with the line
+        "worker-1 to pgsql01", each project's pgsql01 accepts only its own project's worker-1. Tick the projects it
+        applies to, generate the policies, have them approved once, and deploy. Hosts without a project group are
+        not covered by blueprints.
+      </p>
+      {error && <div className="error-banner" style={{ marginBottom: 12 }}>{error}</div>}
+      {notice && <div style={{ background: '#eef5ea', padding: '8px 12px', borderRadius: 6, marginBottom: 12 }}>{notice}</div>}
+
+      <div style={{ display: 'grid', gridTemplateColumns: '280px 1fr', gap: 16, alignItems: 'start' }}>
+        <div className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <h3 style={{ margin: 0 }}>Blueprints</h3>
+            {canEdit && <button className="btn-primary" onClick={startNew}>+ New</button>}
+          </div>
+          {list.length === 0 && <p style={{ color: '#78644e', fontSize: '13px' }}>No blueprints yet.</p>}
+          {list.map((b) => (
+            <div key={b.id} onClick={() => open(b.id)} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter') open(b.id); }}
+              style={{ padding: '8px 10px', borderRadius: 6, cursor: 'pointer', marginBottom: 4, background: selectedId === b.id ? '#f0e8d6' : 'transparent', border: '1px solid #e6dcc8' }}>
+              <strong>{b.name}</strong>
+              <div style={{ fontSize: '12px', color: '#78644e' }}>
+                {b.lineCount} line{b.lineCount === 1 ? '' : 's'}, {b.allGroups ? 'all projects' : `${b.groupCount} project${b.groupCount === 1 ? '' : 's'}`}
+                {b.policySetCount ? `, ${b.policySetCount} policy sets` : ', not generated'}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {!creating && !data && <div className="card" style={{ color: '#78644e' }}>Choose a blueprint on the left{canEdit ? ', or create one with "+ New"' : ''}.</div>}
+
+        {(creating || data) && (
+          <div>
+            <datalist id="blueprint-server-names">{knownNames.map((n) => <option key={n} value={n} />)}</datalist>
+
+            <div className="card" style={{ marginBottom: 16 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: 12 }}>
+                <div className="form-group"><label>Name</label><input type="text" value={name} disabled={!canEdit} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="e.g. Standard project" /></div>
+                <div className="form-group"><label>Description (optional)</label><input type="text" value={description} disabled={!canEdit} onChange={(e) => setDescription(e.target.value)} maxLength={1000} /></div>
+              </div>
+            </div>
+
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3 style={{ marginTop: 0 }}>1. Who may talk to whom</h3>
+              <p style={{ fontSize: '13px', color: '#78644e', marginTop: 0 }}>
+                One line per allowed communication. Everything inbound that is not listed is blocked on the servers named here;
+                Segmentra's own management SSH always stays open. A name ending in * means any ending
+                (worker-* covers worker-1, worker-2, ...). Use "Outside address" for something fixed outside the projects, such as a monitoring server.
+              </p>
+              <table style={{ width: '100%' }}>
+                <thead>
+                  <tr>
+                    <th style={{ textAlign: 'left', width: 28 }}>#</th>
+                    <th style={{ textAlign: 'left' }}>From</th>
+                    <th style={{ textAlign: 'left' }}>To</th>
+                    <th style={{ textAlign: 'left', width: 90 }}>Protocol</th>
+                    <th style={{ textAlign: 'left', width: 130 }}>Ports</th>
+                    <th style={{ textAlign: 'left', width: 200 }}>Comment</th>
+                    <th style={{ width: 36 }}></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {lines.map((l, i) => (
+                    <tr key={l.key}>
+                      <td>{i + 1}</td>
+                      <td>{endpoint(l, 'from')}</td>
+                      <td>{endpoint(l, 'to')}</td>
+                      <td>
+                        <select value={l.protocol} disabled={!canEdit} onChange={(e) => setLine(l.key, { protocol: e.target.value as Line['protocol'], ...(e.target.value === 'icmp' || e.target.value === 'any' ? { ports: '' } : {}) })} aria-label="protocol">
+                          <option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="any">Any</option>
+                        </select>
+                      </td>
+                      <td><input type="text" value={l.ports ?? ''} disabled={!canEdit || l.protocol === 'icmp' || l.protocol === 'any'} placeholder={l.protocol === 'icmp' || l.protocol === 'any' ? '-' : '5432 or 80,443'} onChange={(e) => setLine(l.key, { ports: e.target.value })} aria-label="ports" /></td>
+                      <td><input type="text" value={l.comment ?? ''} disabled={!canEdit} maxLength={200} onChange={(e) => setLine(l.key, { comment: e.target.value })} aria-label="comment" /></td>
+                      <td>{canEdit && <button className="btn-secondary" title="Remove this line" onClick={() => setLines((prev) => (prev.length > 1 ? prev.filter((x) => x.key !== l.key) : [emptyLine()]))}>x</button>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {canEdit && <button className="btn-secondary" style={{ marginTop: 8 }} onClick={() => setLines((prev) => [...prev, emptyLine()])}>+ Add line</button>}
+            </div>
+
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3 style={{ marginTop: 0 }}>2. Which projects</h3>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input type="radio" checked={allGroups} disabled={!canEdit} onChange={() => setAllGroups(true)} style={{ width: 'auto' }} />
+                All projects, including ones added later
+              </label>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 4 }}>
+                <input type="radio" checked={!allGroups} disabled={!canEdit} onChange={() => setAllGroups(false)} style={{ width: 'auto' }} />
+                Only the projects ticked below
+              </label>
+              {!allGroups && (
+                <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 4 }}>
+                  {availableGroups.length === 0 && <span style={{ color: '#a33', fontSize: '13px' }}>No host has a project group yet (Inventory - Project Groups).</span>}
+                  {[...new Set([...availableGroups.map((g) => g.name), ...groups])].sort().map((g) => {
+                    const known = availableGroups.find((x) => x.name === g);
+                    return (
+                      <label key={g} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: '13px' }}>
+                        <input type="checkbox" checked={groups.has(g)} disabled={!canEdit} style={{ width: 'auto' }}
+                          onChange={(e) => setGroups((prev) => { const next = new Set(prev); if (e.target.checked) next.add(g); else next.delete(g); return next; })} />
+                        {g} <span style={{ color: known ? '#78644e' : '#a33' }}>({known ? `${known.hostCount} host${known.hostCount === 1 ? '' : 's'}` : 'no hosts now'})</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+              <p style={{ fontSize: '12px', color: '#78644e', marginBottom: 0 }}>
+                The projects decide which servers "Create deployments" targets. The rules themselves are the same for every project.
+              </p>
+            </div>
+
+            {canEdit && (
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 16 }}>
+                <button className="btn-primary" disabled={busy || !dirty} onClick={save}>{creating ? 'Create blueprint' : 'Save changes'}</button>
+                {!creating && dirty && <span style={{ color: '#a33', fontSize: '13px' }}>Unsaved changes</span>}
+                {!creating && <button className="btn-secondary" style={{ marginLeft: 'auto' }} disabled={busy} onClick={remove}>Delete blueprint</button>}
+              </div>
+            )}
+
+            {data && !creating && (
+              <>
+                <div className="card" style={{ marginBottom: 16 }}>
+                  <h3 style={{ marginTop: 0 }}>3. Policies</h3>
+                  <p style={{ fontSize: '13px', color: '#78644e', marginTop: 0 }}>
+                    One policy set per server name, generated from the list. They are ordinary policy sets: a version must be approved before it can be deployed, and nothing reaches a firewall until someone starts a deployment.
+                    {data.blueprint.generatedAt ? ` Last generated ${new Date(data.blueprint.generatedAt).toLocaleString()}.` : ''}
+                  </p>
+                  {!data.blueprint.generatedCurrent && data.lines.length > 0 && (
+                    <div style={{ background: '#fbf1dc', padding: '8px 12px', borderRadius: 6, marginBottom: 8, fontSize: '13px' }}>
+                      {data.blueprint.generatedAt ? 'The list was changed after the policies were generated.' : 'The policies have not been generated yet.'} Click "Generate policies".
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+                    {canEdit && <button className="btn-primary" disabled={busy || dirty || data.lines.length === 0} title={dirty ? 'Save the changes first' : ''} onClick={generate}>Generate policies</button>}
+                    {canEdit && (
+                      <button className="btn-secondary" disabled={busy || dirty || drafts.length === 0}
+                        onClick={() => forEachPolicy(drafts, (n) => n.name, async (n) => {
+                          await api.submitApproval(n.draft!.id, `Project blueprint "${data.blueprint.name}"`, { allowEmpty: n.draft!.rules === 0 });
+                          return `v${n.draft!.number} submitted for approval`;
+                        })}>
+                        Submit drafts for approval ({drafts.length})
+                      </button>
+                    )}
+                    {canApprove && (
+                      <button className="btn-secondary" disabled={busy || pendings.length === 0}
+                        title="Approves each waiting version through the normal approval; a version you created or edited yourself is refused as usual"
+                        onClick={() => {
+                          if (!confirm(`Approve ${pendings.length} waiting version${pendings.length === 1 ? '' : 's'}?\n\n${pendings.map((n) => `${n.policySet?.name} v${n.pending!.number} (${n.pending!.rules} rules)`).join('\n')}\n\nReview the rules first (open each policy set). A version you created or edited yourself is refused as usual.`)) return;
+                          forEachPolicy(pendings, (n) => n.name, async (n) => { await api.approve(n.pending!.id, n.pending!.submittedAt); return `v${n.pending!.number} approved`; });
+                        }}>
+                        Approve waiting versions ({pendings.length})
+                      </button>
+                    )}
+                    {canEdit && (
+                      <button className="btn-secondary" disabled={busy || dirty || deployables.length === 0}
+                        onClick={() => {
+                          const total = deployables.reduce((n, d) => n + d.hosts.filter((h) => h.enabled).length, 0);
+                          if (!confirm(`Create ${deployables.length} deployment${deployables.length === 1 ? '' : 's'} for ${total} server${total === 1 ? '' : 's'} in the selected projects?\n\nThey are only created. Each one is started (and, where needed, approved) on the Deployments page.`)) return;
+                          forEachPolicy(deployables, (n) => n.name, async (n) => {
+                            const hosts = n.hosts.filter((h) => h.enabled).map((h) => h.id);
+                            const r = await api.createDeployment({ policyVersionId: n.deployable!.id, mode: 'FULL', targetQuery: { hosts, tags: [], vlans: [] } });
+                            return `deployment created for ${hosts.length} server${hosts.length === 1 ? '' : 's'} with v${n.deployable!.number}${r.deployment?.requires_approval ? ' (needs approval before it can start)' : ''}`;
+                          });
+                        }}>
+                        Create deployments ({deployables.length})
+                      </button>
+                    )}
+                    <Link to="/deployments" style={{ alignSelf: 'center', fontSize: '13px' }}>Open Deployments</Link>
+                  </div>
+                  {results.length > 0 && (
+                    <ul style={{ fontSize: '13px', background: '#f7f3ea', padding: '8px 12px 8px 28px', borderRadius: 6 }}>
+                      {results.map((r, i) => <li key={i} style={{ color: /FAILED/.test(r) ? '#a33' : undefined }}>{r}</li>)}
+                    </ul>
+                  )}
+                  <table style={{ width: '100%' }}>
+                    <thead>
+                      <tr>
+                        <th style={{ textAlign: 'left' }}>Server name</th>
+                        <th style={{ textAlign: 'left' }}>Policy set</th>
+                        <th style={{ textAlign: 'left' }}>Versions</th>
+                        <th style={{ textAlign: 'left' }}>Allowed in</th>
+                        <th style={{ textAlign: 'left' }}>Servers in the selected projects</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.serverNames.map((n) => (
+                        <tr key={n.name}>
+                          <td><strong>{n.name}</strong></td>
+                          <td>{n.policySet ? <Link to={`/policy-set/${n.policySet.id}`}>{n.policySet.name}</Link> : '-'}</td>
+                          <td>{versionText(n)}</td>
+                          <td>{n.inbound > 0 ? `${n.inbound} line${n.inbound === 1 ? '' : 's'}` : <span style={{ color: '#a33' }} title="No line has this server as destination">nothing (only management SSH)</span>}</td>
+                          <td style={{ fontSize: '13px' }}>
+                            {n.hosts.length === 0 ? <span style={{ color: '#a33' }}>none</span> : n.hosts.map((h) => (
+                              <div key={h.id}>
+                                {h.hostname} <span style={{ color: '#78644e' }}>({h.mgmtIp})</span>
+                                {!h.enabled && <span style={{ color: '#a33' }}> disabled</span>}
+                                {h.enabled && !h.tagged && <span style={{ color: '#a33' }} title="The auto-tagging rule has not run for this server yet; it runs every 5 minutes"> tag pending</span>}
+                              </div>
+                            ))}
+                          </td>
+                        </tr>
+                      ))}
+                      {data.serverNames.length === 0 && <tr><td colSpan={5} style={{ color: '#78644e' }}>Add lines and save.</td></tr>}
+                    </tbody>
+                  </table>
+                  {data.noLongerInList.length > 0 && (
+                    <p style={{ fontSize: '13px', color: '#a33' }}>
+                      No longer in the list, policy sets left as they are: {data.noLongerInList.map((x) => x.policySetName).join(', ')}. Their servers keep the rules they have until you deploy something else or archive these.
+                    </p>
+                  )}
+                </div>
+
+                <div className="card">
+                  <h3 style={{ marginTop: 0 }}>4. Check the projects</h3>
+                  {data.projects.length === 0 && <p style={{ color: '#a33', fontSize: '13px' }}>No project is selected, so "Create deployments" has no servers to target.</p>}
+                  {data.projects.length > 0 && (
+                    <table style={{ width: '100%' }}>
+                      <thead>
+                        <tr>
+                          <th style={{ textAlign: 'left' }}>Project</th>
+                          <th style={{ textAlign: 'left' }}>Servers</th>
+                          <th style={{ textAlign: 'left' }}>Names in the list with no server here</th>
+                          <th style={{ textAlign: 'left' }}>Servers here that the list does not name</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.projects.map((p) => (
+                          <tr key={p.group}>
+                            <td><strong>{p.group}</strong></td>
+                            <td>{p.hostCount}</td>
+                            <td style={{ fontSize: '13px' }}>{p.missingNames.length ? <span style={{ color: '#a33' }}>{p.missingNames.join(', ')}</span> : 'none'}</td>
+                            <td style={{ fontSize: '13px' }}>{p.notCovered.length ? <span style={{ color: '#a33' }} title="These servers get no policy from this blueprint">{p.notCovered.join(', ')}</span> : 'none'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                  {data.hostsWithoutGroup.length > 0 && (
+                    <p style={{ fontSize: '13px', color: '#a33', marginBottom: 0 }}>
+                      Servers with a name from the list but no project group (not covered): {data.hostsWithoutGroup.join(', ')}.
+                    </p>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

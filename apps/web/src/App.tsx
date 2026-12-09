@@ -7,6 +7,7 @@ import { LoginPage } from './pages/LoginPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { InventoryPage } from './pages/InventoryPage'
 import { PolicySetsPage } from './pages/PolicySetsPage'
+import { ProjectBlueprintsPage } from './pages/ProjectBlueprintsPage'
 import { PolicySetDetailPage } from './pages/PolicySetDetailPage'
 import { PolicyVersionPage } from './pages/PolicyVersionPage'
 import { ApprovalsPage } from './pages/ApprovalsPage'
@@ -60,6 +61,7 @@ function App() {
           <Route path="audit" element={<AuditPage />} />
           {/* Templates: readable by every role; create/edit gated inside the page */}
           <Route path="policy-templates" element={<PolicyTemplatesPage />} />
+          <Route path="project-blueprints" element={<ProjectBlueprintsPage />} />
 
           {/* Topology: every role can read views and flows (API GETs are all roles); creating or changing them
               is operator/admin only, gated inside the page and in the API */}

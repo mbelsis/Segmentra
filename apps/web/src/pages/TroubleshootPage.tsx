@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { api, errorMessage } from '../lib/api';
+import { EMPTY_SELECTOR_NAMES, loadSelectorNames, selectorText, type SelectorNames } from '../lib/selector-names';
 import { useAuth, hasRole } from '../lib/auth-context';
 import { Pagination } from '../components/Pagination';
 
@@ -141,6 +142,10 @@ export function TroubleshootPage() {
   const [sessionLogPage, setSessionLogPage] = useState(1);
   const [sessionLogLoading, setSessionLogLoading] = useState(false);
   const [sessionLogError, setSessionLogError] = useState<string | null>(null);
+
+  // Tag, VLAN, host and IoT asset names, so rule sources read "TAG = web" instead of an id
+  const [names, setNames] = useState<SelectorNames>(EMPTY_SELECTOR_NAMES);
+  useEffect(() => { loadSelectorNames().then(setNames).catch(() => {}); }, []);
 
   // Load all hosts for selection (only enabled hosts)
   useEffect(() => {
@@ -800,8 +805,8 @@ export function TroubleshootPage() {
                     <div style={{ marginTop: 12, padding: 12, background: 'white', borderRadius: 4 }}>
                       <div><strong>Protocol:</strong> {ruleInfo.rule.protocol}</div>
                       {ruleInfo.rule.ports && <div><strong>Ports:</strong> {ruleInfo.rule.ports}</div>}
-                      <div><strong>Source:</strong> {ruleInfo.rule.sourceType} = {ruleInfo.rule.sourceValue}{ruleInfo.rule.sourceSameGroup ? ' (same project group only)' : ''}</div>
-                      {ruleInfo.rule.destinationType && <div><strong>Destination:</strong> {ruleInfo.rule.destinationType} = {ruleInfo.rule.destinationValue}</div>}
+                      <div><strong>Source:</strong> {selectorText(ruleInfo.rule.sourceType, ruleInfo.rule.sourceValue, names)}{ruleInfo.rule.sourceSameGroup ? ' (same project group only)' : ''}</div>
+                      {ruleInfo.rule.destinationType && <div><strong>Destination:</strong> {selectorText(ruleInfo.rule.destinationType, ruleInfo.rule.destinationValue, names)}</div>}
                       <div><strong>Direction:</strong> {ruleInfo.rule.direction}</div>
                       {ruleInfo.rule.comment && <div><strong>Comment:</strong> {ruleInfo.rule.comment}</div>}
                     </div>
@@ -896,8 +901,8 @@ export function TroubleshootPage() {
                     <div><strong>Action:</strong> {result.rule.action}</div>
                     <div><strong>Protocol:</strong> {result.rule.protocol}</div>
                     {result.rule.ports && <div><strong>Ports:</strong> {result.rule.ports}</div>}
-                    <div><strong>Source:</strong> {result.rule.sourceType} = {result.rule.sourceValue}{result.rule.sourceSameGroup ? ' (same project group only; this search does not check the group)' : ''}</div>
-                    {result.rule.destinationType && <div><strong>Destination:</strong> {result.rule.destinationType} = {result.rule.destinationValue}</div>}
+                    <div><strong>Source:</strong> {selectorText(result.rule.sourceType, result.rule.sourceValue, names)}{result.rule.sourceSameGroup ? ' (same project group only; this search does not check the group)' : ''}</div>
+                    {result.rule.destinationType && <div><strong>Destination:</strong> {selectorText(result.rule.destinationType, result.rule.destinationValue, names)}</div>}
                     <div><strong>Direction:</strong> {result.rule.direction}</div>
                     {result.rule.comment && <div><strong>Comment:</strong> {result.rule.comment}</div>}
                   </div>
@@ -987,8 +992,8 @@ export function TroubleshootPage() {
                           <td><code>{rule.protocol}</code></td>
                           <td>{rule.ports || '-'}</td>
                           <td>
-                            {rule.sourceType}: {rule.sourceValue}{rule.sourceSameGroup ? ' (same project group)' : ''}
-                            {rule.destinationType && <div style={{ fontSize: '0.85em', color: '#666' }}>→ {rule.destinationType}: {rule.destinationValue}</div>}
+                            {selectorText(rule.sourceType, rule.sourceValue, names, ': ')}{rule.sourceSameGroup ? ' (same project group)' : ''}
+                            {rule.destinationType && <div style={{ fontSize: '0.85em', color: '#666' }}>→ {selectorText(rule.destinationType, rule.destinationValue, names, ': ')}</div>}
                           </td>
                           <td>{rule.direction}</td>
                           <td>{rule.comment || '-'}</td>

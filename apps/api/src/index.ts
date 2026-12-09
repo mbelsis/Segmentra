@@ -40,6 +40,7 @@ import { enforcementPointsRouter } from './routes/enforcement-points.js';
 import { metricsRouter } from './routes/metrics.js';
 import { notificationsRouter } from './routes/notifications.js';
 import { securityAuditRouter } from './routes/security-audit.js';
+import { projectBlueprintsRouter } from './routes/project-blueprints.js';
 
 warnIfKekDerivedFromJwtSecret();
 
@@ -68,6 +69,7 @@ app.use('/api', deploymentsRouter);
 app.use('/api/ssh-credentials', sshCredentialsRouter);
 app.use('/api', auditRouter);
 app.use('/api', dashboardRouter);
+app.use('/api/project-blueprints', projectBlueprintsRouter);
 app.use('/api/troubleshoot', troubleshootRouter);
 // Reports first: the host compliance router below is operator/admin only, reports are readable by every role.
 app.use('/api/compliance/reports', complianceReportsRouter);

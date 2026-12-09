@@ -307,7 +307,7 @@ export function PolicyTemplatesPage() {
                     <td><span style={{ color: r.action === 'ALLOW' ? '#5a7a3a' : '#a63d2f', fontWeight: 600 }}>{r.action}</span></td>
                     <td>{r.protocol}</td>
                     <td><code style={{ background: '#f0ebe2', padding: '1px 4px', borderRadius: 3, fontSize: '0.9em' }}>{r.ports || '*'}</code></td>
-                    <td style={{ fontSize: '12px' }}>{r.source_type}:{r.source_value}{r.source_same_group === true ? ' (same project group)' : ''}</td>
+                    <td style={{ fontSize: '12px' }}>{r.source_type}:{r.source_type === 'TAG' ? (tags.find(t => t.id === r.source_value)?.name ?? r.source_value) : r.source_value}{r.source_same_group === true ? ' (same project group)' : ''}</td>
                     <td style={{ fontSize: '12px' }}>{r.direction === 'FORWARD' && r.destination_type ? `${r.destination_type === 'IOT_ASSET' ? 'IoT device' : r.destination_type}:${describeDestination(r.destination_type, r.destination_value)}` : ''}</td>
                     <td style={{ color: '#78644e', fontSize: '12px' }}>{r.comment || ''}</td>
                     {canManage && (
@@ -345,11 +345,18 @@ export function PolicyTemplatesPage() {
                 <div><label style={{ fontSize: '11px', color: '#78644e', display: 'block', marginBottom: 2 }}>Ports</label>
                 <input placeholder="e.g., 80,443" value={ruleForm.ports} onChange={e => setRuleForm(f => ({ ...f, ports: e.target.value }))} style={{ width: '100%' }} /></div>
                 <div><label style={{ fontSize: '11px', color: '#78644e', display: 'block', marginBottom: 2 }}>Source Type</label>
-                <select value={ruleForm.sourceType} onChange={e => setRuleForm(f => ({ ...f, sourceType: e.target.value }))} style={{ width: '100%' }}>
+                <select value={ruleForm.sourceType} onChange={e => setRuleForm(f => (e.target.value === f.sourceType ? f : { ...f, sourceType: e.target.value, sourceValue: e.target.value === 'CIDR' ? '0.0.0.0/0' : '', sourceSameGroup: false }))} style={{ width: '100%' }}>
                   <option value="CIDR">CIDR</option><option value="TAG">TAG</option><option value="VLAN">VLAN</option>
                 </select></div>
                 <div><label style={{ fontSize: '11px', color: '#78644e', display: 'block', marginBottom: 2 }}>Source Value</label>
-                <input placeholder="e.g., 0.0.0.0/0" value={ruleForm.sourceValue} onChange={e => setRuleForm(f => ({ ...f, sourceValue: e.target.value }))} style={{ width: '100%' }} />
+                {ruleForm.sourceType === 'TAG' ? (
+                  <select value={ruleForm.sourceValue} onChange={e => setRuleForm(f => ({ ...f, sourceValue: e.target.value }))} style={{ width: '100%' }}>
+                    <option value="">Select tag</option>
+                    {tags.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                ) : (
+                  <input placeholder="e.g., 0.0.0.0/0" value={ruleForm.sourceValue} onChange={e => setRuleForm(f => ({ ...f, sourceValue: e.target.value }))} style={{ width: '100%' }} />
+                )}
                 {ruleForm.sourceType === 'TAG' && (
                   <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, fontSize: '12px' }} title="On each host, only the hosts with this tag in the same project group as that host">
                     <input type="checkbox" checked={ruleForm.sourceSameGroup} onChange={e => setRuleForm(f => ({ ...f, sourceSameGroup: e.target.checked }))} style={{ width: 'auto' }} />

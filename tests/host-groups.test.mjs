@@ -170,6 +170,21 @@ test('wiring: every compile site resolves same-group sources per host, after the
   }
 });
 
+test('project groups overview: one live query with the group function, registered above /:id, and a group filter on the list', () => {
+  const src = fs.readFileSync(new URL('../apps/api/dist/routes/inventory/hosts.js', import.meta.url), 'utf8');
+  const overview = src.indexOf("hostsRouter.get('/project-groups/overview'");
+  assert.ok(overview > 0, 'overview route exists');
+  assert.ok(overview < src.indexOf("hostsRouter.get('/:id'"), "above '/:id', or the id route would swallow it");
+  const body = src.slice(overview, src.indexOf('hostsRouter.get(', overview + 10));
+  assert.match(body, /segmentra_host_group\(h\.hostname, h\.group_override\) AS project_group/, 'same function as the compile sites');
+  assert.match(body, /requireRole\('viewer', 'operator', 'approver', 'admin'\)/);
+  assert.ok(!/group_override:/.test(body.replace(/setByHand: r\.group_override != null/, '')), 'no raw override leaked beyond setByHand');
+  // list filter: exact group (lower-cased input) or hosts without one
+  assert.match(src, /segmentra_host_group\(h\.hostname, h\.group_override\) IS NULL/);
+  assert.match(src, /segmentra_host_group\(h\.hostname, h\.group_override\) = \$\$\{params\.length\}/);
+  assert.match(src, /String\(req\.query\.group \?\? ''\)\.trim\(\)\.toLowerCase\(\)/);
+});
+
 test('migration 063: column, TAG-only check, one group function used by the resolver', () => {
   const sql = fs.readFileSync(new URL('../packages/db/migrations/063_host_groups.sql', import.meta.url), 'utf8');
   assert.match(sql, /ALTER TABLE policy_rules ADD COLUMN IF NOT EXISTS source_same_group boolean NOT NULL DEFAULT false/);
