@@ -361,6 +361,41 @@ export async function generateFromBlueprint(client: PoolClient, blueprintId: str
  * Everything the blueprint screen shows: the list, the selected projects, and per server name the generated policy
  * set with its versions and the hosts it covers in the selected projects. Read-only.
  */
+export type RolloutState = 'current' | 'new' | 'newer_version' | 'outdated' | 'error' | 'not_tagged' | 'disabled' | 'no_approved_version';
+
+/** States in which a deployment of the approved version would change the host's firewall. */
+export const ROLLOUT_NEEDS_DEPLOYMENT: RolloutState[] = ['new', 'newer_version', 'outdated'];
+
+/**
+ * Where one covered host stands against the version its generated policy set would deploy (pure, for tests).
+ * `current`: the host's latest successful deployment (null: none, or removed on expiry); `staleness`: the stored
+ * result of the out-of-date check for that deployment.
+ */
+export function rolloutStateOf(input: {
+  enabled: boolean; tagged: boolean;
+  policySetId: string | null; deployableVersionId: string | null;
+  current: { policySetId: string; policyVersionId: string; policySetName?: string; versionNumber?: number } | null;
+  staleness: { status: string; message?: string | null } | null;
+}): { state: RolloutState; reason: string } {
+  if (!input.policySetId || !input.deployableVersionId) return { state: 'no_approved_version', reason: 'No approved version of the policy yet' };
+  if (!input.enabled) return { state: 'disabled', reason: 'The server is disabled in the inventory' };
+  if (!input.current || input.current.policySetId !== input.policySetId) {
+    if (!input.tagged) return { state: 'not_tagged', reason: 'New server: waiting for the auto-tagging rule (a few minutes at most)' };
+    return {
+      state: 'new',
+      reason: input.current
+        ? `Has no rules from this project template yet (it runs "${input.current.policySetName ?? 'another policy'}")`
+        : 'New server: it has no rules yet'
+    };
+  }
+  if (input.current.policyVersionId !== input.deployableVersionId) {
+    return { state: 'newer_version', reason: `Runs v${input.current.versionNumber ?? '?'}; a newer version is approved` };
+  }
+  if (input.staleness?.status === 'outdated') return { state: 'outdated', reason: 'Its address lists are out of date: a server it talks to joined, left or changed address' };
+  if (input.staleness?.status === 'error') return { state: 'error', reason: input.staleness.message || 'The policy no longer compiles for this server' };
+  return { state: 'current', reason: 'Up to date' };
+}
+
 export async function blueprintOverview(db: Queryable, id: string) {
   const loaded = await loadBlueprint(db, id);
   if (!loaded) return null;
@@ -422,6 +457,38 @@ export async function blueprintOverview(db: Queryable, id: string) {
     `SELECT id, name FROM policy_sets WHERE base_policy_set_id IS NULL AND blueprint_id IS DISTINCT FROM $1 ORDER BY lower(name)`, [blueprint.id]
   )).rows;
 
+  // Rollout: what every covered host runs today, what the out-of-date check last said, and deployments still open.
+  const coveredIds = [...new Set([...coveredByName.values()].flat().map((h) => h.id))];
+  const currentByHost = new Map<string, any>();
+  const stalenessByHost = new Map<string, any>();
+  const openByHostVersion = new Map<string, any>();
+  let stalenessCheckedAt: string | null = null;
+  if (coveredIds.length > 0) {
+    for (const r of (await db.query(
+      `SELECT DISTINCT ON (dh.host_id) dh.host_id, dh.deployment_id, dh.expiry_status, d.policy_version_id, pv.version_number, ps.id AS policy_set_id, ps.name AS policy_set_name
+         FROM deployment_hosts dh
+         JOIN deployments d ON d.id = dh.deployment_id
+         JOIN policy_versions pv ON pv.id = d.policy_version_id
+         JOIN policy_sets ps ON ps.id = pv.policy_set_id
+        WHERE dh.host_id = ANY($1::uuid[]) AND dh.status = 'SUCCEEDED'
+        ORDER BY dh.host_id, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC`, [coveredIds]
+    )).rows) if (r.expiry_status !== 'REMOVED') currentByHost.set(r.host_id, r);
+    for (const r of (await db.query(
+      `SELECT host_id, deployment_id, status, message FROM host_policy_staleness WHERE host_id = ANY($1::uuid[])`, [coveredIds]
+    )).rows) stalenessByHost.set(r.host_id, r);
+    for (const r of (await db.query(
+      `SELECT dh.host_id, d.id, d.policy_version_id, d.status, (d.requires_approval AND d.approved_by IS NULL) AS awaits_approval
+         FROM deployment_hosts dh
+         JOIN deployments d ON d.id = dh.deployment_id
+         JOIN policy_versions pv ON pv.id = d.policy_version_id
+         JOIN policy_sets ps ON ps.id = pv.policy_set_id
+        WHERE ps.blueprint_id = $2 AND dh.host_id = ANY($1::uuid[])
+          AND d.status IN ('QUEUED', 'SCHEDULED', 'RUNNING', 'PAUSED') AND dh.status IN ('PENDING', 'RUNNING', 'PAUSED')
+        ORDER BY d.created_at`, [coveredIds, blueprint.id]
+    )).rows) openByHostVersion.set(`${r.host_id}|${r.policy_version_id}`, r);
+    stalenessCheckedAt = (await db.query(`SELECT max(checked_at) AS t FROM host_policy_staleness`)).rows[0]?.t ?? null;
+  }
+
   const serverNames = names.map((name) => {
     const set = setByName.get(name);
     const versions: any[] = set?.versions ?? [];
@@ -439,11 +506,27 @@ export async function blueprintOverview(db: Queryable, id: string) {
       // the version a deployment would use: the newest approved or deployed one
       deployable: pick('APPROVED', 'DEPLOYED'),
       inbound: lines.filter((l) => l.toType === 'NAME' && l.toValue === name).length,
-      hosts: covered.map((h) => ({
-        id: h.id, hostname: h.hostname, mgmtIp: h.mgmt_ip, enabled: h.enabled, project: h.project,
-        // false until the auto-tagging rule has run for this host (a few minutes at most, or disabled hosts)
-        tagged: (h.tags as string[]).includes(tagNameFor(name))
-      }))
+      hosts: covered.map((h) => {
+        const tagged = (h.tags as string[]).includes(tagNameFor(name));
+        const deployableId: string | null = pick('APPROVED', 'DEPLOYED')?.id ?? null;
+        const cur = currentByHost.get(h.id);
+        const stale = stalenessByHost.get(h.id);
+        const rollout = rolloutStateOf({
+          enabled: h.enabled, tagged, policySetId: set?.id ?? null, deployableVersionId: deployableId,
+          current: cur ? { policySetId: cur.policy_set_id, policyVersionId: cur.policy_version_id, policySetName: cur.policy_set_name, versionNumber: cur.version_number } : null,
+          // the stored check is about one deployment; it says nothing once the host runs another one
+          staleness: cur && stale && stale.deployment_id === cur.deployment_id ? stale : null
+        });
+        const open = deployableId ? openByHostVersion.get(`${h.id}|${deployableId}`) : null;
+        return {
+          id: h.id, hostname: h.hostname, mgmtIp: h.mgmt_ip, enabled: h.enabled, project: h.project,
+          // false until the auto-tagging rule has run for this host (a few minutes at most, or disabled hosts)
+          tagged,
+          // where the host stands against the approved version, and a deployment of that version still open for it
+          rollout: rollout.state, rolloutReason: rollout.reason,
+          openDeployment: open ? { id: open.id, status: open.status, awaitsApproval: open.awaits_approval === true } : null
+        };
+      })
     };
   });
 
@@ -475,6 +558,8 @@ export async function blueprintOverview(db: Queryable, id: string) {
     // server names that exist in the inventory, to pick from
     knownServerNames: [...new Set(hosts.map((h) => serverNameOf(h.hostname)))].sort(),
     serverNames,
+    // when the out-of-date check (services/policy-staleness.ts) last ran; `outdated` comes from it
+    stalenessCheckedAt,
     projectCheck,
     noLongerInList: sets.filter((s) => !names.includes(s.blueprint_role)).map((s) => ({ serverName: s.blueprint_role, policySetId: s.id, policySetName: s.name })),
     hostsWithoutProject: hosts.filter((h) => !h.project && nameOfHost(h.hostname)).map((h) => h.hostname)

@@ -191,6 +191,51 @@ export function ProjectBlueprintsPage() {
   const pendings = data?.serverNames.filter((n) => n.pending) ?? [];
   const deployables = data?.serverNames.filter((n) => n.deployable && n.hosts.some((h) => h.enabled)) ?? [];
 
+  // Servers whose firewall a deployment of the approved version would change, and that no open deployment covers yet.
+  const NEEDS = ['new', 'newer_version', 'outdated'];
+  const behind = (data?.serverNames ?? []).flatMap((n) => n.hosts.filter((h) => NEEDS.includes(h.rollout)).map((h) => ({ ...h, serverName: n.name, policySetName: n.policySet?.name ?? '' })));
+  const behindToDeploy = behind.filter((h) => !h.openDeployment);
+  const waitingTag = (data?.serverNames ?? []).flatMap((n) => n.hosts.filter((h) => h.rollout === 'not_tagged'));
+  const compileErrors = (data?.serverNames ?? []).flatMap((n) => n.hosts.filter((h) => h.rollout === 'error'));
+  // One deployment per policy set; new servers go into their own, because they need a deployment approval
+  // (they joined after the policy was approved) and must not hold back the others.
+  const upToDateJobs = (data?.serverNames ?? []).flatMap((n) => {
+    if (!n.deployable) return [];
+    const todo = n.hosts.filter((h) => NEEDS.includes(h.rollout) && !h.openDeployment);
+    const fresh = todo.filter((h) => h.rollout === 'new');
+    const rest = todo.filter((h) => h.rollout !== 'new');
+    return [
+      ...(rest.length ? [{ n, hosts: rest, label: `${n.name} (update)` }] : []),
+      ...(fresh.length ? [{ n, hosts: fresh, label: `${n.name} (new servers)` }] : [])
+    ];
+  });
+
+  function bringUpToDate() {
+    if (!data || upToDateJobs.length === 0) return;
+    const lines = upToDateJobs.map((j) => `${j.n.policySet?.name} v${j.n.deployable!.number}: ${shortList(j.hosts.map((h) => h.hostname))}`);
+    if (!confirm(`Deploy to ${behindToDeploy.length} server${behindToDeploy.length === 1 ? '' : 's'} now?\n\n${lines.join('\n')}\n\nEach deployment starts at once and changes the firewall of these servers. A deployment that needs approval (new servers, or a high-risk policy) is only created and waits under Approvals.`)) return;
+    forEachPolicy(upToDateJobs, (j) => j.label, async (j) => {
+      const count = `${j.hosts.length} server${j.hosts.length === 1 ? '' : 's'}`;
+      const r = await api.createDeployment({ policyVersionId: j.n.deployable!.id, mode: 'FULL', targetQuery: { hosts: j.hosts.map((h) => h.id), tags: [], vlans: [] } });
+      if (r.deployment?.requires_approval) return `deployment created for ${count}; it needs approval before it can start (Approvals)`;
+      try {
+        await api.startDeployment(r.deployment.id);
+        return `deployment started for ${count} with v${j.n.deployable!.number}`;
+      } catch (e) {
+        return `deployment created for ${count} but NOT started: ${errorMessage(e)} Start it under Deployments.`;
+      }
+    });
+  }
+
+  async function recheck() {
+    setError(null); setBusy(true);
+    try {
+      await api.recheckOutdatedPolicies();
+      if (selectedId) fill(await api.projectBlueprints.get(selectedId));
+    } catch (e) { setError(errorMessage(e)); }
+    setBusy(false);
+  }
+
   async function remove() {
     if (!selectedId || !data) return;
     if (!confirm(`Delete the project template "${data.blueprint.name}"?\n\nOnly the list is deleted. The policy sets it generated, their tags and auto-tagging rules stay, and nothing changes on any firewall.`)) return;
@@ -528,8 +573,64 @@ export function ProjectBlueprintsPage() {
                   )}
                 </div>
 
+                <div className="card" id="up-to-date-card" style={{ marginBottom: 16 }}>
+                  <h3 style={{ marginTop: 0 }}>4. Keep the servers up to date</h3>
+                  <p style={{ fontSize: '13px', color: '#78644e', marginTop: 0 }}>
+                    When a server joins or leaves a project, the policies stay the same but firewalls must be written again: the new server needs its rules,
+                    and the servers it talks to need its address in their lists. Segmentra finds these servers; nothing is deployed until you click the button.
+                  </p>
+                  {behind.length === 0 && waitingTag.length === 0 && compileErrors.length === 0 && (
+                    <p style={{ fontSize: '13px', color: '#3a6b2a' }}>
+                      {data.serverNames.some((n) => n.deployable) ? 'Every server in the selected projects runs the approved version with current address lists.' : 'Nothing to compare yet: no policy of this project template is approved.'}
+                    </p>
+                  )}
+                  {behind.length > 0 && (
+                    <div style={{ maxHeight: 300, overflowY: 'auto', marginBottom: 10 }}>
+                      <table style={{ width: '100%' }}>
+                        <thead><tr><th>Server</th><th>Project</th><th>Policy</th><th>Why it needs a deployment</th><th>Deployment</th></tr></thead>
+                        <tbody>
+                          {behind.slice(0, CHECK_ROW_LIMIT).map((h) => (
+                            <tr key={`${h.serverName}-${h.id}`}>
+                              <td><strong>{h.hostname}</strong></td>
+                              <td>{h.project}</td>
+                              <td>{h.policySetName}</td>
+                              <td>{h.rolloutReason}</td>
+                              <td>{h.openDeployment
+                                ? <Link to="/deployments">{h.openDeployment.awaitsApproval ? 'created, waits for approval' : `created (${h.openDeployment.status.toLowerCase()})`}</Link>
+                                : <span style={{ color: '#a33' }}>none yet</span>}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      {behind.length > CHECK_ROW_LIMIT && <p style={{ fontSize: '12px', color: '#78644e' }}>Showing {CHECK_ROW_LIMIT} of {behind.length} servers. The button covers all of them.</p>}
+                    </div>
+                  )}
+                  {waitingTag.length > 0 && (
+                    <p style={{ fontSize: '13px', color: '#78644e' }}>
+                      Waiting for auto-tagging ({waitingTag.length}): {shortList(waitingTag.map((h) => h.hostname))}. New servers get their tag within a few minutes; then they appear above.
+                    </p>
+                  )}
+                  {compileErrors.length > 0 && (
+                    <p style={{ fontSize: '13px', color: '#a33' }}>
+                      Cannot be deployed ({compileErrors.length}): {compileErrors.slice(0, 5).map((h) => `${h.hostname}: ${h.rolloutReason}`).join('; ')}
+                    </p>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    {canEdit && (
+                      <button className="btn-primary" disabled={busy || dirty || behindToDeploy.length === 0} onClick={bringUpToDate}
+                        title="Creates one deployment per policy for exactly these servers and starts it. New servers get their own deployment, which needs approval first, as does a high-risk policy.">
+                        Deploy to {behindToDeploy.length === 1 ? 'this server' : `these ${behindToDeploy.length} servers`}
+                      </button>
+                    )}
+                    {canEdit && <button className="btn-secondary" disabled={busy} onClick={recheck} title="Compares what every server runs with what its policy gives today. No server is contacted.">Check again now</button>}
+                    <span style={{ fontSize: '12px', color: '#78644e' }}>
+                      Address lists last checked: {data.stalenessCheckedAt ? new Date(data.stalenessCheckedAt).toLocaleString() : 'never'}.
+                    </span>
+                  </div>
+                </div>
+
                 <div className="card">
-                  <h3 style={{ marginTop: 0 }}>4. Check the projects</h3>
+                  <h3 style={{ marginTop: 0 }}>5. Check the projects</h3>
                   {data.projectCheck.length === 0 && <p style={{ color: '#a33', fontSize: '13px' }}>No project is selected, so "Create deployments" has no servers to target.</p>}
                   {data.projectCheck.length > 0 && (
                     <p style={{ fontSize: '13px', marginTop: 0 }}>

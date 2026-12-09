@@ -355,11 +355,24 @@ A project template always means **inside the same project**. With the line "work
 - **Approve waiting versions** (approver or admin) approves them through the normal approval. As everywhere, you cannot approve a version you created, edited or submitted yourself.
 - **Create deployments** creates one deployment per server name for the servers in the selected projects. They are only created: start each one on the Deployments page, where the readiness check and, if needed, the deployment approval apply as usual.
 
-**4. Check the projects.** The last card lists, per project, the names in the list that have no server there and the servers there that the list does not name. Look at it before deploying.
+**4. Keep the servers up to date.** A firewall holds addresses, not names. When a server joins or leaves a project, the policies stay the same, but firewalls must be written again. Example: project 1 has `worker-1` (10.0.0.1) and `pgsql01`, whose firewall allows port 5432 from 10.0.0.1. You add a second worker, 10.0.0.2. Now two firewalls are behind: the new worker has no rules, and `pgsql01` still lists only 10.0.0.1.
+
+This card finds those servers and says why each needs a deployment:
+
+| Shown as | Meaning |
+|---|---|
+| New server: it has no rules yet | The server joined a selected project and has its tag, but nothing was deployed to it |
+| Its address lists are out of date | A server it talks to joined, left or changed address (from the out-of-date check, which runs every 10 minutes; **Check again now** runs it at once) |
+| Runs v1; a newer version is approved | A newer version of its policy was approved and not yet deployed here |
+| Waiting for auto-tagging | A new server that has not received its tag yet (a few minutes at most) |
+
+**Deploy to these N servers** creates one deployment per policy for exactly these servers and starts it. New servers go into a deployment of their own, because a server that joined after the policy was approved needs a deployment approval; that deployment is only created and waits under Approvals, as does any deployment of a high-risk policy. Servers that already have an open deployment are not deployed twice. Nothing is ever deployed without this click: Segmentra does not change a firewall on its own.
+
+**5. Check the projects.** The last card lists, per project, the names in the list that have no server there and the servers there that the list does not name. Look at it before deploying.
 
 **Changing the list.** Edit the lines, save, and click **Generate policies** again. Only the server names whose rules changed get a new draft version; it must be approved and deployed like the first one. Servers keep their current rules until then.
 
-**Adding a project.** Add its servers to the inventory with the usual names. They get their tags automatically. Tick the new project in the project template (not needed with "All projects") and click **Create deployments**. Because the servers joined after the versions were approved, these deployments need the usual deployment approval.
+**Adding a project or a server.** Add the servers to the inventory with the usual names. They get their tags automatically, and card 4 then lists them and the servers whose lists must be updated. Tick the new project in the project template (not needed with "All projects") and click **Create deployments**. Because the servers joined after the versions were approved, these deployments need the usual deployment approval.
 
 **Baseline policy.** If every server should also get some common rules (monitoring, backup, jump host), put those rules in an ordinary policy set, have it approved, and choose it in the project template's **Baseline policy** field. Every policy the project template generates then builds on it: a server gets the baseline's rules first and the project template's rules after them, in one deployment. The baseline must have an approved version before deployments can be created. If you choose another baseline later (or none), click **Generate policies** again: approvals given before the change no longer count, so the page creates new drafts with the same rules to submit and approve. A policy set that a project template uses as its baseline cannot be deleted.
 

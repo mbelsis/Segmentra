@@ -162,8 +162,14 @@ export type BlueprintOverview = {
     name: string; tag: string; policySet: { id: string; name: string; baselineCurrent: boolean } | null;
     latest: BlueprintVersion | null; draft: BlueprintVersion | null; pending: BlueprintVersion | null; deployable: BlueprintVersion | null;
     inbound: number;
-    hosts: Array<{ id: string; hostname: string; mgmtIp: string; enabled: boolean; project: string; tagged: boolean }>;
+    hosts: Array<{
+      id: string; hostname: string; mgmtIp: string; enabled: boolean; project: string; tagged: boolean;
+      rollout: 'current' | 'new' | 'newer_version' | 'outdated' | 'error' | 'not_tagged' | 'disabled' | 'no_approved_version';
+      rolloutReason: string;
+      openDeployment: { id: string; status: string; awaitsApproval: boolean } | null;
+    }>;
   }>;
+  stalenessCheckedAt: string | null;
   projectCheck: Array<{ project: string; hostCount: number; missingNames: string[]; notCovered: string[] }>;
   noLongerInList: Array<{ serverName: string; policySetId: string; policySetName: string }>;
   hostsWithoutProject: string[];

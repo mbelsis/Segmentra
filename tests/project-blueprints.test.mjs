@@ -104,7 +104,8 @@ test('linesHash changes with the content and not with nothing', () => {
 test('generate reuses the policy import and never approves or deploys; routes are role-guarded', () => {
   const svc = fs.readFileSync(new URL('../apps/api/dist/services/project-blueprints.js', import.meta.url), 'utf8');
   assert.match(svc, /applyPolicy\(client, policy, \{ userId: opts\.userId, updateScope: false/);
-  assert.ok(!/approved_at|approved_by|approved_rules_hash|INSERT INTO deployments|UPDATE policy_versions/.test(svc), 'no approval and no deployment in the service');
+  // (the overview reads deployments.approved_by to show "waits for approval"; it writes none of these)
+  assert.ok(!/approved_at|approved_by\s*=|approved_rules_hash|INSERT INTO deployments|UPDATE (policy_versions|deployments)/.test(svc), 'no approval and no deployment in the service');
   assert.match(svc, /ruleTagScopeGuard\(client\)/, 'non-admins go through the credential-scope guard');
   assert.match(svc, /credentialScopedIds\('TAG'/);
   const routes = fs.readFileSync(new URL('../apps/api/dist/routes/project-blueprints.js', import.meta.url), 'utf8');
@@ -158,3 +159,40 @@ test('policy set list: the project filter is one parameterised query over the sc
 });
 
 test.after(async () => { const { pool } = await import('../apps/api/dist/db/pool.js'); await pool.end().catch(() => {}); });
+
+// --- keeping the servers up to date ----------------------------------------------------------------------------------
+test('rollout: a covered server is new, behind, out of date or current against the approved version', () => {
+  const { rolloutStateOf, ROLLOUT_NEEDS_DEPLOYMENT } = bp;
+  const SET = 'set-1', V2 = 'version-2';
+  const base = { enabled: true, tagged: true, policySetId: SET, deployableVersionId: V2 };
+  const on = (policyVersionId, policySetId = SET) => ({ policySetId, policyVersionId, policySetName: 'Other', versionNumber: 1 });
+  const state = (over) => rolloutStateOf({ ...base, current: null, staleness: null, ...over }).state;
+
+  assert.equal(state({ policySetId: null }), 'no_approved_version');
+  assert.equal(state({ deployableVersionId: null }), 'no_approved_version');
+  assert.equal(state({ enabled: false }), 'disabled');
+  // never deployed, or running another policy set: new; without its tag it is not in the policy's scope yet
+  assert.equal(state({}), 'new');
+  assert.equal(state({ current: on('x', 'another-set') }), 'new');
+  assert.equal(state({ tagged: false }), 'not_tagged');
+  assert.equal(state({ current: on('version-1') }), 'newer_version');
+  // an older version wins over what the check said about it
+  assert.equal(state({ current: on('version-1'), staleness: { status: 'outdated' } }), 'newer_version');
+  assert.equal(state({ current: on(V2), staleness: { status: 'outdated' } }), 'outdated');
+  assert.equal(state({ current: on(V2), staleness: { status: 'error', message: 'no interface' } }), 'error');
+  assert.equal(state({ current: on(V2), staleness: { status: 'current' } }), 'current');
+  assert.equal(state({ current: on(V2) }), 'current');
+  // a server that already runs the version stays covered even when its tag is momentarily missing
+  assert.equal(state({ current: on(V2), tagged: false }), 'current');
+
+  assert.deepEqual([...ROLLOUT_NEEDS_DEPLOYMENT].sort(), ['new', 'newer_version', 'outdated']);
+  assert.match(rolloutStateOf({ ...base, current: on(V2), staleness: { status: 'outdated' } }).reason, /joined, left or changed address/);
+});
+
+test('rollout: the overview reads the current deployment like the out-of-date check and never deploys', () => {
+  const src = fs.readFileSync(new URL('../apps/api/dist/services/project-blueprints.js', import.meta.url), 'utf8');
+  assert.match(src, /dh\.status = 'SUCCEEDED'\s+ORDER BY dh\.host_id, COALESCE\(dh\.applied_at, dh\.finished_at, d\.finished_at, d\.created_at\) DESC/);
+  assert.match(src, /expiry_status !== 'REMOVED'/);
+  assert.match(src, /stale\.deployment_id === cur\.deployment_id/);
+  assert.doesNotMatch(src, /INSERT INTO deployments/);
+});
