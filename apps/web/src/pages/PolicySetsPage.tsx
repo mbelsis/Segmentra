@@ -39,10 +39,24 @@ export function PolicySetsPage() {
   const [filterSearch, setFilterSearch] = useState('');
   const [filterScopeType, setFilterScopeType] = useState<string>('');
   const [filterScopeTarget, setFilterScopeTarget] = useState<string>('');
+  // Project: answered by the server (the policy sets whose scope contains a host of the project); null = no filter
+  const [filterProject, setFilterProject] = useState('');
+  const [projectSetIds, setProjectSetIds] = useState<Set<string> | null>(null);
+  // Made by: '' = all, 'manual' = not from a blueprint, otherwise a blueprint id
+  const [filterOrigin, setFilterOrigin] = useState('');
+  const [filterStatus, setFilterStatus] = useState('');
+  useEffect(() => {
+    if (!filterProject) { setProjectSetIds(null); return; }
+    let cancelled = false;
+    api.policySets(filterProject)
+      .then((r) => { if (!cancelled) setProjectSetIds(new Set((r.policySets || []).map((p: any) => p.id))); })
+      .catch((e) => { if (!cancelled) { setProjectSetIds(new Set()); setError(`Failed to filter by project: ${e.message || e}`); } });
+    return () => { cancelled = true; };
+  }, [filterProject]);
   // Pagination (the list is loaded once and filtered in the browser, so it is paged in the browser too)
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
-  useEffect(() => { setPage(1); }, [filterSearch, filterScopeType, filterScopeTarget, pageSize]);
+  useEffect(() => { setPage(1); }, [filterSearch, filterScopeType, filterScopeTarget, filterProject, filterOrigin, filterStatus, pageSize]);
 
   useEffect(() => {
     loadData();
@@ -519,6 +533,29 @@ export function PolicySetsPage() {
           );
         }
 
+        if (filterProject) {
+          filtered = filtered.filter(ps => projectSetIds?.has(ps.id));
+        }
+        if (filterOrigin) {
+          filtered = filtered.filter(ps => (filterOrigin === 'manual' ? !ps.blueprint_id : ps.blueprint_id === filterOrigin));
+        }
+        if (filterStatus) {
+          const has: Record<string, (ps: any) => boolean> = {
+            deployed: ps => ps.deployed_count > 0,
+            approved: ps => ps.approved_count > 0,
+            pending: ps => ps.pending_count > 0,
+            draft: ps => ps.draft_count > 0,
+            rejected: ps => ps.rejected_count > 0,
+            none: ps => ps.approved_count === 0
+          };
+          filtered = filtered.filter(has[filterStatus] ?? (() => true));
+        }
+        const projectOptions = [...new Set(hosts.map((h: any) => h.project).filter(Boolean) as string[])].sort();
+        const blueprintOptions = [...new Map(policySets.filter(ps => ps.blueprint_id).map(ps => [ps.blueprint_id, ps.blueprint_name || 'Blueprint'] as [string, string])).entries()]
+          .sort((a, b) => a[1].localeCompare(b[1]));
+        const selectStyle = { width: '100%', padding: '7px 10px', border: '1px solid #d4c9b8', borderRadius: 6, fontSize: '13px' };
+        const labelStyle = { display: 'block', fontSize: '12px', fontWeight: 600, color: '#5c4633', marginBottom: 4 };
+
         const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
         const currentPage = Math.min(page, totalPages);
         const pageStart = (currentPage - 1) * pageSize;
@@ -598,9 +635,40 @@ export function PolicySetsPage() {
                 </select>
               </div>
             )}
-            {(filterSearch || filterScopeType || filterScopeTarget) && (
+            {projectOptions.length > 0 && (
+              <div style={{ minWidth: 200 }}>
+                <label style={labelStyle} title="Policy sets whose scope (tag, VLAN or host list) contains a server of this project">Project</label>
+                <select value={filterProject} onChange={(e) => setFilterProject(e.target.value)} style={selectStyle} aria-label="Filter by project">
+                  <option value="">All Projects</option>
+                  {projectOptions.map(p => <option key={p} value={p}>{p}</option>)}
+                </select>
+              </div>
+            )}
+            {blueprintOptions.length > 0 && (
+              <div style={{ minWidth: 170 }}>
+                <label style={labelStyle}>Made by</label>
+                <select value={filterOrigin} onChange={(e) => setFilterOrigin(e.target.value)} style={selectStyle} aria-label="Filter by origin">
+                  <option value="">All</option>
+                  <option value="manual">Made by hand</option>
+                  {blueprintOptions.map(([id, name]) => <option key={id} value={id}>Blueprint: {name}</option>)}
+                </select>
+              </div>
+            )}
+            <div style={{ minWidth: 170 }}>
+              <label style={labelStyle}>Versions</label>
+              <select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)} style={selectStyle} aria-label="Filter by version status">
+                <option value="">Any</option>
+                <option value="deployed">Has a deployed version</option>
+                <option value="approved">Has an approved version</option>
+                <option value="pending">Waiting for approval</option>
+                <option value="draft">Has a draft</option>
+                <option value="rejected">Has a rejected version</option>
+                <option value="none">Nothing approved yet</option>
+              </select>
+            </div>
+            {(filterSearch || filterScopeType || filterScopeTarget || filterProject || filterOrigin || filterStatus) && (
               <button
-                onClick={() => { setFilterSearch(''); setFilterScopeType(''); setFilterScopeTarget(''); }}
+                onClick={() => { setFilterSearch(''); setFilterScopeType(''); setFilterScopeTarget(''); setFilterProject(''); setFilterOrigin(''); setFilterStatus(''); }}
                 style={{
                   padding: '7px 14px',
                   background: 'transparent',
@@ -633,7 +701,11 @@ export function PolicySetsPage() {
             <tbody>
               {visible.map((ps) => (
                 <tr key={ps.id}>
-                  <td><strong>{ps.name}</strong></td>
+                  <td>
+                    <strong>{ps.name}</strong>
+                    {ps.blueprint_id && <div style={{ fontSize: '11px', color: '#8b6914' }} title="Generated from a Project Blueprint">Blueprint: {ps.blueprint_name}</div>}
+                    {ps.base_policy_set_name && <div style={{ fontSize: '11px', color: '#78644e' }}>Builds on: {ps.base_policy_set_name}</div>}
+                  </td>
                   <td>{ps.description || '-'}</td>
                   <td>{getScopeDisplay(ps)}</td>
                   <td>

@@ -152,13 +152,14 @@ export type ProjectHost = { id: string; hostname: string; mgmtIp: string; enable
 export type BlueprintLine = { fromType: 'NAME' | 'CIDR'; fromValue: string; toType: 'NAME' | 'CIDR'; toValue: string; protocol: 'tcp' | 'udp' | 'icmp' | 'any'; ports: string | null; comment: string | null };
 type BlueprintVersion = { id: string; number: number; status: string; submittedAt: string | null; rules: number };
 export type BlueprintOverview = {
-  blueprint: { id: string; name: string; description: string | null; allProjects: boolean; createdAt: string; updatedAt: string; generatedAt: string | null; generatedCurrent: boolean };
+  blueprint: { id: string; name: string; description: string | null; allProjects: boolean; createdAt: string; updatedAt: string; generatedAt: string | null; generatedCurrent: boolean; base: { id: string; name: string; hasApprovedVersion: boolean } | null };
+  baseCandidates: Array<{ id: string; name: string }>;
   lines: BlueprintLine[];
   projects: string[];
   availableProjects: Array<{ name: string; hostCount: number }>;
   knownServerNames: string[];
   serverNames: Array<{
-    name: string; tag: string; policySet: { id: string; name: string } | null;
+    name: string; tag: string; policySet: { id: string; name: string; baselineCurrent: boolean } | null;
     latest: BlueprintVersion | null; draft: BlueprintVersion | null; pending: BlueprintVersion | null; deployable: BlueprintVersion | null;
     inbound: number;
     hosts: Array<{ id: string; hostname: string; mgmtIp: string; enabled: boolean; project: string; tagged: boolean }>;
@@ -256,7 +257,7 @@ export const api = {
   updateVlan: (id: string, b: any) => request<{ vlan: any }>(`/vlans/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteVlan: (id: string) => request<{ ok: boolean }>(`/vlans/${id}`, { method: 'DELETE' }),
 
-  policySets: () => request<{ policySets: any[] }>('/policy-sets'),
+  policySets: (project?: string) => request<{ policySets: any[] }>(`/policy-sets${project ? `?project=${encodeURIComponent(project)}` : ''}`),
   // === Compliance evidence reports ===
   complianceReports: () => request<{ reports: any[] }>('/compliance/reports'),
   complianceReport: (id: string) => request<any>(`/compliance/reports/${id}`),

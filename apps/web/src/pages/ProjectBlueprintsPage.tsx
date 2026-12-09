@@ -23,6 +23,13 @@ function lineProblemsText(e: unknown): string {
   return errorMessage(e);
 }
 
+// Large inventories: how much of a long list is put on the page at once
+const PROJECT_LIST_LIMIT = 300;
+const HOST_LIST_INLINE = 6;
+const HOST_LIST_LIMIT = 200;
+const CHECK_ROW_LIMIT = 500;
+const shortList = (items: string[], max = 12) => (items.length > max ? `${items.slice(0, max).join(', ')} and ${items.length - max} more` : items.join(', '));
+
 /** The flow shown at the top of the page. */
 const HOW_IT_WORKS = [
   { where: 'Inventory', title: 'Put the servers in projects', text: 'Each server belongs to a project, read from its hostname or set by hand.' },
@@ -56,6 +63,13 @@ export function ProjectBlueprintsPage() {
   const [projects, setProjects] = useState<Set<string>>(new Set());
   const [availableProjects, setAvailableProjects] = useState<Array<{ name: string; hostCount: number }>>([]);
   const [knownNames, setKnownNames] = useState<string[]>([]);
+  // Baseline: the policy set every generated policy set builds on ('' = none)
+  const [baseId, setBaseId] = useState('');
+  const [baseCandidates, setBaseCandidates] = useState<Array<{ id: string; name: string }>>([]);
+  // Large inventories: the project list is searched, long lists are folded
+  const [projectSearch, setProjectSearch] = useState('');
+  const [openHosts, setOpenHosts] = useState<Set<string>>(new Set());
+  const [showAllChecks, setShowAllChecks] = useState(false);
 
   async function loadList() {
     try { setList((await api.projectBlueprints.list()).blueprints); } catch (e) { setError(errorMessage(e)); }
@@ -70,6 +84,8 @@ export function ProjectBlueprintsPage() {
     setProjects(new Set(o.projects));
     setAvailableProjects(o.availableProjects);
     setKnownNames(o.knownServerNames);
+    setBaseId(o.blueprint.base?.id ?? '');
+    setBaseCandidates(o.baseCandidates);
   }
 
   async function open(id: string) {
@@ -82,8 +98,9 @@ export function ProjectBlueprintsPage() {
     setError(null); setNotice(null); setResults([]);
     setCreating(true); setSelectedId(null); setData(null);
     setSearchParams({}, { replace: true });
-    setName(''); setDescription(''); setLines([emptyLine()]); setAllProjects(false); setProjects(new Set());
+    setName(''); setDescription(''); setLines([emptyLine()]); setAllProjects(false); setProjects(new Set()); setBaseId('');
     try {
+      api.policySets().then((r) => setBaseCandidates(r.policySets.filter((p: any) => !p.base_policy_set_id).map((p: any) => ({ id: p.id, name: p.name })).sort((a: any, b: any) => a.name.localeCompare(b.name)))).catch(() => {});
       const g = await api.projects();
       setAvailableProjects(g.projects.map((x) => ({ name: x.name, hostCount: x.hostCount })));
       setKnownNames([...new Set([...g.projects.flatMap((x) => x.hosts), ...g.noProject].map((h) => h.hostname.toLowerCase().split('.')[0]))].sort());
@@ -102,9 +119,10 @@ export function ProjectBlueprintsPage() {
     if (creating) return true;
     if (!data) return false;
     return name !== data.blueprint.name || description !== (data.blueprint.description ?? '') || allProjects !== data.blueprint.allProjects
+      || baseId !== (data.blueprint.base?.id ?? '')
       || [...projects].sort().join('|') !== [...data.projects].sort().join('|')
       || filledLines.map(lineText).join('\n') !== data.lines.map(lineText).join('\n');
-  }, [creating, data, name, description, allProjects, projects, filledLines]);
+  }, [creating, data, name, description, allProjects, projects, filledLines, baseId]);
 
   function setLine(key: number, patch: Partial<Line>) {
     setLines((prev) => prev.map((l) => (l.key === key ? { ...l, ...patch } : l)));
@@ -118,6 +136,7 @@ export function ProjectBlueprintsPage() {
       description: description.trim() || null,
       allProjects,
       projects: [...projects],
+      basePolicySetId: baseId || null,
       lines: filledLines.map((l) => ({
         fromType: l.fromType, fromValue: l.fromValue.trim(), toType: l.toType, toValue: l.toValue.trim(),
         protocol: l.protocol, ports: (l.ports ?? '').trim() || null, comment: (l.comment ?? '').trim() || null
@@ -143,7 +162,11 @@ export function ProjectBlueprintsPage() {
       setNotice(made.length
         ? `Generated ${made.length} draft version${made.length === 1 ? '' : 's'} (${made.map((p: any) => p.serverName).join(', ')}). Nothing is active until they are approved and deployed.`
         : 'The policies already match the list. Nothing was changed.');
-      if (r.taggingError) setResults([`Tagging: ${r.taggingError}`]);
+      const rebased = r.policies.filter((p: any) => p.baselineChanged);
+      setResults([
+        ...(rebased.length ? [`Baseline changed for ${rebased.map((p: any) => p.serverName).join(', ')}: their earlier approvals no longer count. Submit and approve the new drafts.`] : []),
+        ...(r.taggingError ? [`Tagging: ${r.taggingError}`] : [])
+      ]);
       await loadList();
     } catch (e) { setError(lineProblemsText(e)); } finally { setBusy(false); }
   }
@@ -160,6 +183,9 @@ export function ProjectBlueprintsPage() {
     setBusy(false);
   }
 
+  const checkProblems = data?.projectCheck.filter((p) => p.missingNames.length > 0 || p.notCovered.length > 0) ?? [];
+  // with nothing wrong anywhere every project is listed; otherwise only the ones to look at, unless asked for all
+  const checkRows = (checkProblems.length === 0 || showAllChecks ? data?.projectCheck ?? [] : checkProblems).slice(0, CHECK_ROW_LIMIT);
   const drafts = data?.serverNames.filter((n) => n.draft) ?? [];
   const pendings = data?.serverNames.filter((n) => n.pending) ?? [];
   const deployables = data?.serverNames.filter((n) => n.deployable && n.hosts.some((h) => h.enabled)) ?? [];
@@ -253,7 +279,7 @@ export function ProjectBlueprintsPage() {
               <strong>{b.name}</strong>
               <div style={{ fontSize: '12px', color: '#78644e' }}>
                 {b.lineCount} line{b.lineCount === 1 ? '' : 's'}, {b.allProjects ? 'all projects' : `${b.projectCount} project${b.projectCount === 1 ? '' : 's'}`}
-                {b.policySetCount ? `, ${b.policySetCount} policy sets` : ', not generated'}
+                {b.policySetCount ? `, ${b.policySetCount} policy sets` : ', not generated'}{b.baseName ? `, builds on ${b.baseName}` : ''}
               </div>
             </div>
           ))}
@@ -266,10 +292,27 @@ export function ProjectBlueprintsPage() {
             <datalist id="blueprint-server-names">{knownNames.map((n) => <option key={n} value={n} />)}</datalist>
 
             <div className="card" style={{ marginBottom: 16 }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '300px 1fr 300px', gap: 12 }}>
                 <div className="form-group"><label>Name</label><input type="text" value={name} disabled={!canEdit} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="e.g. Standard project" /></div>
                 <div className="form-group"><label>Description (optional)</label><input type="text" value={description} disabled={!canEdit} onChange={(e) => setDescription(e.target.value)} maxLength={1000} /></div>
+                <div className="form-group">
+                  <label title="A policy set with the rules every server gets (for example monitoring and backup). Each generated policy builds on it.">Baseline policy (optional)</label>
+                  <select value={baseId} disabled={!canEdit} onChange={(e) => setBaseId(e.target.value)} aria-label="Baseline policy">
+                    <option value="">None</option>
+                    {baseCandidates.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                  </select>
+                </div>
               </div>
+              {baseId && (
+                <p style={{ fontSize: '12px', color: '#78644e', margin: '6px 0 0' }}>
+                  Every server gets the baseline's rules first, then the rules of this list, in one deployment. Changing the baseline means the policies must be approved again.
+                </p>
+              )}
+              {data?.blueprint.base && !data.blueprint.base.hasApprovedVersion && (
+                <p style={{ fontSize: '13px', color: '#a33', margin: '6px 0 0' }}>
+                  The baseline "{data.blueprint.base.name}" has no approved version yet. Deployments cannot be created until it has one.
+                </p>
+              )}
             </div>
 
             <div className="card" style={{ marginBottom: 16 }}>
@@ -322,21 +365,40 @@ export function ProjectBlueprintsPage() {
                 <input type="radio" checked={!allProjects} disabled={!canEdit} onChange={() => setAllProjects(false)} style={{ width: 'auto' }} />
                 Only the projects ticked below
               </label>
-              {!allProjects && (
-                <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 4 }}>
-                  {availableProjects.length === 0 && <span style={{ color: '#a33', fontSize: '13px' }}>No host has a project yet (Inventory - Projects).</span>}
-                  {[...new Set([...availableProjects.map((g) => g.name), ...projects])].sort().map((g) => {
-                    const known = availableProjects.find((x) => x.name === g);
-                    return (
-                      <label key={g} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: '13px' }}>
-                        <input type="checkbox" checked={projects.has(g)} disabled={!canEdit} style={{ width: 'auto' }}
-                          onChange={(e) => setProjects((prev) => { const next = new Set(prev); if (e.target.checked) next.add(g); else next.delete(g); return next; })} />
-                        {g} <span style={{ color: known ? '#78644e' : '#a33' }}>({known ? `${known.hostCount} host${known.hostCount === 1 ? '' : 's'}` : 'no hosts now'})</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
+              {!allProjects && (() => {
+                const all = [...new Set([...availableProjects.map((g) => g.name), ...projects])].sort();
+                const q = projectSearch.trim().toLowerCase();
+                const matching = q ? all.filter((g) => g.includes(q)) : all;
+                const shown = matching.slice(0, PROJECT_LIST_LIMIT);
+                const hostCounts = new Map(availableProjects.map((x) => [x.name, x.hostCount]));
+                const setMany = (names: string[], on: boolean) => setProjects((prev) => { const next = new Set(prev); for (const n of names) { if (on) next.add(n); else next.delete(n); } return next; });
+                return (
+                  <div style={{ marginTop: 8 }}>
+                    {availableProjects.length === 0 && <span style={{ color: '#a33', fontSize: '13px' }}>No host has a project yet (Inventory - Projects).</span>}
+                    {all.length > 8 && (
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
+                        <input type="text" value={projectSearch} onChange={(e) => setProjectSearch(e.target.value)} placeholder="Search projects" style={{ width: 260 }} aria-label="Search projects" />
+                        {canEdit && <button className="btn-secondary" onClick={() => setMany(matching, true)}>Tick {q ? `the ${matching.length} found` : 'all'}</button>}
+                        {canEdit && <button className="btn-secondary" onClick={() => setMany(matching, false)}>Untick {q ? `the ${matching.length} found` : 'all'}</button>}
+                        <span style={{ fontSize: '13px', color: '#78644e' }}>{projects.size} of {all.length} ticked</span>
+                      </div>
+                    )}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 4, maxHeight: 260, overflowY: 'auto' }}>
+                      {shown.map((g) => {
+                        const count = hostCounts.get(g);
+                        return (
+                          <label key={g} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: '13px' }}>
+                            <input type="checkbox" checked={projects.has(g)} disabled={!canEdit} style={{ width: 'auto' }}
+                              onChange={(e) => setMany([g], e.target.checked)} />
+                            {g} <span style={{ color: count !== undefined ? '#78644e' : '#a33' }}>({count !== undefined ? `${count} host${count === 1 ? '' : 's'}` : 'no hosts now'})</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    {matching.length > shown.length && <p style={{ fontSize: '12px', color: '#78644e' }}>Showing the first {shown.length} of {matching.length}. Search to narrow the list.</p>}
+                  </div>
+                );
+              })()}
               <p style={{ fontSize: '12px', color: '#78644e', marginBottom: 0 }}>
                 The projects decide which servers "Create deployments" targets. The rules themselves are the same for every project.
               </p>
@@ -360,7 +422,7 @@ export function ProjectBlueprintsPage() {
                   </p>
                   {!data.blueprint.generatedCurrent && data.lines.length > 0 && (
                     <div style={{ background: '#fbf1dc', padding: '8px 12px', borderRadius: 6, marginBottom: 8, fontSize: '13px' }}>
-                      {data.blueprint.generatedAt ? 'The list was changed after the policies were generated.' : 'The policies have not been generated yet.'} Click "Generate policies".
+                      {data.blueprint.generatedAt ? 'The list or the baseline was changed after the policies were generated.' : 'The policies have not been generated yet.'} Click "Generate policies".
                     </div>
                   )}
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
@@ -423,13 +485,36 @@ export function ProjectBlueprintsPage() {
                           <td>{versionText(n)}</td>
                           <td>{n.inbound > 0 ? `${n.inbound} line${n.inbound === 1 ? '' : 's'}` : <span style={{ color: '#a33' }} title="No line has this server as destination">nothing (only management SSH)</span>}</td>
                           <td style={{ fontSize: '13px' }}>
-                            {n.hosts.length === 0 ? <span style={{ color: '#a33' }}>none</span> : n.hosts.map((h) => (
-                              <div key={h.id}>
-                                {h.hostname} <span style={{ color: '#78644e' }}>({h.mgmtIp})</span>
-                                {!h.enabled && <span style={{ color: '#a33' }}> disabled</span>}
-                                {h.enabled && !h.tagged && <span style={{ color: '#a33' }} title="The auto-tagging rule has not run for this server yet; it runs every 5 minutes"> tag pending</span>}
-                              </div>
-                            ))}
+                            {n.hosts.length === 0 ? <span style={{ color: '#a33' }}>none</span> : (() => {
+                              const enabled = n.hosts.filter((h) => h.enabled).length;
+                              const untagged = n.hosts.filter((h) => h.enabled && !h.tagged).length;
+                              const folded = n.hosts.length > HOST_LIST_INLINE && !openHosts.has(n.name);
+                              const list = openHosts.has(n.name) ? n.hosts.slice(0, HOST_LIST_LIMIT) : n.hosts.slice(0, HOST_LIST_INLINE);
+                              return (
+                                <>
+                                  {n.hosts.length > HOST_LIST_INLINE && (
+                                    <div>
+                                      <strong>{n.hosts.length}</strong> servers in {new Set(n.hosts.map((h) => h.project)).size} projects
+                                      {enabled < n.hosts.length && <span style={{ color: '#a33' }}>, {n.hosts.length - enabled} disabled</span>}
+                                      {untagged > 0 && <span style={{ color: '#a33' }} title="The auto-tagging rule has not run for these servers yet; it runs every 5 minutes">, {untagged} tag pending</span>}
+                                      {' '}<button className="btn-secondary" style={{ padding: '1px 8px', fontSize: '12px' }} onClick={() => setOpenHosts((prev) => { const next = new Set(prev); if (next.has(n.name)) next.delete(n.name); else next.add(n.name); return next; })}>{folded ? 'Show' : 'Hide'}</button>
+                                    </div>
+                                  )}
+                                  {(!folded || n.hosts.length <= HOST_LIST_INLINE) && (
+                                    <div style={{ maxHeight: 220, overflowY: 'auto' }}>
+                                      {list.map((h) => (
+                                        <div key={h.id}>
+                                          {h.hostname} <span style={{ color: '#78644e' }}>({h.mgmtIp})</span>
+                                          {!h.enabled && <span style={{ color: '#a33' }}> disabled</span>}
+                                          {h.enabled && !h.tagged && <span style={{ color: '#a33' }} title="The auto-tagging rule has not run for this server yet; it runs every 5 minutes"> tag pending</span>}
+                                        </div>
+                                      ))}
+                                      {n.hosts.length > list.length && <div style={{ color: '#78644e' }}>... and {n.hosts.length - list.length} more (Inventory - Hosts, filter by tag {n.tag})</div>}
+                                    </div>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </td>
                         </tr>
                       ))}
@@ -447,6 +532,14 @@ export function ProjectBlueprintsPage() {
                   <h3 style={{ marginTop: 0 }}>4. Check the projects</h3>
                   {data.projectCheck.length === 0 && <p style={{ color: '#a33', fontSize: '13px' }}>No project is selected, so "Create deployments" has no servers to target.</p>}
                   {data.projectCheck.length > 0 && (
+                    <p style={{ fontSize: '13px', marginTop: 0 }}>
+                      {data.projectCheck.length} project{data.projectCheck.length === 1 ? '' : 's'} selected, {checkProblems.length === 0 ? 'all complete.' : <span style={{ color: '#a33' }}>{checkProblems.length} with something to look at.</span>}
+                      {data.projectCheck.length > checkProblems.length && checkProblems.length > 0 && (
+                        <> <button className="btn-secondary" style={{ padding: '1px 8px', fontSize: '12px' }} onClick={() => setShowAllChecks((v) => !v)}>{showAllChecks ? 'Show only those' : 'Show all projects'}</button></>
+                      )}
+                    </p>
+                  )}
+                  {checkRows.length > 0 && (
                     <table style={{ width: '100%' }}>
                       <thead>
                         <tr>
@@ -457,12 +550,12 @@ export function ProjectBlueprintsPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {data.projectCheck.map((p) => (
+                        {checkRows.map((p) => (
                           <tr key={p.project}>
                             <td><strong>{p.project}</strong></td>
                             <td>{p.hostCount}</td>
                             <td style={{ fontSize: '13px' }}>{p.missingNames.length ? <span style={{ color: '#a33' }}>{p.missingNames.join(', ')}</span> : 'none'}</td>
-                            <td style={{ fontSize: '13px' }}>{p.notCovered.length ? <span style={{ color: '#a33' }} title="These servers get no policy from this blueprint">{p.notCovered.join(', ')}</span> : 'none'}</td>
+                            <td style={{ fontSize: '13px' }}>{p.notCovered.length ? <span style={{ color: '#a33' }} title="These servers get no policy from this blueprint">{shortList(p.notCovered)}</span> : 'none'}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -470,7 +563,7 @@ export function ProjectBlueprintsPage() {
                   )}
                   {data.hostsWithoutProject.length > 0 && (
                     <p style={{ fontSize: '13px', color: '#a33', marginBottom: 0 }}>
-                      Servers with a name from the list but no project (not covered): {data.hostsWithoutProject.join(', ')}.
+                      Servers with a name from the list but no project (not covered): {shortList(data.hostsWithoutProject)}.
                     </p>
                   )}
                 </div>

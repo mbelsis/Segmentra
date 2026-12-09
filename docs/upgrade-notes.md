@@ -2,6 +2,12 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Release with migration 066 (blueprint baseline)
+
+- Migration 066 adds `project_blueprints.base_policy_set_id`. Existing blueprints have no baseline and behave as before.
+- If you had set "Builds on" by hand on policy sets a blueprint generated: choose the same policy set as the blueprint's **Baseline policy** before the next "Generate policies". A blueprint without a baseline removes a hand-set one from its policy sets when it generates.
+- Policy Sets has new filters: Project, Made by, Versions.
+
 ## Release with migration 065 ("project group" is now "project")
 
 - The feature first released as "project groups" is called **projects** everywhere: Inventory → Projects, the host field **Project**, the rule option **Same project only**.
