@@ -217,6 +217,7 @@ An import returns `{ dryRun, action, policySetId, name, versionId, versionNumber
 ## Not supported yet
 
 - The **Builds on** link of a layered policy set: a document carries the set's own rules only. Set the base in Segmentra; an import never changes it.
+- The **Add-on policy** switch of a policy set: an export of an add-on policy is an ordinary document, and an import creates an ordinary policy set. Tick the switch in Segmentra before a version is approved; an import never changes it on an existing set.
 - Segmentra pulling documents from a Git repository by itself (use CI, as above).
 - Managing hosts, tags, VLANs, IoT assets, templates or schedules as code, and deleting or renaming policy sets from a document.
 - A published JSON Schema for editor completion (the format is validated by the server).
