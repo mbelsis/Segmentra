@@ -2,6 +2,11 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Release with migration 067 (not part of a project)
+
+- Migration 067 replaces the SQL function `segmentra_host_project` (one extra case) and adds `discovery_profiles.host_project`. Existing hosts and profiles behave as before.
+- New: **Not part of a project** in the host form, and **Project of the hosts found** on discovery profiles.
+
 ## Release with migration 066 (blueprint baseline)
 
 - Migration 066 adds `project_blueprints.base_policy_set_id`. Existing blueprints have no baseline and behave as before.

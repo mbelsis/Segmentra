@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 
 import { pool } from '../../db/pool.js';
+import { projectOverrideSchema } from '../../services/host-projects.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { createAuditEvent } from '../../services/audit.js';
 import {
@@ -41,6 +42,8 @@ const profileSchema = z.object({
   /** null = manual only */
   scheduleIntervalMinutes: z.number().int().min(1).max(525600).nullable().default(null),
   defaultTagName: z.string().trim().min(1).max(100).default('new-server'),
+  /** Project of the hosts this profile imports: null = automatic (from the hostname), "-" = not part of a project, or a project name. */
+  hostProject: projectOverrideSchema.nullable().default(null),
   targets: z.array(targetSchema).min(1, 'add at least one target set').max(20)
 });
 
@@ -136,11 +139,11 @@ discoveryRouter.post('/profiles', requireRole('admin'), async (req, res) => {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `INSERT INTO discovery_profiles (name, enabled, schedule_interval_minutes, default_tag_name, next_run_at, created_by)
+      `INSERT INTO discovery_profiles (name, enabled, schedule_interval_minutes, default_tag_name, next_run_at, created_by, host_project)
        VALUES ($1, $2, $3::int, $4,
-               CASE WHEN $3::int IS NULL THEN NULL ELSE now() + make_interval(mins => $3::int) END, $5)
+               CASE WHEN $3::int IS NULL THEN NULL ELSE now() + make_interval(mins => $3::int) END, $5, $6)
        RETURNING id`,
-      [b.name, b.enabled, b.scheduleIntervalMinutes, b.defaultTagName, req.auth!.userId]
+      [b.name, b.enabled, b.scheduleIntervalMinutes, b.defaultTagName, req.auth!.userId, b.hostProject]
     );
     id = rows[0].id;
     await writeTargets(client, id, b.targets);
@@ -178,7 +181,7 @@ discoveryRouter.put('/profiles/:id', requireRole('admin'), async (req, res) => {
     // Recompute next_run_at only when the schedule changes or the profile is (re-)enabled.
     const { rows } = await client.query(
       `UPDATE discovery_profiles p
-          SET name = $2, enabled = $3, schedule_interval_minutes = $4::int, default_tag_name = $5, updated_at = now(),
+          SET name = $2, enabled = $3, schedule_interval_minutes = $4::int, default_tag_name = $5, host_project = $6, updated_at = now(),
               next_run_at = CASE
                 WHEN $4::int IS NULL THEN NULL
                 WHEN p.schedule_interval_minutes IS DISTINCT FROM $4::int OR p.next_run_at IS NULL OR (NOT p.enabled AND $3)
@@ -186,7 +189,7 @@ discoveryRouter.put('/profiles/:id', requireRole('admin'), async (req, res) => {
                 ELSE p.next_run_at END
         WHERE p.id = $1
         RETURNING p.id`,
-      [req.params.id, b.name, b.enabled, b.scheduleIntervalMinutes, b.defaultTagName]
+      [req.params.id, b.name, b.enabled, b.scheduleIntervalMinutes, b.defaultTagName, b.hostProject]
     );
     if (!rows[0]) {
       await client.query('ROLLBACK');

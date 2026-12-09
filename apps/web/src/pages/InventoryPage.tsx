@@ -918,7 +918,8 @@ export function InventoryPage() {
                     }}
                   >
                     <option value="">Automatic: read it from the hostname{hostDerivedProject ? ` (${hostDerivedProject})` : ''}</option>
-                    {[...new Set([...projectNames, ...(hostProjectOverride && !hostProjectNew ? [hostProjectOverride] : [])])].sort().map((g) => (
+                    <option value="-">Not part of a project</option>
+                    {[...new Set([...projectNames, ...(hostProjectOverride && hostProjectOverride !== '-' && !hostProjectNew ? [hostProjectOverride] : [])])].sort().map((g) => (
                       <option key={g} value={g}>{g}</option>
                     ))}
                     <option value="__new__">Add a new project...</option>
@@ -932,7 +933,10 @@ export function InventoryPage() {
                   {hostProjectNew && projectNames.includes(hostProjectOverride.trim()) && (
                     <small style={{ display: 'block' }}>This project already exists; the host will join it.</small>
                   )}
-                  <small>Leave on Automatic unless the hostname does not show the project. Rules with "Same project only" allow only hosts of the same project. Pick an existing project to avoid spelling differences; names are stored in lower case.</small>
+                  {hostProjectOverride === '-' && !hostProjectNew && (
+                    <small style={{ display: 'block' }}>This server belongs to no project, whatever its hostname looks like. Blueprints and "Same project only" rules do not cover it. You can change this later.</small>
+                  )}
+                  <small>Leave on Automatic unless the hostname does not show the project, or choose "Not part of a project" for a server that only looks like it belongs to one. Rules with "Same project only" allow only hosts of the same project. Pick an existing project to avoid spelling differences; names are stored in lower case.</small>
                 </div>
               )}
               <div className="form-group">
@@ -1284,6 +1288,7 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                     <td>
                       <strong>{h.hostname}</strong>
                       {h.project && <div title={h.project_override ? 'Project (set by hand)' : 'Project (from the hostname)'} style={{ fontSize: '11px', color: '#78644e' }}>project: {h.project}</div>}
+                      {h.project_override === '-' && <div title="Set by hand: this server belongs to no project" style={{ fontSize: '11px', color: '#78644e' }}>not part of a project</div>}
                     </td>
                     <td>{h.mgmt_ip || '-'}</td>
                     <td><code>{h.ssh_port || 22}</code></td>

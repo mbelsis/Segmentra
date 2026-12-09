@@ -132,6 +132,11 @@ export function DiscoveryTab(props: {
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('manual');
   const [customMinutes, setCustomMinutes] = useState('30');
   const [defaultTagName, setDefaultTagName] = useState('new-server');
+  // Project of the hosts found: '' = automatic (from the hostname), '-' = not part of a project, or a project name
+  const [hostProject, setHostProject] = useState('');
+  const [hostProjectNew, setHostProjectNew] = useState(false);
+  const [projectNames, setProjectNames] = useState<string[]>([]);
+  useEffect(() => { api.projects().then((r) => setProjectNames(r.projects.map((p) => p.name))).catch(() => {}); }, []);
   const [targets, setTargets] = useState<TargetForm[]>([emptyTarget()]);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -227,6 +232,8 @@ export function DiscoveryTab(props: {
     setScheduleMode('manual');
     setCustomMinutes('30');
     setDefaultTagName('new-server');
+    setHostProject('');
+    setHostProjectNew(false);
     setTargets([emptyTarget()]);
     setFormError(null);
     setNewCredFor(null);
@@ -250,6 +257,8 @@ export function DiscoveryTab(props: {
     else if (['15', '60', '360', '1440'].includes(String(m))) setScheduleMode(String(m) as ScheduleMode);
     else { setScheduleMode('custom'); setCustomMinutes(String(m)); }
     setDefaultTagName(p.default_tag_name || 'new-server');
+    setHostProject(p.host_project || '');
+    setHostProjectNew(false);
     setTargets((p.targets || []).map((t: any) => ({
       key: targetKeySeq++,
       sshCredentialId: t.sshCredentialId,
@@ -287,11 +296,14 @@ export function DiscoveryTab(props: {
     const minutes = scheduleMinutes();
     if (minutes === 'invalid') { setFormError('Custom schedule must be a whole number of minutes (1 to 525600).'); return; }
     if (!name.trim()) { setFormError('Profile name is required.'); return; }
+    const project = hostProject.trim().toLowerCase();
+    if (hostProjectNew && !/^[a-z0-9][a-z0-9._-]*$/.test(project)) { setFormError('Project name: lower-case letters, digits, dots, hyphens and underscores, starting with a letter or digit.'); return; }
     const body = {
       name: name.trim(),
       enabled,
       scheduleIntervalMinutes: minutes,
       defaultTagName: defaultTagName.trim() || 'new-server',
+      hostProject: project || null,
       targets: targets.map(t => ({
         sshCredentialId: t.sshCredentialId,
         sshPort: parseInt(t.sshPort, 10) || 22,
@@ -466,6 +478,28 @@ export function DiscoveryTab(props: {
               <label>Tag for imported hosts</label>
               <input type="text" value={defaultTagName} onChange={e => setDefaultTagName(e.target.value)} placeholder="new-server" />
               <small>Created if it does not exist.</small>
+            </div>
+            <div className="form-group">
+              <label>Project of the hosts found</label>
+              <select
+                value={hostProjectNew ? '__new__' : hostProject}
+                onChange={(e) => {
+                  if (e.target.value === '__new__') { setHostProjectNew(true); setHostProject(''); }
+                  else { setHostProjectNew(false); setHostProject(e.target.value); }
+                }}
+                aria-label="Project of the hosts found"
+              >
+                <option value="">Automatic: read it from each hostname</option>
+                <option value="-">Not part of a project</option>
+                {[...new Set([...projectNames, ...(hostProject && hostProject !== '-' && !hostProjectNew ? [hostProject] : [])])].sort().map((g) => (
+                  <option key={g} value={g}>{g}</option>
+                ))}
+                <option value="__new__">Add a new project...</option>
+              </select>
+              {hostProjectNew && (
+                <input type="text" value={hostProject} onChange={(e) => setHostProject(e.target.value.toLowerCase())} placeholder="new project name" maxLength={253} style={{ marginTop: 6 }} />
+              )}
+              <small>Applies to hosts imported from now on; it can be changed later on each host.</small>
             </div>
             <div className="form-group">
               <label>Status</label>
@@ -656,6 +690,7 @@ export function DiscoveryTab(props: {
                     <td>
                       <strong>{p.name}</strong>
                       <div style={{ fontSize: '0.8em', color: '#666' }}>tag: <code>{p.default_tag_name}</code></div>
+                      <div style={{ fontSize: '0.8em', color: '#666' }}>project: {p.host_project === '-' ? 'not part of a project' : p.host_project ? <code>{p.host_project}</code> : 'automatic'}</div>
                     </td>
                     <td style={{ fontSize: '0.9em' }}>
                       {describeSchedule(p.schedule_interval_minutes)}
