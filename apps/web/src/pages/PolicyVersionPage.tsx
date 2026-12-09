@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, Link } from 'react-router-dom';
 
 import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
@@ -25,6 +25,31 @@ export function PolicyVersionPage() {
   const [showAddRule, setShowAddRule] = useState(false);
   const [editingRule, setEditingRule] = useState<string | null>(null);
   const [error, setError] = useState<string>('');
+  // "Add from templates": the list of rule set templates, the ticked ones, and what the last import did
+  const [templatePicker, setTemplatePicker] = useState<any[] | null>(null);
+  const [pickedTemplates, setPickedTemplates] = useState<string[]>([]);
+  const [templateNotice, setTemplateNotice] = useState('');
+  const [addingTemplates, setAddingTemplates] = useState(false);
+
+  async function openTemplatePicker() {
+    setError(''); setTemplateNotice(''); setPickedTemplates([]);
+    try { setTemplatePicker((await api.templates.list()).templates); } catch (e) { setError(errorMessage(e)); }
+  }
+
+  async function addFromTemplates() {
+    if (!versionId || pickedTemplates.length === 0) return;
+    setAddingTemplates(true); setError('');
+    try {
+      const r = await api.addRulesFromTemplates(versionId, pickedTemplates);
+      const parts = [`${r.rulesAdded} rule${r.rulesAdded === 1 ? '' : 's'} added at the end of the list.`];
+      if (r.skippedDuplicates) parts.push(`${r.skippedDuplicates} left out because this version already has ${r.skippedDuplicates === 1 ? 'it' : 'them'}.`);
+      if (r.skippedMissing.length) parts.push(`${r.skippedMissing.length} left out: ${r.skippedMissing.join('; ')}.`);
+      setTemplateNotice(parts.join(' '));
+      setTemplatePicker(null);
+      await loadData();
+    } catch (e) { setError(errorMessage(e)); }
+    setAddingTemplates(false);
+  }
 
   // Form state
   const [formOrderIndex, setFormOrderIndex] = useState(0);
@@ -361,7 +386,10 @@ export function PolicyVersionPage() {
         <div className="card-header">
           <h3>Firewall Rules</h3>
           {canEdit && (
-            <button onClick={() => { resetForm(); setShowAddRule(true); }} className="btn-primary">+ Add Rule</button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button onClick={openTemplatePicker} title="Copy the rules of one or more rule set templates into this version">+ Add from templates</button>
+              <button onClick={() => { resetForm(); setShowAddRule(true); }} className="btn-primary">+ Add Rule</button>
+            </div>
           )}
           {!isEditableStatus && (
             <span style={{ color: '#666', fontStyle: 'italic' }}>Rules cannot be edited for {version.status} versions</span>
@@ -373,6 +401,44 @@ export function PolicyVersionPage() {
         <div style={{ padding: '8px 12px', background: '#f7f4ef', borderRadius: 6, marginBottom: 12, fontSize: '12.5px', color: '#78644e', borderLeft: '3px solid #d4c9b8' }}>
           <strong>Baseline rules applied automatically:</strong> Loopback allow, established/related connections, and management SSH access on each host's SSH port (from the configured management VLAN, or from any source if none is configured) are added by the compiler at deploy time. Define only your application-specific rules here.
         </div>
+
+        {templateNotice && (
+          <div style={{ padding: '8px 12px', background: '#eef5ea', borderRadius: 6, marginBottom: 12, fontSize: '13px' }}>
+            {templateNotice} <button className="btn-small" onClick={() => setTemplateNotice('')}>dismiss</button>
+          </div>
+        )}
+
+        {templatePicker && canEdit && (
+          <div className="rule-form" id="template-picker">
+            <h4>Add rules from rule set templates</h4>
+            <p style={{ fontSize: '12.5px', color: '#78644e', marginTop: 0 }}>
+              Tick one or more templates. Their rules are <strong>copied</strong> to the end of this version's list; you can then edit, reorder or delete them like any rule.
+              A rule this version already has is not added twice. Changing a template later does not change this policy.
+            </p>
+            {templatePicker.length === 0 && (
+              <div style={{ fontSize: '13px', color: '#78644e' }}>There are no rule set templates yet. Create one under <Link to="/policy-templates">Templates → Rule Set Templates</Link>.</div>
+            )}
+            <div style={{ display: 'grid', gap: 4, maxHeight: 260, overflowY: 'auto' }}>
+              {templatePicker.map((t: any) => {
+                const count = parseInt(t.rule_count) || 0;
+                return (
+                  <label key={t.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '13px', opacity: count === 0 ? 0.5 : 1 }}>
+                    <input type="checkbox" disabled={count === 0} checked={pickedTemplates.includes(t.id)}
+                      onChange={e => setPickedTemplates(prev => e.target.checked ? [...prev, t.id] : prev.filter(x => x !== t.id))} />
+                    <strong>{t.name}</strong>
+                    <span style={{ color: '#78644e' }}>{count === 0 ? 'no rules' : `${count} rule${count === 1 ? '' : 's'}`}{t.category ? ` · ${t.category}` : ''}{t.description ? ` · ${t.description}` : ''}</span>
+                  </label>
+                );
+              })}
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+              <button className="btn-primary" disabled={addingTemplates || pickedTemplates.length === 0} onClick={addFromTemplates}>
+                {pickedTemplates.length === 0 ? 'Add rules' : `Add the rules of ${pickedTemplates.length} template${pickedTemplates.length === 1 ? '' : 's'}`}
+              </button>
+              <button onClick={() => setTemplatePicker(null)}>Cancel</button>
+            </div>
+          </div>
+        )}
 
         {showAddRule && canEdit && (
           <div className="rule-form">
@@ -755,7 +821,7 @@ export function PolicyVersionPage() {
             {rules.length === 0 && (
               <tr>
                 <td colSpan={colCount} className="empty-state">
-                  No rules yet. {canEdit && 'Click "Add Rule" to create one.'}
+                  No rules yet. {canEdit && 'Click "Add Rule" to write one, or "Add from templates" to copy a ready-made set.'}
                 </td>
               </tr>
             )}

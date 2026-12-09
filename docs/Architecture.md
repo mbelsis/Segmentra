@@ -289,6 +289,8 @@ Policy set names are unique ignoring case (`409 policy_set_name_taken` on create
   - Returns: `{ diff: Array<{ hostId, hostname, changes: { newAllows, removedAllows, newDenies, removedDenies }, summary }> }`
 
 #### Policy Templates (read: all roles; write: `operator`, `admin`)
+The UI calls these Rule Set Templates.
+- `POST /policy-versions/:versionId/rules/from-templates` — Body: `{ templateIds: [...] }` (1–20). Copies the templates' rules to the end of a DRAFT/REJECTED version; rules it already has, or whose reference no longer exists, are left out (`rulesAdded`, `skippedDuplicates`, `skippedMissing`). Template authors become editors of the version
 - `GET /policy-templates` — templates with rule and instantiation counts
 - `GET /policy-templates/categories`
 - `GET /policy-templates/:id`

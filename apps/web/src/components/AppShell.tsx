@@ -60,7 +60,7 @@ export function AppShell() {
         <div className="nav-subgroup" role="group" aria-label="Templates">
           <div className="nav-subgroup-title">Templates</div>
           <NavLink to="/project-blueprints">Project Templates</NavLink>
-          <NavLink to="/policy-templates">Tag Templates</NavLink>
+          <NavLink to="/policy-templates">Rule Set Templates</NavLink>
         </div>
         {isApprover && <NavLink to="/approvals">Approvals{pendingCount > 0 && <span className="nav-badge" title="Versions waiting for review">{pendingCount}</span>}</NavLink>}
         {isViewer && <NavLink to="/deployments">Deployments</NavLink>}

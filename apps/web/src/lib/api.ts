@@ -296,6 +296,10 @@ export const api = {
     request<{ rule: any }>(`/policy-versions/${versionId}/rules`, { method: 'POST', body: JSON.stringify(b) }),
   updateRule: (ruleId: string, b: any) =>
     request<{ rule: any }>(`/policy-rules/${ruleId}`, { method: 'PUT', body: JSON.stringify(b) }),
+  /** Appends copies of the rules of one or more rule set templates to a draft version. */
+  addRulesFromTemplates: (versionId: string, templateIds: string[]) =>
+    request<{ rules: any[]; rulesAdded: number; skippedDuplicates: number; skippedMissing: string[] }>(
+      `/policy-versions/${versionId}/rules/from-templates`, { method: 'POST', body: JSON.stringify({ templateIds }) }),
   deleteRule: (ruleId: string) =>
     request<{ ok: boolean }>(`/policy-rules/${ruleId}`, { method: 'DELETE' }),
   /** Submit for approval. A version without rules is refused (400 empty_version) unless allowEmpty is true. */
