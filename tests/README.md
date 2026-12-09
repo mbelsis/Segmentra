@@ -2,6 +2,26 @@
 
 This directory contains security regression checks and the Docker-based integration test flow for Segmentra's SSH deployment path.
 
+## Tools the tests need
+
+The unit and regression tests (`node --test tests/*.test.mjs`) need only Node.js and a build. The integration tests need more:
+
+| Tool | Needed by | Install on macOS (Homebrew) |
+|---|---|---|
+| **Docker** (Docker Desktop on macOS) | every integration test and lab | [docker.com](https://www.docker.com/products/docker-desktop/) |
+| **VirtualBox** | `npm run test:integration:expiry-vm` (policy expiry with real kernel reboots on virtual machines) | `brew install --cask virtualbox` |
+| **Vagrant** | `npm run test:integration:expiry-vm` (creates and starts the VirtualBox machines) | `brew install --cask vagrant` |
+| **kind** | `npm run test:lab:k8s` and `npm run test:integration:k8s` (a Kubernetes cluster in Docker) | `brew install kind` |
+| kubectl | `npm run test:integration:k8s` only (the lab does not need it) | `brew install kubectl` |
+| cilium-cli | `npm run test:integration:k8s -- cilium` only | `brew install cilium-cli` |
+
+Notes:
+
+- The VirtualBox and Vagrant installers ask for an administrator password, and macOS may ask you to allow VirtualBox's system software under **System Settings → Privacy & Security**. Check with `VBoxManage --version` and `vagrant --version`: a `VBoxManage` command left behind by an older installation prints "No such file or directory" until VirtualBox is installed again.
+- The first `expiry-vm` run downloads the virtual machine images (Debian 12 and Rocky 9, arm64 on Apple silicon); allow extra time and a few gigabytes of disk.
+- On Linux, install the same tools from your distribution or from each project's own packages.
+- A test whose tool is missing fails at its first step with the tool's name; the other tests are not affected.
+
 ## Overview
 
 Segmentra includes a Docker-based integration test for the SSH deployment path. If you want to validate a new local version of the app, you can run the starter script from the repository root:
