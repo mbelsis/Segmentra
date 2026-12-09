@@ -20,6 +20,38 @@ export class TemplateInstantiateError extends Error {
 /** Audit actions that change a template's content (TEMPLATE_INSTANTIATE / TEMPLATE_DELETE do not). */
 export const TEMPLATE_EDIT_ACTIONS = ['TEMPLATE_CREATE', 'TEMPLATE_UPDATE', 'TEMPLATE_RULE_CREATE', 'TEMPLATE_RULE_UPDATE', 'TEMPLATE_RULE_DELETE'];
 
+/** What makes two rules the same rule, whatever their position or comment. */
+export function ruleContentKey(r: any): string {
+  const list = (v: unknown) => (Array.isArray(v) ? [...v].map(String).sort().join(',') : '');
+  const forward = r.direction === 'FORWARD';
+  return [
+    r.direction, r.action, r.protocol, normalizePorts(r.ports) ?? '',
+    r.source_type, normalizeReferenceValue(r.source_type, r.source_value),
+    forward ? r.destination_type ?? '' : '', forward ? normalizeReferenceValue(r.destination_type, r.destination_value) ?? '' : '',
+    r.source_type === 'TAG' && r.source_same_project === true ? 'same_project' : '',
+    r.use_policy_interface_scope === false ? `${r.interface_scope_type ?? ''}|${list(r.interface_scope_roles)}|${list(r.interface_scope_names)}` : 'policy_scope',
+    r.log_mode ?? ''
+  ].join('\u0001');
+}
+
+/**
+ * The rules of one or more templates as they would be appended to a version: after its last rule, in template
+ * order, leaving out a rule the version (or an earlier template of the same request) already has.
+ */
+export function templateRulesToAppend(existingRules: any[], templateRules: any[]): { rules: Array<{ rule: any; orderIndex: number }>; skippedDuplicates: number } {
+  const seen = new Set(existingRules.map(ruleContentKey));
+  let next = existingRules.reduce((max, r) => Math.max(max, Number(r.order_index)), -1) + 1;
+  const rules: Array<{ rule: any; orderIndex: number }> = [];
+  let skippedDuplicates = 0;
+  for (const rule of templateRules) {
+    const key = ruleContentKey(rule);
+    if (seen.has(key)) { skippedDuplicates++; continue; }
+    seen.add(key);
+    rules.push({ rule, orderIndex: next++ });
+  }
+  return { rules, skippedDuplicates };
+}
+
 /**
  * Everyone who wrote this template: its creator, its latest editor, and every actor of a template edit in the audit
  * log (entity policy_template, the template id). There is no editor table for templates; the audit log is complete

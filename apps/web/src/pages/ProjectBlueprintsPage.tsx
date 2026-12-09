@@ -253,8 +253,8 @@ export function ProjectBlueprintsPage() {
           Servers without a project are not covered. Nothing changes on a firewall until step 5.
         </p>
         <p style={{ fontSize: '13px', color: '#78644e', margin: '6px 0 0' }}>
-          <strong>Project template or tag template?</strong> Use a project template when several kinds of server in a project must talk to each other and the same layout repeats in many projects.
-          Use a <Link to="/policy-templates">tag template</Link> when you only need a ready-made set of rules for one kind of server (one tag).
+          <strong>Project template or rule set template?</strong> A project template builds whole policies for the servers of a project from their hostnames.
+          A <Link to="/policy-templates">rule set template</Link> is only a ready-made list of rules that you copy into a policy you write yourself.
         </p>
       </div>
       {error && <div className="error-banner" style={{ marginBottom: 12 }}>{error}</div>}

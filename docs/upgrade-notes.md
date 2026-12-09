@@ -2,10 +2,12 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
-## Templates menu: Project Templates and Tag Templates
+## Templates menu: Project Templates and Rule Set Templates
 
-- The menu entry **Templates** is now a group with two entries: **Project Templates** (the screen first released as "Project Blueprints") and **Tag Templates** (the existing Templates screen). Both pages open with a short explanation and a five-step flow.
-- Only the names on the screens and in the documentation changed. Addresses, API paths (`/api/project-blueprints`, `/api/templates`), tables and audit actions keep their names, so nothing needs updating.
+- The menu entry **Templates** is now a group with two entries: **Project Templates** (the screen first released as "Project Blueprints") and **Rule Set Templates** (the existing Templates screen). Both pages open with a short explanation and a five-step flow.
+- New: **Add from templates** in the rule editor of a DRAFT or REJECTED policy version copies the rules of one or more rule set templates into it (`POST /api/policy-versions/:id/rules/from-templates`, body `{ "templateIds": [...] }`, operator or admin, audit action `POLICY_RULES_FROM_TEMPLATE`). Rules the version already has are not added twice. The authors of the templates become editors of the version and cannot approve it.
+- On Rule Set Templates, "Instantiate" is now called **Generate policy** and is disabled while a template has no rules; a new template opens at once so its rules can be added. Existing templates, target tags and auto-apply work as before.
+- Only names on the screens and in the documentation changed otherwise. Addresses, API paths (`/api/project-blueprints`, `/api/policy-templates`), tables and audit actions keep their names, so nothing needs updating. No migration.
 - Policy sets generated from now on say "Generated from project template ..." in their description; the next "Generate policies" updates the description of existing ones without creating a version.
 
 ## Release with migration 067 (not part of a project)

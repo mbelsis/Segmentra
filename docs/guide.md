@@ -11,7 +11,7 @@ This guide walks through every step of using Segmentra — from initial setup to
 3. [Building Your Inventory](#3-building-your-inventory)
 4. [Auto-Tagging with Rules](#4-auto-tagging-with-rules)
 5. [Creating Firewall Policies](#5-creating-firewall-policies)
-6. [Using Tag Templates](#6-using-tag-templates)
+6. [Using Rule Set Templates](#6-using-rule-set-templates)
 7. [Visual Topology Design](#7-visual-topology-design)
 8. [Approval Workflow](#8-approval-workflow)
 9. [Deploying Policies](#9-deploying-policies)
@@ -423,32 +423,53 @@ A rule that allows "from tag `worker`" normally means every host with that tag, 
 
 ---
 
-## 6. Using Tag Templates
+## 6. Using Rule Set Templates
 
-A tag template is a reusable set of rules for one kind of server (for example "Web Server"), usually the servers that carry one tag. It is not a policy: you create a policy set from it, which is then approved and deployed as usual. The screen is **Policies → Templates → Tag Templates** (it was called Templates, or Policy Templates, before).
+A rule set template is a named list of firewall rules, nothing more. It is not tied to servers or tags and is never deployed itself. You use it while writing a policy: **Add from templates** copies the rules of one or more templates into the draft. The screen is **Policies → Templates → Rule Set Templates** (it was called Templates, or Policy Templates, before).
 
-If several kinds of server in a project must talk to each other and the same layout repeats in many projects, use a [project template](#project-templates-one-list-of-who-may-talk-to-whom-for-every-project) instead.
+Typical templates: "Monitoring" (the ports your monitoring needs), "Backup", "Web server standard".
+
+Which tool for which job:
+
+| You want | Use |
+|---|---|
+| A policy for all servers with a tag | A policy set (Policy Sets) |
+| Policies for the servers of a project, by hostname | A [project template](#project-templates-one-list-of-who-may-talk-to-whom-for-every-project) |
+| Ready-made rules to copy into policies you write | A rule set template |
+| Rules that are the same everywhere and follow every change | A baseline policy set ("Builds on") |
 
 ### Step 1: Create a Template
 
-Go to **Templates → Tag Templates** in the sidebar:
+Go to **Templates → Rule Set Templates** in the sidebar:
 
 1. Click **+ New Template**
 2. **Name:** e.g., "Web Server Standard"
-3. **Category:** e.g., "Application Servers"
-4. **Target Tag:** (optional) Select `web-server` — enables auto-apply
-5. **Auto-Apply:** Enable if you want DRAFT policies created automatically when hosts gain this tag
+3. **Category:** (optional) e.g., "Application Servers"
+
+The new template opens at once so you can add its rules. Target tag and auto-apply are only needed for the Generate policy shortcut below.
 
 ### Step 2: Add Template Rules
 
-Click the template and add rules (same fields as policy rules, including FORWARD rules with a destination):
+Add rules (same fields as policy rules, including FORWARD rules with a destination):
 - Allow TCP 80,443 IN from 0.0.0.0/0
 - Allow TCP 53 OUT to DNS servers
 - Allow TCP 443 OUT for package updates
 
-### Step 3: Generate policy
+### Step 3: Add the rules to a policy
 
-Click **Generate policy** (called Instantiate before) to create a real policy set + version + rules from the template. The created version starts in DRAFT status and goes through the normal approval workflow. A HOST_LIST instantiation needs at least one host (`400 host_ids_required`).
+Open a DRAFT (or REJECTED) version of any policy set and click **+ Add from templates**. Tick one or more templates and confirm:
+
+- The rules are **copied** to the end of the version's rule list, in the order of the templates. From then on they are ordinary rules: edit, reorder or delete them.
+- A rule the version already has is not added twice (the same direction, action, protocol, ports, source, destination, interface scope and logging). This also applies when two templates contain the same rule.
+- A rule whose tag, VLAN, host or IoT asset no longer exists is left out, and the message says so.
+- Changing a template later does not change policies that already copied from it. If rules must stay identical everywhere, put them in a baseline policy set instead.
+- Everyone who wrote one of the templates is recorded as an editor of the version, so none of them can approve it.
+
+The version is then submitted, approved and deployed like any other.
+
+### Shortcut: Generate policy
+
+**Generate policy** (called Instantiate before) creates a new policy set with a DRAFT version straight from one template. It needs to know which servers the new policy covers: the template's target tag, or a host list (`400 host_ids_required` without either). It is disabled while the template has no rules.
 
 ### Auto-Apply
 

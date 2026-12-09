@@ -8,6 +8,7 @@ import { RULE_ORDER_SQL, lockEditableVersion, recordPolicyVersionEditor } from '
 import { ruleReferenceExists } from '../../lib/rule-references.js';
 import { auditRequest } from '../../services/audit.js';
 import { destinationEntityExists } from '../../services/forward-rules.js';
+import { templateEditors, templateRulesToAppend } from '../../services/template-engine.js';
 import {
   destinationTypeSchema,
   directionSchema,
@@ -212,6 +213,95 @@ policyRulesRouter.post('/policy-versions/:versionId/rules', requireRole('operato
   } catch (e) {
     if (e instanceof HttpError) return res.status(e.status).json(e.body);
     if (isOrderConstraintViolation(e)) return res.status(409).json(duplicateOrderBody(b.orderIndex));
+    throw e;
+  }
+});
+
+const fromTemplatesSchema = z.object({ templateIds: z.array(z.string().guid()).min(1).max(20) }).strict();
+
+/**
+ * Appends the rules of one or more templates to an editable (DRAFT) version: copies, placed after the version's last
+ * rule. A rule the version already has is left out, and so is one whose tag, VLAN or host no longer exists. Everyone
+ * who wrote a template becomes an editor of the version, so none of them can approve it (as with "Generate policy").
+ */
+policyRulesRouter.post('/policy-versions/:versionId/rules/from-templates', requireRole('operator', 'admin'), async (req, res) => {
+  const parsed = fromTemplatesSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
+  const templateIds = [...new Set(parsed.data.templateIds.map((id) => id.toLowerCase()))];
+  const versionId = req.params.versionId;
+  try {
+    const result = await withTransaction(async (client) => {
+      const lock = await lockEditableVersion(client, versionId);
+      if (!lock.ok) throw new HttpError(lock.status, lock.body);
+
+      const templates = (await client.query(`SELECT * FROM policy_templates WHERE id = ANY($1::uuid[])`, [templateIds])).rows;
+      const missing = templateIds.filter((id) => !templates.some((t: any) => String(t.id).toLowerCase() === id));
+      if (missing.length) throw new HttpError(404, { error: 'template_not_found', message: `Template not found: ${missing.join(', ')}` });
+      // in the order the request names them
+      templates.sort((a: any, b: any) => templateIds.indexOf(String(a.id).toLowerCase()) - templateIds.indexOf(String(b.id).toLowerCase()));
+
+      const templateRules: any[] = [];
+      for (const t of templates) {
+        const { rows } = await client.query(`SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY order_index, id`, [t.id]);
+        for (const r of rows) templateRules.push({ ...r, template_name: t.name });
+      }
+      const existing = (await client.query(`SELECT * FROM policy_rules WHERE policy_version_id = $1`, [versionId])).rows;
+      const plan = templateRulesToAppend(existing, templateRules);
+
+      const skippedMissing: string[] = [];
+      const created: any[] = [];
+      let next = plan.rules.length ? plan.rules[0].orderIndex : 0;
+      for (const { rule } of plan.rules) {
+        const forward = rule.direction === 'FORWARD';
+        const sourceValue = normalizeReferenceValue(rule.source_type, rule.source_value);
+        const destinationValue = forward ? normalizeReferenceValue(rule.destination_type, rule.destination_value) : null;
+        if (!(await ruleReferenceExists(rule.source_type, sourceValue))) {
+          skippedMissing.push(`"${rule.template_name}": the ${String(rule.source_type).toLowerCase()} of a rule no longer exists`);
+          continue;
+        }
+        if (forward && !(await destinationEntityExists(rule.destination_type, destinationValue!))) {
+          skippedMissing.push(`"${rule.template_name}": the destination of a rule no longer exists`);
+          continue;
+        }
+        const { rows } = await client.query(
+          `INSERT INTO policy_rules
+            (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment,
+             use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
+             destination_type, destination_value, source_same_project)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+           RETURNING *`,
+          [
+            versionId, next++, rule.direction, rule.action, rule.protocol, rule.ports || null, rule.source_type, sourceValue,
+            rule.log_mode, rule.comment ?? null, rule.use_policy_interface_scope, rule.interface_scope_type ?? null,
+            rule.interface_scope_roles ?? null, rule.interface_scope_names ?? null,
+            forward ? rule.destination_type : null, destinationValue,
+            rule.source_type === 'TAG' && rule.source_same_project === true
+          ]
+        );
+        created.push(rows[0]);
+      }
+
+      // Separation of duties: the user who added them, and everyone who ever wrote one of the templates.
+      await recordPolicyVersionEditor(client, versionId, req.auth!.userId);
+      if (created.length) {
+        for (const t of templates) {
+          for (const editor of await templateEditors(client, t.id, t)) await recordPolicyVersionEditor(client, versionId, editor);
+        }
+      }
+      await auditRequest(req, {
+        action: 'POLICY_RULES_FROM_TEMPLATE', entityType: 'policy_version', entityId: versionId,
+        metadata: {
+          templates: templates.map((t: any) => ({ id: t.id, name: t.name })),
+          rulesAdded: created.length, ruleIds: created.map((r) => r.id),
+          skippedDuplicates: plan.skippedDuplicates, skippedMissing
+        }
+      }, client);
+      return { rules: created, rulesAdded: created.length, skippedDuplicates: plan.skippedDuplicates, skippedMissing };
+    });
+    res.status(201).json(result);
+  } catch (e) {
+    if (e instanceof HttpError) return res.status(e.status).json(e.body);
+    if (isOrderConstraintViolation(e)) return res.status(409).json({ error: 'duplicate_order_index', message: 'The rules of this version changed meanwhile. Reload and try again.' });
     throw e;
   }
 });
