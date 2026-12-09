@@ -146,31 +146,31 @@ function logPageQuery(page: { flowOffset?: number; flowLimit?: number; entryOffs
   return q.toString();
 }
 
-type HostListParams = { hostname?: string; ip?: string; tag?: string; vlan?: string; group?: string; nogroup?: boolean; enabled?: boolean; page?: number; limit?: number };
+type HostListParams = { hostname?: string; ip?: string; tag?: string; vlan?: string; project?: string; noproject?: boolean; enabled?: boolean; page?: number; limit?: number };
 
-export type ProjectGroupHost = { id: string; hostname: string; mgmtIp: string; enabled: boolean; firewallBackend: string; setByHand: boolean; tags: string[] };
+export type ProjectHost = { id: string; hostname: string; mgmtIp: string; enabled: boolean; firewallBackend: string; setByHand: boolean; tags: string[] };
 export type BlueprintLine = { fromType: 'NAME' | 'CIDR'; fromValue: string; toType: 'NAME' | 'CIDR'; toValue: string; protocol: 'tcp' | 'udp' | 'icmp' | 'any'; ports: string | null; comment: string | null };
 type BlueprintVersion = { id: string; number: number; status: string; submittedAt: string | null; rules: number };
 export type BlueprintOverview = {
-  blueprint: { id: string; name: string; description: string | null; allGroups: boolean; createdAt: string; updatedAt: string; generatedAt: string | null; generatedCurrent: boolean };
+  blueprint: { id: string; name: string; description: string | null; allProjects: boolean; createdAt: string; updatedAt: string; generatedAt: string | null; generatedCurrent: boolean };
   lines: BlueprintLine[];
-  groups: string[];
-  availableGroups: Array<{ name: string; hostCount: number }>;
+  projects: string[];
+  availableProjects: Array<{ name: string; hostCount: number }>;
   knownServerNames: string[];
   serverNames: Array<{
     name: string; tag: string; policySet: { id: string; name: string } | null;
     latest: BlueprintVersion | null; draft: BlueprintVersion | null; pending: BlueprintVersion | null; deployable: BlueprintVersion | null;
     inbound: number;
-    hosts: Array<{ id: string; hostname: string; mgmtIp: string; enabled: boolean; group: string; tagged: boolean }>;
+    hosts: Array<{ id: string; hostname: string; mgmtIp: string; enabled: boolean; project: string; tagged: boolean }>;
   }>;
-  projects: Array<{ group: string; hostCount: number; missingNames: string[]; notCovered: string[] }>;
+  projectCheck: Array<{ project: string; hostCount: number; missingNames: string[]; notCovered: string[] }>;
   noLongerInList: Array<{ serverName: string; policySetId: string; policySetName: string }>;
-  hostsWithoutGroup: string[];
+  hostsWithoutProject: string[];
 };
-export type ProjectGroupsOverview = {
+export type ProjectsOverview = {
   pattern: string;
-  groups: Array<{ name: string; hostCount: number; enabledCount: number; tags: Array<{ name: string; count: number }>; hosts: ProjectGroupHost[] }>;
-  ungrouped: ProjectGroupHost[];
+  projects: Array<{ name: string; hostCount: number; enabledCount: number; tags: Array<{ name: string; count: number }>; hosts: ProjectHost[] }>;
+  noProject: ProjectHost[];
 };
 
 function fetchHosts(params?: HostListParams) {
@@ -179,8 +179,8 @@ function fetchHosts(params?: HostListParams) {
   if (params?.ip) query.append('ip', params.ip);
   if (params?.tag) query.append('tag', params.tag);
   if (params?.vlan) query.append('vlan', params.vlan);
-  if (params?.nogroup) query.append('nogroup', 'true');
-  else if (params?.group) query.append('group', params.group);
+  if (params?.noproject) query.append('noproject', 'true');
+  else if (params?.project) query.append('project', params.project);
   if (params?.enabled !== undefined) query.append('enabled', String(params.enabled));
   if (params?.page) query.append('page', String(params.page));
   if (params?.limit) query.append('limit', String(params.limit));
@@ -229,7 +229,7 @@ export const api = {
   /** All hosts (pages through the API). Use for pickers. */
   swarms: () => request<{ swarms: Array<{ name: string; nodes: any[] }> }>('/hosts/swarms/overview'),
   allHosts: (params?: Omit<HostListParams, 'page' | 'limit'>) => fetchAllHosts(params),
-  projectGroups: () => request<ProjectGroupsOverview>('/hosts/project-groups/overview'),
+  projects: () => request<ProjectsOverview>('/hosts/projects/overview'),
   projectBlueprints: {
     list: () => request<{ blueprints: any[] }>('/project-blueprints'),
     get: (id: string) => request<BlueprintOverview>(`/project-blueprints/${id}`),
@@ -437,10 +437,10 @@ export const api = {
   putExecutorSetting: (b: any) => request<{ executor: string }>('/admin/executor-setting', { method: 'PUT', body: JSON.stringify(b) }),
   managementVlanSetting: () => request<{ managementVlan: any }>('/admin/management-vlan-setting'),
   putManagementVlanSetting: (b: any) => request<{ managementVlan: any }>('/admin/management-vlan-setting', { method: 'PUT', body: JSON.stringify(b) }),
-  // Project groups ("Same project group only" on tag sources)
-  hostGroupSetting: () => request<{ pattern: string; defaultPattern: string; preview: Array<{ hostname: string; group: string | null; overridden: boolean }> }>('/admin/host-group-setting'),
-  previewHostGroupSetting: (pattern: string) => request<{ pattern: string; preview: Array<{ hostname: string; group: string | null; overridden: boolean }> }>('/admin/host-group-setting/preview', { method: 'POST', body: JSON.stringify({ pattern }) }),
-  putHostGroupSetting: (pattern: string) => request<{ pattern: string; defaultPattern: string; preview: Array<{ hostname: string; group: string | null; overridden: boolean }> }>('/admin/host-group-setting', { method: 'PUT', body: JSON.stringify({ pattern }) }),
+  // Projects ("Same project only" on tag sources)
+  hostProjectSetting: () => request<{ pattern: string; defaultPattern: string; preview: Array<{ hostname: string; project: string | null; overridden: boolean }> }>('/admin/host-project-setting'),
+  previewHostProjectSetting: (pattern: string) => request<{ pattern: string; preview: Array<{ hostname: string; project: string | null; overridden: boolean }> }>('/admin/host-project-setting/preview', { method: 'POST', body: JSON.stringify({ pattern }) }),
+  putHostProjectSetting: (pattern: string) => request<{ pattern: string; defaultPattern: string; preview: Array<{ hostname: string; project: string | null; overridden: boolean }> }>('/admin/host-project-setting', { method: 'PUT', body: JSON.stringify({ pattern }) }),
 
   sshCredentials: () => request<{ sshCredentials: any[] }>('/ssh-credentials'),
   createSshCredential: (b: any) => request<{ sshCredential: any }>('/ssh-credentials', { method: 'POST', body: JSON.stringify(b) }),

@@ -9,7 +9,7 @@ import { cidrContains, hostIpOnly } from './ip-utils.js';
 import type { CommunicationFlow } from './log-parser.js';
 import { managementSshSources } from './safety-check.js';
 import { createSourceResolver } from './source-resolver.js';
-import { isSameGroupRule, sameGroupTagAddresses } from './host-groups.js';
+import { isSameProjectRule, sameProjectTagAddresses } from './host-projects.js';
 
 // Helper: check if an IP matches a CIDR (IPv4 or IPv6; a bare IP is a /32 or /128)
 function ipMatchesCidr(ip: string, cidr: string): boolean {
@@ -89,7 +89,7 @@ export function testedRulesHash(version: any, rules: any[]): string {
       norm(r.destination_type), norm(r.destination_value), !!r.use_policy_interface_scope, norm(r.interface_scope_type),
       norm(r.interface_scope_roles), norm(r.interface_scope_names),
       // Added only when set, so hashes of tests started before migration 063 stay valid.
-      ...(r.source_same_group === true ? ['same_group'] : []),
+      ...(r.source_same_project === true ? ['same_group'] : []),
     ]),
   };
   return createHash('sha256').update(JSON.stringify(doc)).digest('hex');
@@ -113,9 +113,9 @@ async function resolveSourceValue(rule: any, resolve: ReturnType<typeof createSo
       return [];
     }
   }
-  // "Same project group only": the tagged hosts in the tested host's own group, as the compiler resolved them.
-  if (isSameGroupRule(rule)) {
-    return (await sameGroupTagAddresses(pool, String(rule.source_value ?? ''), hostId)).map((a) => hostIpOnly(a)).filter((a): a is string => !!a);
+  // "Same project only": the tagged hosts in the tested host's own project, as the compiler resolved them.
+  if (isSameProjectRule(rule)) {
+    return (await sameProjectTagAddresses(pool, String(rule.source_value ?? ''), hostId)).map((a) => hostIpOnly(a)).filter((a): a is string => !!a);
   }
   return resolve(String(rule.source_type), String(rule.source_value ?? ''));
 }

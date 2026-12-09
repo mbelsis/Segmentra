@@ -2,21 +2,28 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Release with migration 065 ("project group" is now "project")
+
+- The feature first released as "project groups" is called **projects** everywhere: Inventory → Projects, the host field **Project**, the rule option **Same project only**.
+- Migration 065 renames the columns, the blueprint table, the setting and the SQL function. No data changes. Approvals stay valid and no host becomes out of date or drifted: the approval hash and the address-set names on the firewalls are unchanged.
+- API field names changed. If you call the API from scripts, update them: `sourceSameGroup` → `sourceSameProject`, `groupOverride` → `projectOverride`, `GET /hosts?group=` / `?nogroup=true` → `?project=` / `?noproject=true`, `/hosts/project-groups/overview` → `/hosts/projects/overview` (fields `projects`, `noProject`), `/admin/host-group-setting` → `/admin/host-project-setting`, blueprint fields `allGroups` / `groups` → `allProjects` / `projects`.
+- Files: policy as code now writes `sameProject`; backups write `sourceSameProject`, `projectOverride`, `hostProjectPattern`. Files written with the old names (`sameProjectGroup`, `sourceSameGroup`, `groupOverride`, `hostGroupPattern`) are still read with the same meaning.
+
 ## Release with migration 064 (project blueprints)
 
-- Migration 064 adds three tables (`project_blueprints`, `project_blueprint_lines`, `project_blueprint_groups`) and two columns on `policy_sets` (`blueprint_id`, `blueprint_role`). Nothing existing changes; no compiled ruleset changes.
-- New: Policies → Project Blueprints, Inventory → Project Groups, a project group filter on the Hosts list, and a group dropdown in the host form (see the user guide).
+- Migration 064 adds three tables (`project_blueprints`, `project_blueprint_lines`, `project_blueprint_projects`) and two columns on `policy_sets` (`blueprint_id`, `blueprint_role`). Nothing existing changes; no compiled ruleset changes.
+- New: Policies → Project Blueprints, Inventory → Projects, a project filter on the Hosts list, and a project dropdown in the host form (see the user guide).
 - A blueprint creates tags named `bp-<server name>` and auto-tagging rules named "Blueprint: servers named ...". If you already have tags starting with `bp-`, a blueprint reuses a tag with exactly the same name.
 
-## Release with migration 063 (project groups)
+## Release with migration 063 (projects)
 
-**Migration.** `063_host_groups` adds `policy_rules.source_same_group` and the same column on template rules (both `false` for every existing rule), `hosts.group_override`, the setting `host_group_pattern` and the SQL function `segmentra_host_group`. Nothing existing changes: no rule uses the option until someone ticks it, so compiled rules, approval hashes and drift baselines stay as they were.
+**Migration.** `063_host_groups` adds `policy_rules.source_same_project` and the same column on template rules (both `false` for every existing rule), `hosts.project_override`, the setting `host_project_pattern` and the SQL function `segmentra_host_project`. Nothing existing changes: no rule uses the option until someone ticks it, so compiled rules, approval hashes and drift baselines stay as they were.
 
-**New: Same project group only** on a rule's tag source, for fleets made of many copies of one layout. See [Project groups](guide.md#project-groups-one-policy-for-many-projects-with-the-same-layout).
+**New: Same project only** on a rule's tag source, for fleets made of many copies of one layout. See [Projects](guide.md#projects-one-policy-for-many-projects-with-the-same-layout).
 
-- The group of a host is read from its hostname (default: everything after the first dot). Admin → Project groups changes the pattern; the host form (admin) sets a single host's group by hand.
-- Renaming a host, changing its group or changing the pattern alters what such rules resolve to. Nothing is deployed by itself: the affected hosts are listed as out of date.
-- Policy-as-code documents carry the option as `sameProjectGroup: true` on a rule, the configuration backup as `sourceSameGroup` on a rule, `groupOverride` on a host and `hostGroupPattern` in the settings. A backup or document written by this release with the option set is refused by an older release (unknown key).
+- The project of a host is read from its hostname (default: everything after the first dot). Admin → Projects changes the pattern; the host form (admin) sets a single host's project by hand.
+- Renaming a host, changing its project or changing the pattern alters what such rules resolve to. Nothing is deployed by itself: the affected hosts are listed as out of date.
+- Policy-as-code documents carry the option as `sameProject: true` on a rule, the configuration backup as `sourceSameProject` on a rule, `projectOverride` on a host and `hostProjectPattern` in the settings. A backup or document written by this release with the option set is refused by an older release (unknown key).
 
 ## Release with migrations 058–062 (audit round 9)
 

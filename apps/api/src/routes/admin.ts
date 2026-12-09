@@ -10,8 +10,8 @@ import { createSecret } from '../services/secrets.js';
 import { hashPassword, verifyPassword, passwordSchema, firstIssueMessage } from '../services/password.js';
 import { auditIpFromRequest, createAuditEvent } from '../services/audit.js';
 import {
-  DEFAULT_HOST_GROUP_PATTERN, HOST_GROUP_PATTERN_KEY, HOST_GROUP_PATTERN_MAX, getHostGroupPattern, hostGroupPatternProblem, previewHostGroups,
-} from '../services/host-groups.js';
+  DEFAULT_HOST_PROJECT_PATTERN, HOST_PROJECT_PATTERN_KEY, HOST_PROJECT_PATTERN_MAX, getHostProjectPattern, hostProjectPatternProblem, previewHostProjects,
+} from '../services/host-projects.js';
 import { rateLimitKey } from '../lib/client-key.js';
 
 export const adminRouter = Router();
@@ -519,49 +519,49 @@ function sameUserId(a: string | null | undefined, b: string | null | undefined):
 }
 
 // List all users with their roles
-// ---- Project groups ("same project group only" on TAG sources; services/host-groups.ts) ----------------------------
+// ---- Projects ("same project only" on TAG sources; services/host-projects.ts) ----------------------------
 
-adminRouter.get('/host-group-setting', requireAuth, requireRole('admin'), async (_req, res) => {
-  const pattern = await getHostGroupPattern(pool);
-  res.json({ pattern, defaultPattern: DEFAULT_HOST_GROUP_PATTERN, preview: await previewHostGroups(pool, pattern) });
+adminRouter.get('/host-project-setting', requireAuth, requireRole('admin'), async (_req, res) => {
+  const pattern = await getHostProjectPattern(pool);
+  res.json({ pattern, defaultPattern: DEFAULT_HOST_PROJECT_PATTERN, preview: await previewHostProjects(pool, pattern) });
 });
 
-const hostGroupSettingSchema = z.object({ pattern: z.string().trim().min(1).max(HOST_GROUP_PATTERN_MAX) });
+const hostProjectSettingSchema = z.object({ pattern: z.string().trim().min(1).max(HOST_PROJECT_PATTERN_MAX) });
 
 /** What a pattern would make of the current hostnames; nothing is saved. */
-adminRouter.post('/host-group-setting/preview', requireAuth, requireRole('admin'), async (req, res) => {
-  const parsed = hostGroupSettingSchema.safeParse(req.body);
+adminRouter.post('/host-project-setting/preview', requireAuth, requireRole('admin'), async (req, res) => {
+  const parsed = hostProjectSettingSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
-  const problem = await hostGroupPatternProblem(pool, parsed.data.pattern);
+  const problem = await hostProjectPatternProblem(pool, parsed.data.pattern);
   if (problem) return res.status(400).json({ error: 'invalid_pattern', message: problem });
-  res.json({ pattern: parsed.data.pattern, preview: await previewHostGroups(pool, parsed.data.pattern) });
+  res.json({ pattern: parsed.data.pattern, preview: await previewHostProjects(pool, parsed.data.pattern) });
 });
 
 /**
- * The pattern decides which hosts every "same project group only" rule resolves to, on every host: admin only and
+ * The pattern decides which hosts every "same project only" rule resolves to, on every host: admin only and
  * audited. Nothing changes on a firewall until someone deploys; the out-of-date check lists the affected hosts.
  */
-adminRouter.put('/host-group-setting', requireAuth, requireRole('admin'), async (req, res) => {
-  const parsed = hostGroupSettingSchema.safeParse(req.body);
+adminRouter.put('/host-project-setting', requireAuth, requireRole('admin'), async (req, res) => {
+  const parsed = hostProjectSettingSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
-  const problem = await hostGroupPatternProblem(pool, parsed.data.pattern);
+  const problem = await hostProjectPatternProblem(pool, parsed.data.pattern);
   if (problem) return res.status(400).json({ error: 'invalid_pattern', message: problem });
   const { rows } = await pool.query(
     `WITH old AS (SELECT value FROM system_settings WHERE key = $1)
      INSERT INTO system_settings (key, value, updated_at) VALUES ($1, $2, now())
      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()
      RETURNING value, (SELECT value FROM old) AS old_value`,
-    [HOST_GROUP_PATTERN_KEY, parsed.data.pattern]
+    [HOST_PROJECT_PATTERN_KEY, parsed.data.pattern]
   );
   await createAuditEvent({
     actorUserId: req.auth!.userId,
-    action: 'HOST_GROUP_PATTERN_UPDATE',
+    action: 'HOST_PROJECT_PATTERN_UPDATE',
     entityType: 'system_setting',
     entityId: SETTINGS_ENTITY,
     ipAddress: auditIpFromRequest(req),
-    metadata: { key: HOST_GROUP_PATTERN_KEY, old: rows[0].old_value ?? null, new: rows[0].value }
+    metadata: { key: HOST_PROJECT_PATTERN_KEY, old: rows[0].old_value ?? null, new: rows[0].value }
   });
-  res.json({ pattern: rows[0].value, defaultPattern: DEFAULT_HOST_GROUP_PATTERN, preview: await previewHostGroups(pool, rows[0].value) });
+  res.json({ pattern: rows[0].value, defaultPattern: DEFAULT_HOST_PROJECT_PATTERN, preview: await previewHostProjects(pool, rows[0].value) });
 });
 
 adminRouter.get('/users', requireAuth, requireRole('admin'), async (_req, res) => {

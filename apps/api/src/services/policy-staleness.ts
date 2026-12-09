@@ -7,7 +7,7 @@ import { addDestinationSets, compilerDestination, getProtectedDestinations } fro
 import { getManagementVlanCidrs } from './management-vlan.js';
 import { sendNotification } from './notifications.js';
 import { getDockerCompileInput } from './swarm.js';
-import { isSameGroupRule, sameGroupSets, sourceSetName } from './host-groups.js';
+import { isSameProjectRule, sameProjectSets, sourceSetName } from './host-projects.js';
 
 /**
  * Out-of-date policies. Tags, VLANs, hosts and IoT assets in rules are resolved to addresses when a deployment is
@@ -77,7 +77,7 @@ async function versionInput(versionId: string) {
   const rRes = { rows: await layeredRuleRows(pool, versionId, await currentBaseVersionIdOrNull(pool, versionId)) };
   const sets: Record<string, string[]> = {};
   for (const rule of rRes.rows as any[]) {
-    if (rule.source_type === 'CIDR' || isSameGroupRule(rule)) continue;
+    if (rule.source_type === 'CIDR' || isSameProjectRule(rule)) continue;
     const setName = sourceSetName(rule);
     if (sets[setName]) continue;
     let ips: string[] = [];
@@ -198,7 +198,7 @@ export async function computeStaleness(): Promise<HostStaleness[]> {
             },
             policyInterfaceScope: input.policyInterfaceScope,
             rules: input.rules,
-            sets: { ...input.sets, ...(await sameGroupSets(pool, input.ruleRows, r.host_id)) },
+            sets: { ...input.sets, ...(await sameProjectSets(pool, input.ruleRows, r.host_id)) },
             baseline: { mgmtSshCidrs },
             protectedDestinations: await getProtectedDestinations(r.host_id),
             ...(await getDockerCompileInput(r.host_id)),

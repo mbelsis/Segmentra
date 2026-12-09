@@ -73,14 +73,14 @@ test('policyDocumentFor: inbound on the destination with same-project tag source
   assert.equal(pg.metadata.name, 'Std: pgsql01');
   assert.deepEqual(pg.spec.scope, { type: 'TAG', tag: 'bp-pgsql01' });
   assert.deepEqual(pg.spec.rules, [
-    { order: 10, action: 'ALLOW', protocol: 'tcp', ports: '5432', log: 'NONE', direction: 'IN', source: { type: 'TAG', name: 'bp-worker-1' }, sameProjectGroup: true, comment: 'worker-1 to pgsql01' },
+    { order: 10, action: 'ALLOW', protocol: 'tcp', ports: '5432', log: 'NONE', direction: 'IN', source: { type: 'TAG', name: 'bp-worker-1' }, sameProject: true, comment: 'worker-1 to pgsql01' },
     { order: 20, action: 'ALLOW', protocol: 'tcp', ports: '9100', log: 'NONE', direction: 'IN', source: { type: 'CIDR', value: '10.9.0.5' }, comment: 'monitoring' },
     { order: 30, action: 'ALLOW', protocol: 'udp', ports: '514', log: 'NONE', direction: 'OUT', source: { type: 'CIDR', value: '10.9.0.7' }, comment: 'pgsql01 to 10.9.0.7' }
   ]);
   // every rule that names a project server is limited to the destination's own project: never a bare tag
   for (const name of ['worker-1', 'pgsql01', 'worker-2']) {
     for (const r of bp.policyDocumentFor('Std', `Std: ${name}`, name, lines).spec.rules) {
-      if (r.source.type === 'TAG') assert.equal(r.sameProjectGroup, true, `${name}: ${JSON.stringify(r)}`);
+      if (r.source.type === 'TAG') assert.equal(r.sameProject, true, `${name}: ${JSON.stringify(r)}`);
       assert.equal(r.action, 'ALLOW');
     }
   }

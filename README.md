@@ -13,7 +13,7 @@ The platform enables:
 - **Policy versioning**
 - **Policy layering**: a shared baseline policy under several policy sets, deployed as one ruleset per host
 - **Project blueprints**: write one list of who may talk to whom between the servers of a project, tick the projects, and Segmentra generates the policies for all of them
-- **Project groups**: one approved policy for many look-alike deployments (per customer or project); each host only allows the tagged hosts of its own project
+- **Projects**: one approved policy for many look-alike deployments (per customer or project); each host only allows the tagged hosts of its own project
 - **Policy impact analysis**
 - **Policy troubleshooting**
 - **Policy canary testing**

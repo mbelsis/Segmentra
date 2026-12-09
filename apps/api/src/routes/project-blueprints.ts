@@ -1,6 +1,6 @@
 /**
  * Project blueprints (services/project-blueprints.ts): one list of allowed communications between the servers of a
- * project, applied to the project groups the user selects.
+ * project, applied to the projects the user selects.
  *
  *   GET    /project-blueprints            list
  *   POST   /project-blueprints            create (operator, admin)
@@ -20,7 +20,7 @@ import { updateSchema } from '../lib/zod-update.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import {
   BlueprintError, blueprintOverview, generateFromBlueprint, lineProblems, listBlueprints, loadBlueprint,
-  MAX_BLUEPRINT_LINES, normalizeLines, replaceGroups, replaceLines
+  MAX_BLUEPRINT_LINES, normalizeLines, replaceProjects, replaceLines
 } from '../services/project-blueprints.js';
 import { evaluateAllRules } from '../services/tag-rule-engine.js';
 
@@ -45,8 +45,8 @@ const lineSchema = z.object({
 const blueprintSchema = z.object({
   name: z.string().trim().min(1, 'name must not be blank').max(100),
   description: z.string().max(1000).nullable().optional(),
-  allGroups: z.boolean().optional(),
-  groups: z.array(z.string().trim().min(1).max(253)).max(2000).optional(),
+  allProjects: z.boolean().optional(),
+  projects: z.array(z.string().trim().min(1).max(253)).max(2000).optional(),
   lines: z.array(lineSchema).max(MAX_BLUEPRINT_LINES).optional()
 });
 
@@ -82,11 +82,11 @@ projectBlueprintsRouter.post('/', WRITE, async (req, res) => {
   try {
     await client.query('BEGIN');
     const row = (await client.query(
-      `INSERT INTO project_blueprints (name, description, all_groups, created_by) VALUES ($1, $2, $3, $4) RETURNING id`,
-      [b.name, b.description ?? null, b.allGroups ?? false, req.auth!.userId ?? null]
+      `INSERT INTO project_blueprints (name, description, all_projects, created_by) VALUES ($1, $2, $3, $4) RETURNING id`,
+      [b.name, b.description ?? null, b.allProjects ?? false, req.auth!.userId ?? null]
     )).rows[0];
     await replaceLines(client, row.id, lines);
-    await replaceGroups(client, row.id, b.groups ?? []);
+    await replaceProjects(client, row.id, b.projects ?? []);
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata) VALUES ($1, 'PROJECT_BLUEPRINT_CREATE', 'project_blueprint', $2, $3)`,
       [req.auth!.userId ?? null, row.id, JSON.stringify({ name: b.name, lines: lines.length })]
@@ -129,13 +129,13 @@ projectBlueprintsRouter.put('/:id', WRITE, async (req, res) => {
       `UPDATE project_blueprints
           SET name = COALESCE($2, name),
               description = CASE WHEN $3 THEN $4 ELSE description END,
-              all_groups = COALESCE($5, all_groups),
+              all_projects = COALESCE($5, all_projects),
               updated_at = now()
         WHERE id = $1`,
-      [existing.id, b.name ?? null, Object.prototype.hasOwnProperty.call(req.body ?? {}, 'description'), b.description ?? null, b.allGroups ?? null]
+      [existing.id, b.name ?? null, Object.prototype.hasOwnProperty.call(req.body ?? {}, 'description'), b.description ?? null, b.allProjects ?? null]
     );
     if (lines) await replaceLines(client, existing.id, lines);
-    if (b.groups) await replaceGroups(client, existing.id, b.groups);
+    if (b.projects) await replaceProjects(client, existing.id, b.projects);
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata) VALUES ($1, 'PROJECT_BLUEPRINT_UPDATE', 'project_blueprint', $2, $3)`,
       [req.auth!.userId ?? null, existing.id, JSON.stringify({ name: b.name ?? existing.name, changed: Object.keys(req.body ?? {}), lines: lines?.length })]

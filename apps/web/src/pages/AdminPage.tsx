@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 
 import { api, errorMessage, isApiError } from '../lib/api';
 import { K8sCredentialsPanel } from '../components/K8sCredentialsPanel';
-import { HostGroupSettingCard } from '../components/HostGroupSettingCard';
+import { HostProjectSettingCard } from '../components/HostProjectSettingCard';
 
 type SudoMode = 'NOPASSWD' | 'LOGIN_PASSWORD' | 'SUDO_PASSWORD';
 
@@ -893,7 +893,7 @@ export function AdminPage() {
         </div>
       </div>
 
-      <HostGroupSettingCard />
+      <HostProjectSettingCard />
 
       {/* LDAP Settings */}
       <div className="card">

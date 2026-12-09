@@ -9,7 +9,7 @@ import { addDestinationSets, compilerDestination, getProtectedDestinations } fro
 import { getDockerCompileInput } from '../../services/swarm.js';
 import { getManagementVlanCidrs, isManagementVlanError } from '../../services/management-vlan.js';
 import { RULE_ORDER_SQL } from '../../lib/policy-editors.js';
-import { isSameGroupRule, sameGroupSets, sourceSetName } from '../../services/host-groups.js';
+import { isSameProjectRule, sameProjectSets, sourceSetName } from '../../services/host-projects.js';
 
 export const policyRenderRouter = Router();
 policyRenderRouter.use(requireAuth);
@@ -57,8 +57,8 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
     if (ruleRow.source_type === 'CIDR') return { kind: 'CIDR' };
 
     const setName = sourceSetName(ruleRow);
-    // Same-group TAG sources are added after every shared set (below), as generateBundle does.
-    if (sets[setName] || isSameGroupRule(ruleRow)) return { kind: 'SET', setName };
+    // Same-project TAG sources are added after every shared set (below), as generateBundle does.
+    if (sets[setName] || isSameProjectRule(ruleRow)) return { kind: 'SET', setName };
 
     let ips: string[] = [];
     if (ruleRow.source_type === 'HOST') {
@@ -124,7 +124,7 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
   })
   );
   await addDestinationSets(rRes.rows, sets);
-  Object.assign(sets, await sameGroupSets(pool, rRes.rows, hostId));
+  Object.assign(sets, await sameProjectSets(pool, rRes.rows, hostId));
   const protectedDestinations = await getProtectedDestinations(hostId);
 
   // Management VLAN (SSH baseline): same helper as the deployment bundle, so a dangling setting fails the preview

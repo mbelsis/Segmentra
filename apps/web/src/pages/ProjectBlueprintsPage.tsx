@@ -23,6 +23,15 @@ function lineProblemsText(e: unknown): string {
   return errorMessage(e);
 }
 
+/** The flow shown at the top of the page. */
+const HOW_IT_WORKS = [
+  { where: 'Inventory', title: 'Put the servers in projects', text: 'Each server belongs to a project, read from its hostname or set by hand.' },
+  { where: 'this page', title: 'Write the list', text: 'Who may talk to whom, by server name. Tick the projects it applies to.' },
+  { where: 'this page', title: 'Generate policies', text: 'Segmentra turns the list into one policy per server name, with the firewall rules (ACLs).' },
+  { where: 'approver', title: 'Approve', text: 'A second person reviews and approves the policies, once for all projects.' },
+  { where: 'Deployments', title: 'Deploy', text: 'The rules are pushed to the firewalls of the servers in the ticked projects.' }
+];
+
 export function ProjectBlueprintsPage() {
   const { roles } = useAuth();
   const canEdit = hasRole(roles, 'operator', 'admin');
@@ -43,9 +52,9 @@ export function ProjectBlueprintsPage() {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [lines, setLines] = useState<Line[]>([emptyLine()]);
-  const [allGroups, setAllGroups] = useState(false);
-  const [groups, setGroups] = useState<Set<string>>(new Set());
-  const [availableGroups, setAvailableGroups] = useState<Array<{ name: string; hostCount: number }>>([]);
+  const [allProjects, setAllProjects] = useState(false);
+  const [projects, setProjects] = useState<Set<string>>(new Set());
+  const [availableProjects, setAvailableProjects] = useState<Array<{ name: string; hostCount: number }>>([]);
   const [knownNames, setKnownNames] = useState<string[]>([]);
 
   async function loadList() {
@@ -57,9 +66,9 @@ export function ProjectBlueprintsPage() {
     setName(o.blueprint.name);
     setDescription(o.blueprint.description ?? '');
     setLines(o.lines.length ? toLines(o.lines) : [emptyLine()]);
-    setAllGroups(o.blueprint.allGroups);
-    setGroups(new Set(o.groups));
-    setAvailableGroups(o.availableGroups);
+    setAllProjects(o.blueprint.allProjects);
+    setProjects(new Set(o.projects));
+    setAvailableProjects(o.availableProjects);
     setKnownNames(o.knownServerNames);
   }
 
@@ -73,11 +82,11 @@ export function ProjectBlueprintsPage() {
     setError(null); setNotice(null); setResults([]);
     setCreating(true); setSelectedId(null); setData(null);
     setSearchParams({}, { replace: true });
-    setName(''); setDescription(''); setLines([emptyLine()]); setAllGroups(false); setGroups(new Set());
+    setName(''); setDescription(''); setLines([emptyLine()]); setAllProjects(false); setProjects(new Set());
     try {
-      const g = await api.projectGroups();
-      setAvailableGroups(g.groups.map((x) => ({ name: x.name, hostCount: x.hostCount })));
-      setKnownNames([...new Set([...g.groups.flatMap((x) => x.hosts), ...g.ungrouped].map((h) => h.hostname.toLowerCase().split('.')[0]))].sort());
+      const g = await api.projects();
+      setAvailableProjects(g.projects.map((x) => ({ name: x.name, hostCount: x.hostCount })));
+      setKnownNames([...new Set([...g.projects.flatMap((x) => x.hosts), ...g.noProject].map((h) => h.hostname.toLowerCase().split('.')[0]))].sort());
     } catch (e) { setError(errorMessage(e)); }
   }
 
@@ -92,10 +101,10 @@ export function ProjectBlueprintsPage() {
   const dirty = useMemo(() => {
     if (creating) return true;
     if (!data) return false;
-    return name !== data.blueprint.name || description !== (data.blueprint.description ?? '') || allGroups !== data.blueprint.allGroups
-      || [...groups].sort().join('|') !== [...data.groups].sort().join('|')
+    return name !== data.blueprint.name || description !== (data.blueprint.description ?? '') || allProjects !== data.blueprint.allProjects
+      || [...projects].sort().join('|') !== [...data.projects].sort().join('|')
       || filledLines.map(lineText).join('\n') !== data.lines.map(lineText).join('\n');
-  }, [creating, data, name, description, allGroups, groups, filledLines]);
+  }, [creating, data, name, description, allProjects, projects, filledLines]);
 
   function setLine(key: number, patch: Partial<Line>) {
     setLines((prev) => prev.map((l) => (l.key === key ? { ...l, ...patch } : l)));
@@ -107,8 +116,8 @@ export function ProjectBlueprintsPage() {
     const body = {
       name: name.trim(),
       description: description.trim() || null,
-      allGroups,
-      groups: [...groups],
+      allProjects,
+      projects: [...projects],
       lines: filledLines.map((l) => ({
         fromType: l.fromType, fromValue: l.fromValue.trim(), toType: l.toType, toValue: l.toValue.trim(),
         protocol: l.protocol, ports: (l.ports ?? '').trim() || null, comment: (l.comment ?? '').trim() || null
@@ -202,13 +211,32 @@ export function ProjectBlueprintsPage() {
       <div className="page-header">
         <h2>Project Blueprints</h2>
       </div>
-      <p style={{ color: '#78644e', fontSize: '14px', maxWidth: 1000 }}>
-        A blueprint is one list of who may talk to whom between the servers of a project, written by server name
-        (the hostname up to the first dot). It always means <strong>inside the same project</strong>: with the line
-        "worker-1 to pgsql01", each project's pgsql01 accepts only its own project's worker-1. Tick the projects it
-        applies to, generate the policies, have them approved once, and deploy. Hosts without a project group are
-        not covered by blueprints.
-      </p>
+      <div style={{ maxWidth: 1100, marginBottom: 16 }}>
+        <p style={{ fontSize: '14px', marginTop: 0 }}>
+          <strong>Why:</strong> many projects have the same servers with the same names (worker-1, pgsql01, ...). Instead of writing
+          the firewall rules again for every project, you write them <strong>once</strong>, by server name, and use them for every project you tick.
+        </p>
+        <p style={{ fontSize: '14px' }}>
+          <strong>The rule that always holds:</strong> servers talk only <strong>inside their own project</strong>. With the line
+          "worker-1 to pgsql01", the pgsql01 of project A accepts the worker-1 of project A, and refuses the worker-1 of project B.
+        </p>
+        <div style={{ display: 'flex', alignItems: 'stretch', gap: 6, flexWrap: 'wrap', margin: '12px 0' }} aria-label="How a blueprint works">
+          {HOW_IT_WORKS.map((step, i) => (
+            <div key={step.title} style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 170px' }}>
+              <div style={{ flex: 1, alignSelf: 'stretch', border: '1px solid #e6dcc8', borderRadius: 8, padding: '8px 10px', background: '#fdfbf6' }}>
+                <div style={{ fontSize: '11px', color: '#8b6914', fontWeight: 700 }}>STEP {i + 1} · {step.where}</div>
+                <div style={{ fontWeight: 600, fontSize: '13px', margin: '2px 0' }}>{step.title}</div>
+                <div style={{ fontSize: '12px', color: '#78644e' }}>{step.text}</div>
+              </div>
+              {i < HOW_IT_WORKS.length - 1 && <div aria-hidden="true" style={{ color: '#8b6914', fontSize: '18px' }}>→</div>}
+            </div>
+          ))}
+        </div>
+        <p style={{ fontSize: '13px', color: '#78644e', marginBottom: 0 }}>
+          A server is recognised by its name: the hostname up to the first dot (worker-1.customer.country.project1 is "worker-1").
+          Servers without a project are not covered. Nothing changes on a firewall until step 5.
+        </p>
+      </div>
       {error && <div className="error-banner" style={{ marginBottom: 12 }}>{error}</div>}
       {notice && <div style={{ background: '#eef5ea', padding: '8px 12px', borderRadius: 6, marginBottom: 12 }}>{notice}</div>}
 
@@ -224,7 +252,7 @@ export function ProjectBlueprintsPage() {
               style={{ padding: '8px 10px', borderRadius: 6, cursor: 'pointer', marginBottom: 4, background: selectedId === b.id ? '#f0e8d6' : 'transparent', border: '1px solid #e6dcc8' }}>
               <strong>{b.name}</strong>
               <div style={{ fontSize: '12px', color: '#78644e' }}>
-                {b.lineCount} line{b.lineCount === 1 ? '' : 's'}, {b.allGroups ? 'all projects' : `${b.groupCount} project${b.groupCount === 1 ? '' : 's'}`}
+                {b.lineCount} line{b.lineCount === 1 ? '' : 's'}, {b.allProjects ? 'all projects' : `${b.projectCount} project${b.projectCount === 1 ? '' : 's'}`}
                 {b.policySetCount ? `, ${b.policySetCount} policy sets` : ', not generated'}
               </div>
             </div>
@@ -287,22 +315,22 @@ export function ProjectBlueprintsPage() {
             <div className="card" style={{ marginBottom: 16 }}>
               <h3 style={{ marginTop: 0 }}>2. Which projects</h3>
               <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                <input type="radio" checked={allGroups} disabled={!canEdit} onChange={() => setAllGroups(true)} style={{ width: 'auto' }} />
+                <input type="radio" checked={allProjects} disabled={!canEdit} onChange={() => setAllProjects(true)} style={{ width: 'auto' }} />
                 All projects, including ones added later
               </label>
               <label style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 4 }}>
-                <input type="radio" checked={!allGroups} disabled={!canEdit} onChange={() => setAllGroups(false)} style={{ width: 'auto' }} />
+                <input type="radio" checked={!allProjects} disabled={!canEdit} onChange={() => setAllProjects(false)} style={{ width: 'auto' }} />
                 Only the projects ticked below
               </label>
-              {!allGroups && (
+              {!allProjects && (
                 <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 4 }}>
-                  {availableGroups.length === 0 && <span style={{ color: '#a33', fontSize: '13px' }}>No host has a project group yet (Inventory - Project Groups).</span>}
-                  {[...new Set([...availableGroups.map((g) => g.name), ...groups])].sort().map((g) => {
-                    const known = availableGroups.find((x) => x.name === g);
+                  {availableProjects.length === 0 && <span style={{ color: '#a33', fontSize: '13px' }}>No host has a project yet (Inventory - Projects).</span>}
+                  {[...new Set([...availableProjects.map((g) => g.name), ...projects])].sort().map((g) => {
+                    const known = availableProjects.find((x) => x.name === g);
                     return (
                       <label key={g} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: '13px' }}>
-                        <input type="checkbox" checked={groups.has(g)} disabled={!canEdit} style={{ width: 'auto' }}
-                          onChange={(e) => setGroups((prev) => { const next = new Set(prev); if (e.target.checked) next.add(g); else next.delete(g); return next; })} />
+                        <input type="checkbox" checked={projects.has(g)} disabled={!canEdit} style={{ width: 'auto' }}
+                          onChange={(e) => setProjects((prev) => { const next = new Set(prev); if (e.target.checked) next.add(g); else next.delete(g); return next; })} />
                         {g} <span style={{ color: known ? '#78644e' : '#a33' }}>({known ? `${known.hostCount} host${known.hostCount === 1 ? '' : 's'}` : 'no hosts now'})</span>
                       </label>
                     );
@@ -417,8 +445,8 @@ export function ProjectBlueprintsPage() {
 
                 <div className="card">
                   <h3 style={{ marginTop: 0 }}>4. Check the projects</h3>
-                  {data.projects.length === 0 && <p style={{ color: '#a33', fontSize: '13px' }}>No project is selected, so "Create deployments" has no servers to target.</p>}
-                  {data.projects.length > 0 && (
+                  {data.projectCheck.length === 0 && <p style={{ color: '#a33', fontSize: '13px' }}>No project is selected, so "Create deployments" has no servers to target.</p>}
+                  {data.projectCheck.length > 0 && (
                     <table style={{ width: '100%' }}>
                       <thead>
                         <tr>
@@ -429,9 +457,9 @@ export function ProjectBlueprintsPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {data.projects.map((p) => (
-                          <tr key={p.group}>
-                            <td><strong>{p.group}</strong></td>
+                        {data.projectCheck.map((p) => (
+                          <tr key={p.project}>
+                            <td><strong>{p.project}</strong></td>
                             <td>{p.hostCount}</td>
                             <td style={{ fontSize: '13px' }}>{p.missingNames.length ? <span style={{ color: '#a33' }}>{p.missingNames.join(', ')}</span> : 'none'}</td>
                             <td style={{ fontSize: '13px' }}>{p.notCovered.length ? <span style={{ color: '#a33' }} title="These servers get no policy from this blueprint">{p.notCovered.join(', ')}</span> : 'none'}</td>
@@ -440,9 +468,9 @@ export function ProjectBlueprintsPage() {
                       </tbody>
                     </table>
                   )}
-                  {data.hostsWithoutGroup.length > 0 && (
+                  {data.hostsWithoutProject.length > 0 && (
                     <p style={{ fontSize: '13px', color: '#a33', marginBottom: 0 }}>
-                      Servers with a name from the list but no project group (not covered): {data.hostsWithoutGroup.join(', ')}.
+                      Servers with a name from the list but no project (not covered): {data.hostsWithoutProject.join(', ')}.
                     </p>
                   )}
                 </div>
