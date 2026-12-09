@@ -307,5 +307,7 @@ test('expiry REMOVE admin-only switch: off by default, checked before anything e
   const src = fsMod.readFileSync(new URL('../apps/api/src/routes/deployments.ts', import.meta.url), 'utf8');
   const guard = src.indexOf("error: 'expiry_remove_requires_admin'");
   assert.ok(guard > 0 && guard < src.indexOf('// Validate that the policy version is APPROVED'), 'refused before the version is even read');
-  assert.match(src, /b\.expiresAt && b\.expiryAction === 'REMOVE' && expiryRemoveAdminOnly\(\) && !req\.auth!\.roles\.includes\('admin'\)/);
+  // The create logic is a function (createDeploymentRecord) the route calls with the caller's roles.
+  assert.match(src, /b\.expiresAt && b\.expiryAction === 'REMOVE' && expiryRemoveAdminOnly\(\) && !actor\.roles\.includes\('admin'\)/);
+  assert.match(src, /createDeploymentRecord\(b, \{ username: req\.auth!\.username, roles: req\.auth!\.roles, ip: req\.ip \}\)/);
 });

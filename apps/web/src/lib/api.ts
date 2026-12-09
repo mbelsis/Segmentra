@@ -152,7 +152,8 @@ export type ProjectHost = { id: string; hostname: string; mgmtIp: string; enable
 export type BlueprintLine = { fromType: 'NAME' | 'CIDR'; fromValue: string; toType: 'NAME' | 'CIDR'; toValue: string; protocol: 'tcp' | 'udp' | 'icmp' | 'any'; ports: string | null; comment: string | null };
 type BlueprintVersion = { id: string; number: number; status: string; submittedAt: string | null; rules: number };
 export type BlueprintOverview = {
-  blueprint: { id: string; name: string; description: string | null; allProjects: boolean; createdAt: string; updatedAt: string; generatedAt: string | null; generatedCurrent: boolean; base: { id: string; name: string; hasApprovedVersion: boolean } | null };
+  blueprint: { id: string; name: string; description: string | null; allProjects: boolean; createdAt: string; updatedAt: string; generatedAt: string | null; generatedCurrent: boolean; base: { id: string; name: string; hasApprovedVersion: boolean } | null;
+    autoUpdate: { enabled: boolean; maxHosts: number; by: string | null; at: string | null; lastRunAt: string | null; lastResult: string | null } };
   baseCandidates: Array<{ id: string; name: string }>;
   lines: BlueprintLine[];
   projects: string[];
@@ -167,6 +168,7 @@ export type BlueprintOverview = {
       rollout: 'current' | 'new' | 'newer_version' | 'outdated' | 'error' | 'not_tagged' | 'disabled' | 'no_approved_version';
       rolloutReason: string;
       openDeployment: { id: string; status: string; awaitsApproval: boolean } | null;
+      lastAttemptFailed: boolean;
     }>;
   }>;
   stalenessCheckedAt: string | null;
@@ -243,6 +245,8 @@ export const api = {
     create: (b: any) => request<BlueprintOverview>('/project-blueprints', { method: 'POST', body: JSON.stringify(b) }),
     update: (id: string, b: any) => request<BlueprintOverview>(`/project-blueprints/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
     remove: (id: string) => request<{ ok: boolean; policySetsKept: string[] }>(`/project-blueprints/${id}`, { method: 'DELETE' }),
+    setAutoUpdate: (id: string, b: { enabled: boolean; maxHosts?: number }) => request<BlueprintOverview>(`/project-blueprints/${id}/auto-update`, { method: 'PUT', body: JSON.stringify(b) }),
+    runAutoUpdate: (id: string) => request<{ run: { result: string } | null; overview: BlueprintOverview }>(`/project-blueprints/${id}/auto-update/run`, { method: 'POST' }),
     generate: (id: string) => request<{ policies: any[]; tagsCreated: string[]; tagRulesCreated: string[]; taggingError: string | null; overview: BlueprintOverview }>(`/project-blueprints/${id}/generate`, { method: 'POST', body: '{}' })
   },
   createHost: (b: any) => request<{ host: any }>('/hosts', { method: 'POST', body: JSON.stringify(b) }),

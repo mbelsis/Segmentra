@@ -563,6 +563,7 @@ docker compose up -d        # production: the API re-runs migrations + seed on s
 | `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` | No | `180` | Daily deletion of older `notification_log`, `integration_events` and `security_audit_results` rows (the newest scan is kept) |
 | `SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY` | No | `false` | `true`: only admins can create a deployment whose expiry action is **Remove** (operators get `403 expiry_remove_requires_admin`); Notify Only and Revert are unaffected |
 | `SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES` | No | `10` | How often Segmentra checks for hosts whose deployed rules are out of date (database and compiler only, no host is contacted); `0` turns it off, at most `1440` |
+| `SEGMENTRA_TEMPLATE_AUTO_UPDATE_INTERVAL_MINUTES` | No | `5` | How often project templates with automatic updates turned on (admin, per project template) deploy to new servers and out-of-date address lists. `0` = never run automatically. 1–1440. |
 | `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` | No | off | Scheduled drift detection: a read-only SSH check of every host with a deployed policy, this often (5 to 10080 minutes). Not set or `0`: only the on-demand checks run |
 | `SEGMENTRA_METRICS_TOKEN` | No | off | Turns on `GET /api/metrics` (Prometheus text format, counts only) for scrapers that send this value as a bearer token; at least 16 characters |
 | `SEGMENTRA_SMTP_URL` | No | - | SMTP server for email notification channels: `smtp://user:pass@host:587` (STARTTLS required) or `smtps://host:465` |

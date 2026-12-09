@@ -196,3 +196,58 @@ test('rollout: the overview reads the current deployment like the out-of-date ch
   assert.match(src, /stale\.deployment_id === cur\.deployment_id/);
   assert.doesNotMatch(src, /INSERT INTO deployments/);
 });
+
+// --- automatic updates (migration 068, services/blueprint-auto-update.ts) -------------------------------------------
+test('auto-update: only new servers and out-of-date address lists, never a newer version, an open or a failed one', async () => {
+  const au = await import('../apps/api/dist/services/blueprint-auto-update.js');
+  const host = (hostname, rollout, extra = {}) => ({ id: `id-${hostname}`, hostname, rollout, openDeployment: null, lastAttemptFailed: false, ...extra });
+  const names = [
+    { name: 'worker-1', policySet: { name: 'T: worker-1' }, deployable: { id: 'v-w', number: 2 }, hosts: [
+      host('w1.p1', 'current'), host('w1.p2', 'new'), host('w1.p3', 'newer_version'), host('w1.p4', 'outdated'),
+      host('w1.p5', 'outdated', { openDeployment: { id: 'd' } }), host('w1.p6', 'new', { lastAttemptFailed: true }),
+      host('w1.p7', 'not_tagged'), host('w1.p8', 'disabled'), host('w1.p9', 'error')
+    ] },
+    { name: 'pgsql01', policySet: { name: 'T: pgsql01' }, deployable: { id: 'v-p', number: 1 }, hosts: [host('pg.p2', 'outdated'), host('pg.p4', 'outdated')] },
+    { name: 'no-version', policySet: { name: 'T: x' }, deployable: null, hosts: [host('x.p1', 'new')] }
+  ];
+  const plan = au.planAutoUpdate(names, 20);
+  assert.deepEqual(plan.jobs.map((j) => [j.policySetName, j.kind, j.hostnames]), [
+    ['T: worker-1', 'update', ['w1.p4']],
+    ['T: worker-1', 'new', ['w1.p2']],        // new servers apart: they need a scope approval
+    ['T: pgsql01', 'update', ['pg.p2', 'pg.p4']]
+  ]);
+  assert.equal(plan.total, 4);
+  assert.equal(plan.overLimit, false);
+  assert.deepEqual(plan.notRetried, ['w1.p6']);
+  // the limit counts every server of the run; over it nothing is deployed
+  assert.equal(au.planAutoUpdate(names, 3).overLimit, true);
+  assert.equal(au.planAutoUpdate(names, 4).overLimit, false);
+});
+
+test('auto-update: interval setting', async () => {
+  const { autoUpdateIntervalMinutes } = await import('../apps/api/dist/services/blueprint-auto-update.js');
+  assert.equal(autoUpdateIntervalMinutes(undefined), 5);
+  assert.equal(autoUpdateIntervalMinutes(''), 5);
+  assert.equal(autoUpdateIntervalMinutes('0'), 0);
+  assert.equal(autoUpdateIntervalMinutes('15'), 15);
+  assert.equal(autoUpdateIntervalMinutes('abc'), 5);
+  assert.equal(autoUpdateIntervalMinutes('-3'), 5);
+  assert.equal(autoUpdateIntervalMinutes('99999'), 1440);
+});
+
+test('auto-update: off by default, admin only, on behalf of an active admin, through the ordinary create with its approvals', () => {
+  const mig = fs.readFileSync(new URL('../packages/db/migrations/068_blueprint_auto_update.sql', import.meta.url), 'utf8');
+  assert.match(mig, /auto_update boolean NOT NULL DEFAULT false/);
+  assert.match(mig, /auto_update_max_hosts BETWEEN 1 AND 500/);
+  const routes = fs.readFileSync(new URL('../apps/api/dist/routes/project-blueprints.js', import.meta.url), 'utf8');
+  assert.match(routes, /put\('\/:id\/auto-update', requireRole\('admin'\)/);
+  assert.match(routes, /post\('\/:id\/auto-update\/run', requireRole\('admin'\)/);
+  const svc = fs.readFileSync(new URL('../apps/api/dist/services/blueprint-auto-update.js', import.meta.url), 'utf8');
+  assert.match(svc, /row\.is_active !== true \|\| !roles\.includes\('admin'\)/);
+  assert.match(svc, /createDeploymentRecord\(/);
+  assert.match(svc, /startWhenNoApproval: true/);
+  assert.ok(!/INSERT INTO deployments|approved_by|executeDeploymentStart|runDeploymentInBackground/.test(svc), 'no deployment written or started directly, no approval');
+  const dep = fs.readFileSync(new URL('../apps/api/dist/routes/deployments.js', import.meta.url), 'utf8');
+  // an automatic run is scheduled only when it needs no approval
+  assert.match(dep, /opts\.startWhenNoApproval && !requiresApproval && !scheduledAt/);
+});

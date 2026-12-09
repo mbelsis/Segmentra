@@ -971,9 +971,27 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   const parsed = createDeploymentSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
   const b = parsed.data;
+  const r = await createDeploymentRecord(b, { username: req.auth!.username, roles: req.auth!.roles, ip: req.ip });
+  return res.status(r.status).json(r.body);
+});
 
-  if (b.expiresAt && b.expiryAction === 'REMOVE' && expiryRemoveAdminOnly() && !req.auth!.roles.includes('admin')) {
-    return res.status(403).json({
+export type CreateDeploymentInput = z.infer<typeof createDeploymentSchema>;
+
+/**
+ * Creates a deployment (QUEUED, or SCHEDULED with a schedule) with every check of POST /deployments, on behalf of
+ * `actor`. Returns the HTTP status and body the route answers with. Also used by the project template auto-update
+ * (services/blueprint-auto-update.ts) with `startWhenNoApproval`, so an automatic run passes exactly the same checks.
+ */
+export async function createDeploymentRecord(
+  b: CreateDeploymentInput,
+  actor: { username: string; roles: string[]; ip?: string },
+  opts: { startWhenNoApproval?: boolean; automatic?: string } = {}
+): Promise<{ status: number; body: any }> {
+  const reply = (status: number, body: any) => ({ status, body });
+
+
+  if (b.expiresAt && b.expiryAction === 'REMOVE' && expiryRemoveAdminOnly() && !actor.roles.includes('admin')) {
+    return reply(403, {
       error: 'expiry_remove_requires_admin',
       message: 'On this installation only an admin can create a deployment whose expiry removes the rules from the hosts. Choose Notify Only or Revert, or ask an admin.',
     });
@@ -982,10 +1000,10 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   // Validate that the policy version is APPROVED (or already DEPLOYED elsewhere)
   const versionRes = await pool.query(`SELECT status FROM policy_versions WHERE id=$1`, [b.policyVersionId]);
   if (!versionRes.rows[0]) {
-    return res.status(404).json({ error: 'policy_version_not_found' });
+    return reply(404, { error: 'policy_version_not_found' });
   }
   if (!DEPLOYABLE_VERSION_STATUSES.includes(versionRes.rows[0].status)) {
-    return res.status(400).json({
+    return reply(400, {
       error: 'policy_version_not_approved',
       message: `Policy version must be APPROVED or DEPLOYED to deploy. Current status: ${versionRes.rows[0].status}`
     });
@@ -993,7 +1011,7 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   // What is deployed must be what was approved (approved_rules_hash, stored at approve).
   if (await versionChangedSinceApproval(b.policyVersionId)) {
     const e = new VersionChangedSinceApprovalError();
-    return res.status(409).json({ error: e.code, message: e.message });
+    return reply(409, { error: e.code, message: e.message });
   }
 
   // Policy layering: the base set's newest approved version is fixed for this deployment now.
@@ -1001,29 +1019,29 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   try {
     basePolicyVersionId = await currentBaseVersionId(pool, b.policyVersionId);
   } catch (e) {
-    if (e instanceof PolicyLayerError) return res.status(e.status).json({ error: e.code, message: e.message });
+    if (e instanceof PolicyLayerError) return reply(e.status, { error: e.code, message: e.message });
     throw e;
   }
   if (basePolicyVersionId && (await versionChangedSinceApproval(basePolicyVersionId))) {
     const e = new VersionChangedSinceApprovalError('The base policy version');
-    return res.status(409).json({ error: e.code, message: e.message });
+    return reply(409, { error: e.code, message: e.message });
   }
 
   const times = validateDeploymentTimes({ scheduledAt: b.scheduledAt, expiresAt: b.expiresAt });
-  if (!times.ok) return res.status(400).json({ error: times.error, message: times.message });
+  if (!times.ok) return reply(400, { error: times.error, message: times.message });
 
   // A dangling management VLAN setting would widen the baseline SSH rule to any source: refuse up front.
   try {
     await getManagementVlanCidrs();
   } catch (e) {
-    if (isManagementVlanError(e)) return res.status(409).json({ error: e.code, message: e.message });
+    if (isManagementVlanError(e)) return reply(409, { error: e.code, message: e.message });
     throw e;
   }
 
   const targetIds = await resolveTargets(b.targetQuery);
   
   if (targetIds.length === 0) {
-    return res.status(400).json({ error: 'no_targets', message: 'No enabled hosts match the target query' });
+    return reply(400, { error: 'no_targets', message: 'No enabled hosts match the target query' });
   }
 
   // Targets outside the policy set's scope are allowed, but need a deployment approval by a second person.
@@ -1053,7 +1071,7 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
       checkDeploymentSafety({
         policyVersionId: b.policyVersionId,
         hostIds: safetySampleHostIds(targetIds), // a fixed sample of the targets, to limit latency
-        userIp: req.ip
+        userIp: actor.ip
       }),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('safety_check_timeout')), 10000))
     ]);
@@ -1064,7 +1082,7 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
 
   // For FULL mode deployments, require SSH access to be preserved (only if check completed)
   if (safetyCheck && b.mode === 'FULL' && !safetyCheck.sshAccessPreserved && safetyCheck.errors.length > 0) {
-    return res.status(400).json({
+    return reply(400, {
       error: 'safety_check_failed',
       message: safetyCheckFailureMessage(safetyCheck, { checked: safetySampleHostIds(targetIds).length, targets: targetIds.length }),
       safetyCheck
@@ -1078,7 +1096,7 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   }
   
   // Get user ID
-  const userRes = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [req.auth!.username]);
+  const userRes = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [actor.username]);
   const userId = userRes.rows[0]?.id || null;
 
   // Get policy set and version info
@@ -1116,10 +1134,11 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   if (targetNames.hosts.length > 0) targetTypes.push('Hosts');
   const targetType = targetTypes.join(', ') || 'Unknown';
 
-  const { scheduledAt, expiresAt } = times;
+  const { expiresAt } = times;
+  let scheduledAt = times.scheduledAt;
   const expiryAction = b.expiryAction ?? 'NOTIFY_ONLY';
   // A schedule (even "now", within the clock skew) is run by the scheduler; without one the deployment waits for Start.
-  const status = scheduledAt ? 'SCHEDULED' : 'QUEUED';
+  let status = scheduledAt ? 'SCHEDULED' : 'QUEUED';
 
   // High-risk deployments, and deployments to hosts outside the policy set scope, need a second person
   // (approver/admin) to approve before they can start.
@@ -1128,6 +1147,12 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   if (scope.outside.length > 0) approvalReasons.push(outOfScopeReason(scope));
   const requiresApproval = approvalReasons.length > 0;
   const approvalReason = requiresApproval ? approvalReasons.join('\n') : null;
+  // An automatic run (project template auto-update) is handed to the scheduler, which starts it with all its checks.
+  // One that needs an approval is only created: it waits for the approval and for a person to start it.
+  if (opts.startWhenNoApproval && !requiresApproval && !scheduledAt) {
+    scheduledAt = new Date();
+    status = 'SCHEDULED';
+  }
 
   const client = await pool.connect();
   let deployment: any;
@@ -1159,7 +1184,7 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
     action: 'DEPLOYMENT_CREATED',
     entityType: 'DEPLOYMENT',
     entityId: deployment.id,
-    ipAddress: req.ip,
+    ipAddress: actor.ip,
     metadata: {
       policySetName: policyInfo?.policy_set_name || 'Unknown',
       policyVersionNumber: policyInfo?.version_number || null,
@@ -1174,6 +1199,7 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
       batchSize: b.batchSize || null,
       isHighRisk,
       requiresApproval,
+      ...(opts.automatic ? { automatic: opts.automatic } : {}),
       ...(approvalReason ? { approvalReason } : {}),
       ...(scope.outside.length ? {
         outOfScopeHosts: scope.outside.map((h) => h.hostname),
@@ -1187,8 +1213,8 @@ deploymentsRouter.post('/deployments', requireRole('operator', 'admin'), async (
   });
 
   // The lockout analysis (warnings included) is returned so the UI can show it; FULL refuses on errors above.
-  res.status(201).json({ deployment, safetyCheck });
-});
+  return reply(201, { deployment, safetyCheck });
+}
 
 // Who created deployments: feeds the "Created by" filter.
 deploymentsRouter.get('/deployments/creators', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {

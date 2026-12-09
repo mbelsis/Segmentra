@@ -368,6 +368,17 @@ This card finds those servers and says why each needs a deployment:
 
 **Deploy to these N servers** creates one deployment per policy for exactly these servers and starts it. New servers go into a deployment of their own, because a server that joined after the policy was approved needs a deployment approval; that deployment is only created and waits under Approvals, as does any deployment of a high-risk policy. Servers that already have an open deployment are not deployed twice. Nothing is ever deployed without this click: Segmentra does not change a firewall on its own.
 
+**Automatic updates (optional, admin only).** At the bottom of card 4 an admin can turn on **Automatic updates** for this project template. Segmentra then does the click by itself every five minutes, with these limits:
+
+- Only **new servers** and **out-of-date address lists** are handled. A newer policy version is never deployed automatically: new rules always need a person.
+- **Approvals are never skipped.** Every automatic deployment is created through the same checks as a manual one. One that needs approval (a new server that joined after the policy was approved, a high-risk policy) is only created; it waits under Approvals and is then started by a person. One that needs no approval starts within a minute.
+- **A limit per run** ("At most N servers per run", default 20, at most 500). When more servers than that would change, nothing is deployed and the card says so, because that many changes at once usually mean a mistake (a wrong hostname pattern, a bulk import). Use the button after checking.
+- **No retries.** A server whose last deployment of the version failed or was cancelled is left to you.
+- The deployments are created **in the name of the admin who turned it on**, and the audit log marks them as automatic (`PROJECT_BLUEPRINT_AUTO_UPDATE`, and `automatic` on `DEPLOYMENT_CREATED`). If that admin is deactivated or loses the admin role, the automatic runs stop until an admin turns them on again.
+- It is off for every project template until an admin turns it on, and **Turn off** stops it at once. `SEGMENTRA_TEMPLATE_AUTO_UPDATE_INTERVAL_MINUTES` sets the interval (default 5; 0 disables automatic runs on the whole installation).
+
+What this means for security: with automatic updates on, adding or renaming a server in the inventory can open that project's firewalls to it without a second person looking. Turn it on only where the inventory itself is controlled.
+
 **5. Check the projects.** The last card lists, per project, the names in the list that have no server there and the servers there that the list does not name. Look at it before deploying.
 
 **Changing the list.** Edit the lines, save, and click **Generate policies** again. Only the server names whose rules changed get a new draft version; it must be approved and deployed like the first one. Servers keep their current rules until then.
@@ -1262,6 +1273,7 @@ Segmentra runs several background jobs automatically:
 | **Discovery scheduler** | 1 min | Starts discovery runs whose schedule is due (at startup, runs whose heartbeat is stale are marked FAILED) |
 | **Policy test expiry** | 1 min | Restores the original rules and collects logs for test sessions past their end time (retried with backoff if the restore fails), and restores tests whose start was interrupted |
 | **Out-of-date policies** | 10 min (`SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES`) | Recompiles the version each host runs with today's inventory and flags hosts whose deployed rules would change; newly flagged hosts get an audit entry and one `POLICY_OUT_OF_DATE` notification per run. No host is contacted |
+| **Project template automatic updates** | 5 min (`SEGMENTRA_TEMPLATE_AUTO_UPDATE_INTERVAL_MINUTES`) | Only for project templates where an admin turned them on: creates deployments for new servers and out-of-date address lists. Approvals still apply |
 | **Scheduled drift detection** | off unless `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` is set | Reads the live rules of every host with a deployed policy over SSH (read-only) and compares them with the last deployment; newly drifted hosts get an audit entry and one `COMPLIANCE_DRIFT` notification per run |
 | **Operational log retention** | daily (and at start) | Deletes notification log, integration event and security-audit result rows older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (default 180; the newest scan is kept) |
 

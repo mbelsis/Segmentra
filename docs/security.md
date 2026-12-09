@@ -107,6 +107,18 @@ Scripts and CI authenticate with a personal API token instead of a password (sid
 
 `GET /api/metrics` returns Prometheus metrics (hosts, deployments and policy versions per status, active log-only sessions, drifted and out-of-date hosts). It exists only when `SEGMENTRA_METRICS_TOKEN` (at least 16 characters) is set, and the scraper must send that value as `Authorization: Bearer …`; otherwise it answers `404`. It exposes counts only: no host names, addresses or user names.
 
+## Automatic updates of project templates
+
+By default Segmentra never changes a firewall without a person starting a deployment. The one exception is opt-in: an admin can turn on **Automatic updates** for a single project template (Policies → Templates → Project Templates). Segmentra then creates, every few minutes, the deployments for servers that joined a project and for firewalls whose address lists are out of date.
+
+- It is off until an admin turns it on, per project template; operators cannot change it.
+- Only already approved policy versions are deployed. A newer version is never deployed automatically.
+- Every automatic deployment passes the same checks as a manual one. One that needs an approval (a server that joined after the policy was approved, a high-risk policy) is only created and waits.
+- A limit of servers per run (default 20) stops a mass change; over the limit nothing is deployed.
+- Deployments are created in the name of the admin who turned it on and are marked automatic in the audit log. The runs stop when that admin is deactivated or loses the admin role.
+
+What to weigh: with it on, a change to the inventory (a new or renamed host, an edited tag rule, a changed project pattern) can change which addresses a project's firewalls accept, without a second person reviewing that change. Who may edit the inventory then matters as much as who may approve policies. `SEGMENTRA_TEMPLATE_AUTO_UPDATE_INTERVAL_MINUTES=0` turns the automatic runs off for the whole installation.
+
 ## Related protections
 
 - **SSH host keys** are checked with "trust on first use" (`StrictHostKeyChecking=accept-new`): a host's key is recorded on the first connection, and later connections are refused if the key changes. The known_hosts file is set with `SEGMENTRA_KNOWN_HOSTS` (default `~/.ssh/known_hosts`; a Docker volume in production). The Ansible executor uses the **same** pinned keys: each run copies that file into its bundle (`/bundles/<id>/known_hosts`, `0600`) and points the runner's SSH at it with `StrictHostKeyChecking=accept-new`; keys the runner accepts for the first time are written back to the API's file and the copy is deleted. The runner's own `/runner/ssh/known_hosts` is only a fallback when no bundle directory is available.

@@ -44,6 +44,9 @@ export function ProjectBlueprintsPage() {
   const { roles } = useAuth();
   const canEdit = hasRole(roles, 'operator', 'admin');
   const canApprove = hasRole(roles, 'approver', 'admin');
+  const isAdmin = hasRole(roles, 'admin');
+  // the limit typed into "Automatic updates" before it is saved
+  const [autoMax, setAutoMax] = useState('20');
 
   // The open blueprint is kept in the address (?id=), so a reload or a shared link opens the same one.
   const [searchParams, setSearchParams] = useSearchParams();
@@ -78,6 +81,7 @@ export function ProjectBlueprintsPage() {
 
   function fill(o: BlueprintOverview) {
     setData(o);
+    setAutoMax(String(o.blueprint.autoUpdate.maxHosts));
     setName(o.blueprint.name);
     setDescription(o.blueprint.description ?? '');
     setLines(o.lines.length ? toLines(o.lines) : [emptyLine()]);
@@ -225,6 +229,26 @@ export function ProjectBlueprintsPage() {
         return `deployment created for ${count} but NOT started: ${errorMessage(e)} Start it under Deployments.`;
       }
     });
+  }
+
+  async function saveAutoUpdate(enabled: boolean) {
+    if (!selectedId || !data) return;
+    const maxHosts = Math.round(Number(autoMax));
+    if (!Number.isFinite(maxHosts) || maxHosts < 1 || maxHosts > 500) { setError('The limit must be a number from 1 to 500.'); return; }
+    if (enabled && !data.blueprint.autoUpdate.enabled && !confirm(
+      `Turn on automatic updates for "${data.blueprint.name}"?\n\n` +
+      `From now on Segmentra changes firewalls by itself when a server joins or leaves a project of this project template: it deploys the already approved policies again so the address lists are right.\n\n` +
+      `It never deploys new rules, never skips an approval, and does nothing when more than ${maxHosts} servers would change in one run. The deployments are created in your name.`)) return;
+    setError(null); setBusy(true);
+    try { fill(await api.projectBlueprints.setAutoUpdate(selectedId, { enabled, maxHosts })); } catch (e) { setError(errorMessage(e)); }
+    setBusy(false);
+  }
+
+  async function runAutoNow() {
+    if (!selectedId) return;
+    setError(null); setBusy(true);
+    try { fill((await api.projectBlueprints.runAutoUpdate(selectedId)).overview); } catch (e) { setError(errorMessage(e)); }
+    setBusy(false);
   }
 
   async function recheck() {
@@ -622,10 +646,46 @@ export function ProjectBlueprintsPage() {
                         Deploy to {behindToDeploy.length === 1 ? 'this server' : `these ${behindToDeploy.length} servers`}
                       </button>
                     )}
-                    {canEdit && <button className="btn-secondary" disabled={busy} onClick={recheck} title="Compares what every server runs with what its policy gives today. No server is contacted.">Check again now</button>}
+                    {canEdit && <button className="btn-secondary" disabled={busy || dirty} onClick={recheck} title="Compares what every server runs with what its policy gives today. No server is contacted.">Check again now</button>}
                     <span style={{ fontSize: '12px', color: '#78644e' }}>
                       Address lists last checked: {data.stalenessCheckedAt ? new Date(data.stalenessCheckedAt).toLocaleString() : 'never'}.
                     </span>
+                  </div>
+
+                  <div id="auto-update-box" style={{ marginTop: 14, padding: '10px 12px', border: '1px solid #e6dcc8', borderRadius: 8, background: data.blueprint.autoUpdate.enabled ? '#eef5ea' : '#fdfbf6' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <strong>Automatic updates: {data.blueprint.autoUpdate.enabled ? 'ON' : 'off'}</strong>
+                      {isAdmin && (
+                        <>
+                          <label style={{ fontSize: '13px', display: 'flex', alignItems: 'center', gap: 6 }}>
+                            At most
+                            <input type="number" min={1} max={500} value={autoMax} onChange={(e) => setAutoMax(e.target.value)} style={{ width: 70 }} aria-label="Most servers one automatic run may change" />
+                            servers per run
+                          </label>
+                          {data.blueprint.autoUpdate.enabled
+                            ? <>
+                                <button className="btn-secondary" disabled={busy || dirty || Number(autoMax) === data.blueprint.autoUpdate.maxHosts} onClick={() => saveAutoUpdate(true)}>Save limit</button>
+                                <button className="btn-secondary" disabled={busy || dirty} onClick={runAutoNow} title="Does now what the automatic run does every few minutes">Run now</button>
+                                <button className="btn-secondary" disabled={busy || dirty} onClick={() => saveAutoUpdate(false)}>Turn off</button>
+                              </>
+                            : <button className="btn-secondary" disabled={busy || dirty} onClick={() => saveAutoUpdate(true)}>Turn on</button>}
+                        </>
+                      )}
+                    </div>
+                    <p style={{ fontSize: '12.5px', color: '#78644e', margin: '6px 0 0' }}>
+                      When on, Segmentra does the click above by itself every few minutes, but only for <strong>new servers</strong> and <strong>out-of-date address lists</strong>.
+                      A newer policy version is never deployed automatically. Approvals still apply: a deployment that needs one (new servers, high-risk policies) is created and waits.
+                      Nothing is deployed when more servers than the limit would change in one run, and a server whose last deployment failed or was cancelled is left to you.
+                      {!isAdmin && ' Only an admin can turn this on or off.'}
+                    </p>
+                    {data.blueprint.autoUpdate.enabled && (
+                      <p style={{ fontSize: '12.5px', margin: '6px 0 0' }}>
+                        Turned on by {data.blueprint.autoUpdate.by ?? 'a user that no longer exists'}{data.blueprint.autoUpdate.at ? ` on ${new Date(data.blueprint.autoUpdate.at).toLocaleString()}` : ''}.{' '}
+                        {data.blueprint.autoUpdate.lastRunAt
+                          ? <>Last run {new Date(data.blueprint.autoUpdate.lastRunAt).toLocaleString()}: <span style={{ color: /^Not run|^Nothing deployed|not created/.test(data.blueprint.autoUpdate.lastResult ?? '') ? '#a33' : undefined }}>{data.blueprint.autoUpdate.lastResult}</span></>
+                          : 'It has not run yet.'}
+                      </p>
+                    )}
                   </div>
                 </div>
 

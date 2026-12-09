@@ -8,6 +8,8 @@
  *   PUT    /project-blueprints/:id        change name, description, lines, projects (operator, admin)
  *   DELETE /project-blueprints/:id        delete the list; generated policy sets, tags and tag rules stay
  *   POST   /project-blueprints/:id/generate   create/update the tags, auto-tagging rules and DRAFT policy versions
+ *   PUT    /project-blueprints/:id/auto-update       turn automatic updates on or off, set the limit (admin)
+ *   POST   /project-blueprints/:id/auto-update/run   run the automatic update now (admin)
  *
  * Generating never approves or deploys. Submitting, approving and deploying go through the ordinary endpoints.
  */
@@ -160,6 +162,47 @@ projectBlueprintsRouter.put('/:id', WRITE, async (req, res) => {
   } finally {
     client.release();
   }
+});
+
+const autoUpdateSchema = z.object({ enabled: z.boolean(), maxHosts: z.number().int().min(1).max(500).optional() }).strict();
+
+/**
+ * Automatic updates let Segmentra change firewalls without a click, so only an admin decides: the deployments are
+ * created on behalf of the admin who turned them on (see services/blueprint-auto-update.ts).
+ */
+projectBlueprintsRouter.put('/:id/auto-update', requireRole('admin'), async (req, res) => {
+  const parsed = autoUpdateSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
+  const b = parsed.data;
+  const { rows } = await pool.query(
+    `UPDATE project_blueprints
+        SET auto_update = $2,
+            auto_update_max_hosts = COALESCE($3, auto_update_max_hosts),
+            auto_update_by = CASE WHEN $2 THEN $4::uuid ELSE NULL END,
+            auto_update_at = now(),
+            auto_update_last_result = CASE WHEN $2 THEN auto_update_last_result ELSE NULL END,
+            auto_update_last_run_at = CASE WHEN $2 THEN auto_update_last_run_at ELSE NULL END
+      WHERE id::text = $1
+      RETURNING id, name, auto_update_max_hosts`,
+    [req.params.id, b.enabled, b.maxHosts ?? null, req.auth!.userId ?? null]
+  );
+  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  await pool.query(
+    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata) VALUES ($1, 'PROJECT_BLUEPRINT_AUTO_UPDATE_SETTING', 'project_blueprint', $2, $3)`,
+    [req.auth!.userId ?? null, rows[0].id, JSON.stringify({ name: rows[0].name, enabled: b.enabled, maxHosts: rows[0].auto_update_max_hosts })]
+  );
+  res.json(await blueprintOverview(pool, rows[0].id));
+});
+
+projectBlueprintsRouter.post('/:id/auto-update/run', requireRole('admin'), async (req, res) => {
+  const { runBlueprintAutoUpdate } = await import('../services/blueprint-auto-update.js');
+  const { runStalenessCheck } = await import('../services/policy-staleness.js');
+  const loaded = await loadBlueprint(pool, req.params.id);
+  if (!loaded) return res.status(404).json({ error: 'not_found' });
+  if (loaded.blueprint.auto_update !== true) return res.status(409).json({ error: 'auto_update_off', message: 'Automatic updates are off for this project template.' });
+  await runStalenessCheck();
+  const run = await runBlueprintAutoUpdate(loaded.blueprint.id);
+  res.json({ run, overview: await blueprintOverview(pool, loaded.blueprint.id) });
 });
 
 projectBlueprintsRouter.delete('/:id', WRITE, async (req, res) => {
