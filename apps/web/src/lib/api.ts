@@ -401,6 +401,10 @@ export const api = {
   putExecutorSetting: (b: any) => request<{ executor: string }>('/admin/executor-setting', { method: 'PUT', body: JSON.stringify(b) }),
   managementVlanSetting: () => request<{ managementVlan: any }>('/admin/management-vlan-setting'),
   putManagementVlanSetting: (b: any) => request<{ managementVlan: any }>('/admin/management-vlan-setting', { method: 'PUT', body: JSON.stringify(b) }),
+  // Project groups ("Same project group only" on tag sources)
+  hostGroupSetting: () => request<{ pattern: string; defaultPattern: string; preview: Array<{ hostname: string; group: string | null; overridden: boolean }> }>('/admin/host-group-setting'),
+  previewHostGroupSetting: (pattern: string) => request<{ pattern: string; preview: Array<{ hostname: string; group: string | null; overridden: boolean }> }>('/admin/host-group-setting/preview', { method: 'POST', body: JSON.stringify({ pattern }) }),
+  putHostGroupSetting: (pattern: string) => request<{ pattern: string; defaultPattern: string; preview: Array<{ hostname: string; group: string | null; overridden: boolean }> }>('/admin/host-group-setting', { method: 'PUT', body: JSON.stringify({ pattern }) }),
 
   sshCredentials: () => request<{ sshCredentials: any[] }>('/ssh-credentials'),
   createSshCredential: (b: any) => request<{ sshCredential: any }>('/ssh-credentials', { method: 'POST', body: JSON.stringify(b) }),

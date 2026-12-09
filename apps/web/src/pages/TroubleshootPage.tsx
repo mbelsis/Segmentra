@@ -800,7 +800,7 @@ export function TroubleshootPage() {
                     <div style={{ marginTop: 12, padding: 12, background: 'white', borderRadius: 4 }}>
                       <div><strong>Protocol:</strong> {ruleInfo.rule.protocol}</div>
                       {ruleInfo.rule.ports && <div><strong>Ports:</strong> {ruleInfo.rule.ports}</div>}
-                      <div><strong>Source:</strong> {ruleInfo.rule.sourceType} = {ruleInfo.rule.sourceValue}</div>
+                      <div><strong>Source:</strong> {ruleInfo.rule.sourceType} = {ruleInfo.rule.sourceValue}{ruleInfo.rule.sourceSameGroup ? ' (same project group only)' : ''}</div>
                       {ruleInfo.rule.destinationType && <div><strong>Destination:</strong> {ruleInfo.rule.destinationType} = {ruleInfo.rule.destinationValue}</div>}
                       <div><strong>Direction:</strong> {ruleInfo.rule.direction}</div>
                       {ruleInfo.rule.comment && <div><strong>Comment:</strong> {ruleInfo.rule.comment}</div>}
@@ -896,7 +896,7 @@ export function TroubleshootPage() {
                     <div><strong>Action:</strong> {result.rule.action}</div>
                     <div><strong>Protocol:</strong> {result.rule.protocol}</div>
                     {result.rule.ports && <div><strong>Ports:</strong> {result.rule.ports}</div>}
-                    <div><strong>Source:</strong> {result.rule.sourceType} = {result.rule.sourceValue}</div>
+                    <div><strong>Source:</strong> {result.rule.sourceType} = {result.rule.sourceValue}{result.rule.sourceSameGroup ? ' (same project group only; this search does not check the group)' : ''}</div>
                     {result.rule.destinationType && <div><strong>Destination:</strong> {result.rule.destinationType} = {result.rule.destinationValue}</div>}
                     <div><strong>Direction:</strong> {result.rule.direction}</div>
                     {result.rule.comment && <div><strong>Comment:</strong> {result.rule.comment}</div>}
@@ -987,7 +987,7 @@ export function TroubleshootPage() {
                           <td><code>{rule.protocol}</code></td>
                           <td>{rule.ports || '-'}</td>
                           <td>
-                            {rule.sourceType}: {rule.sourceValue}
+                            {rule.sourceType}: {rule.sourceValue}{rule.sourceSameGroup ? ' (same project group)' : ''}
                             {rule.destinationType && <div style={{ fontSize: '0.85em', color: '#666' }}>→ {rule.destinationType}: {rule.destinationValue}</div>}
                           </td>
                           <td>{rule.direction}</td>

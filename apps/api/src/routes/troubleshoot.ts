@@ -7,7 +7,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { compileHostPolicy, type SwarmProfile } from '@segmentra/compiler';
 import { startAuditSession, deployLogOnlyPolicy } from '@segmentra/executor';
 import { buildAuditHost, notifySessionStarted, resolveSessionBackend, restoreAuditSessionById } from '../services/audit-scheduler.js';
-import { cidrContains, isValidIp, portSpecIncludes } from '../services/ip-utils.js';
+import { cidrContains, hostIpOnly, isValidIp, portSpecIncludes } from '../services/ip-utils.js';
 import { pagedSessionLog, sessionLogPage, sessionLogPageSql, sessionLogSummarySql } from '../services/log-parser.js';
 import { getManagementVlanCidrs, isManagementVlanError } from '../services/management-vlan.js';
 import { createSourceResolver } from '../services/source-resolver.js';
@@ -17,6 +17,7 @@ import { getSshCredentialForHost, type MaterializedSshCredential } from '../serv
 import { managementSshSources } from '../services/safety-check.js';
 import { SESSION_TRAFFIC_RESTRICTED_MESSAGE, canSeeSessionTraffic, redactSessionLog, redactSessionRow, withoutHostPaths } from '../lib/session-data-access.js';
 import { createAuditEvent } from '../services/audit.js';
+import { isSameGroupRule, sameGroupTagAddresses } from '../services/host-groups.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -96,7 +97,7 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
   const ipTagIdsLower = new Set(lower(ipTagIds));
   const ipVlanIdsLower = new Set(lower(ipVlanIds));
   const rulesRes = await pool.query(
-    `SELECT pr.id, pr.order_index, pr.action, pr.protocol, pr.ports, pr.source_type, pr.source_value,
+    `SELECT pr.id, pr.order_index, pr.action, pr.protocol, pr.ports, pr.source_type, pr.source_value, pr.source_same_group,
             pr.destination_type, pr.destination_value, pr.direction, pr.comment,
             pv.id as version_id, pv.version_number, pv.status as version_status,
             ps.id as policy_set_id, ps.name as policy_set_name
@@ -149,6 +150,7 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
         ports: rule.ports,
         sourceType: rule.source_type,
         sourceValue: rule.source_value,
+        sourceSameGroup: rule.source_same_group === true,
         destinationType: rule.destination_type ?? null,
         destinationValue: rule.destination_value ?? null,
         direction: rule.direction,
@@ -309,6 +311,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
         ports: r.ports,
         sourceType: r.source_type,
         sourceValue: r.source_value,
+        sourceSameGroup: r.source_same_group === true,
         destinationType: r.destination_type ?? null,
         destinationValue: r.destination_value ?? null,
         direction: r.direction,
@@ -401,6 +404,7 @@ type SimRule = {
   ports: string | null;
   source_type: string;
   source_value: string;
+  source_same_group?: boolean | null;
   destination_type?: string | null;
   destination_value?: string | null;
   comment: string | null;
@@ -496,7 +500,8 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   const resolve = createSourceResolver();
   const notes: string[] = [];
 
-  const ruleMatches = async (rule: SimRule, remoteIp: string): Promise<boolean> => {
+  // `onHostId`: the host whose ruleset the rule is in (a "same project group only" source is resolved for it).
+  const ruleMatches = async (rule: SimRule, remoteIp: string, onHostId: string): Promise<boolean> => {
     if (rule.protocol !== 'any' && rule.protocol !== protocol) return false;
     if (rule.ports && String(rule.ports).trim()) {
       if (protocol !== 'tcp' && protocol !== 'udp') return false;
@@ -506,7 +511,9 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
       }
       if (!portSpecIncludes(rule.ports, destPort)) return false;
     }
-    const addrs = await resolve(rule.source_type, rule.source_value);
+    const addrs = isSameGroupRule(rule)
+      ? (await sameGroupTagAddresses(pool, String(rule.source_value), onHostId)).map((a) => hostIpOnly(a)).filter((a): a is string => !!a)
+      : await resolve(rule.source_type, rule.source_value);
     return addrs.some((a) => cidrContains(a, remoteIp));
   };
 
@@ -519,6 +526,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
       ports: rule.ports,
       sourceType: rule.source_type,
       sourceValue: rule.source_value,
+      sourceSameGroup: rule.source_same_group === true,
       destinationType: rule.destination_type ?? null,
       destinationValue: rule.destination_value ?? null,
       direction: rule.direction,
@@ -564,7 +572,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
       }
       for (const rule of eff.rules) {
         if (rule.direction !== 'OUT' && rule.direction !== 'BOTH') continue;
-        if (!(await ruleMatches(rule, destIp))) continue;
+        if (!(await ruleMatches(rule, destIp, String(sourceHost.id)))) continue;
         const info = ruleInfoOf(rule, eff.policy, sourceHost, 'source');
         allRules.push(info);
         (rule.action === 'DENY' ? blockingRules : allowingRules).push(info);
@@ -608,7 +616,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
       }
       for (const rule of eff.rules) {
         if (rule.direction !== 'IN' && rule.direction !== 'BOTH') continue;
-        if (!(await ruleMatches(rule, sourceIp))) continue;
+        if (!(await ruleMatches(rule, sourceIp, String(destHost.id)))) continue;
         const info = ruleInfoOf(rule, eff.policy, destHost, 'destination');
         allRules.push(info);
         (rule.action === 'DENY' ? blockingRules : allowingRules).push(info);
@@ -644,7 +652,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
     if (eff) {
       for (const rule of eff.rules) {
         if (rule.direction !== 'FORWARD' || !rule.destination_type) continue;
-        if (!(await ruleMatches(rule, sourceIp))) continue;
+        if (!(await ruleMatches(rule, sourceIp, String(gwHost.id)))) continue;
         const dsts = await resolveDst(rule.destination_type, String(rule.destination_value ?? ''));
         if (!dsts.some((a) => cidrContains(a, destIp))) continue;
         const info = ruleInfoOf(rule, eff.policy, gwHost, 'gateway');

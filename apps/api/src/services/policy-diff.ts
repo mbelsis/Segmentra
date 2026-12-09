@@ -15,6 +15,8 @@ export interface PolicyDiffRule {
   ports?: string;
   sourceType: string;
   sourceValue: string;
+  /** TAG source limited to the host's own project group */
+  sourceSameGroup?: boolean;
   /** FORWARD rules only */
   destinationType?: string;
   destinationValue?: string;
@@ -191,7 +193,7 @@ export async function comparePolicyVersions(params: {
     pool.query(
       `SELECT order_index, direction, action, protocol, ports, source_type, source_value, comment, log_mode,
               use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-              destination_type, destination_value
+              destination_type, destination_value, source_same_group
        FROM policy_rules
        WHERE policy_version_id=$1
        ORDER BY ${RULE_ORDER_SQL}`,
@@ -200,7 +202,7 @@ export async function comparePolicyVersions(params: {
     pool.query(
       `SELECT order_index, direction, action, protocol, ports, source_type, source_value, comment, log_mode,
               use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-              destination_type, destination_value
+              destination_type, destination_value, source_same_group
        FROM policy_rules
        WHERE policy_version_id=$1
        ORDER BY ${RULE_ORDER_SQL}`,
@@ -216,6 +218,7 @@ export async function comparePolicyVersions(params: {
     ports: r.ports || null,
     sourceType: r.source_type,
     sourceValue: r.source_value,
+    sourceSameGroup: r.source_same_group === true,
     destinationType: (r.destination_type as string | null) || null,
     destinationValue: (r.destination_value as string | null) || null,
     comment: r.comment || null,
@@ -235,7 +238,7 @@ export async function comparePolicyVersions(params: {
     JSON.stringify([
       r.direction, r.action, r.protocol, (r.ports || '*').replace(/\s+/g, ''), r.sourceType, r.sourceValue,
       r.interfaceScope ?? 'policy', r.destinationType ?? null, r.destinationType ? r.destinationValue : null,
-      r.logMode, r.comment ?? '',
+      r.logMode, r.comment ?? '', r.sourceSameGroup,
     ]);
 
   // Reorder detection: give duplicate signatures an occurrence suffix, then find rules common to
@@ -346,6 +349,7 @@ export async function comparePolicyVersions(params: {
         ports: rule.ports || undefined,
         sourceType: rule.sourceType,
         sourceValue: rule.sourceValue,
+        sourceSameGroup: rule.sourceSameGroup || undefined,
         destinationType: rule.destinationType || undefined,
         destinationValue: rule.destinationValue || undefined,
         comment: rule.comment || undefined,
@@ -370,6 +374,7 @@ export async function comparePolicyVersions(params: {
         ports: rule.ports || undefined,
         sourceType: rule.sourceType,
         sourceValue: rule.sourceValue,
+        sourceSameGroup: rule.sourceSameGroup || undefined,
         destinationType: rule.destinationType || undefined,
         destinationValue: rule.destinationValue || undefined,
         comment: rule.comment || undefined,
@@ -394,6 +399,7 @@ export async function comparePolicyVersions(params: {
       ports: rule.ports || undefined,
       sourceType: rule.sourceType,
       sourceValue: rule.sourceValue,
+        sourceSameGroup: rule.sourceSameGroup || undefined,
       destinationType: rule.destinationType || undefined,
       destinationValue: rule.destinationValue || undefined,
       comment: rule.comment || undefined,

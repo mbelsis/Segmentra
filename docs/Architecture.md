@@ -562,6 +562,7 @@ The tables below list the main columns; migrations 033–050 added, among others
 - `hostname` (text, unique)
 - `mgmt_ip` (inet)
 - `ssh_port` (int, default 22) — SSH port for deployments
+- `group_override` (text, nullable; migration 063) — project group set by hand; NULL = derived from the hostname (see [Project Groups](#project-groups)). Admin only
 - `ssh_listen_port` (int, nullable; migration 061) — the port sshd listens on when Segmentra reaches the host through a port forward; NULL = `ssh_port`. The management SSH baseline opens this port. Admin only
 - `environment` (text)
 - `os_family` (text)
@@ -1242,6 +1243,19 @@ A policy set can build on one base set (`policy_sets.base_policy_set_id`; one le
 - **Approvals:** the base set id is part of `versionContentHash` only when there is one. Changing a set's base therefore invalidates its approvals (`409 version_changed_since_approval`), while hashes of sets without a base are unchanged.
 - **Expiry:** a REVERT copies the previous deployment's base version, and "same version" also compares it.
 - **Not layer-aware:** policy-as-code documents, the configuration backup, Kubernetes generation, IoT coverage, the excessive-rules audit and recommendation de-duplication.
+
+### Project Groups
+
+For fleets made of many copies of one layout (`worker-1.customer.country.project1`, `pgsql01.customer.country.project1`, `worker-1.customer.country2.project1`, ...): one approved policy serves every copy, and no copy is opened to another. `services/host-groups.ts`, migration 063.
+
+- **Group of a host:** `hosts.group_override` (admin only), else what the regular expression in `system_settings.host_group_pattern` captures from the lower-cased hostname (default `^[^.]+\.(.+)$`: everything after the first dot), else none. It is computed only by the SQL function `segmentra_host_group(hostname, group_override)`, never in application code, so every compile site agrees.
+- **The rule option:** `policy_rules.source_same_group` (API `sourceSameGroup`, TAG sources only; a CHECK constraint and `validateRuleSemantics` refuse it elsewhere). On the host a rule is compiled for, the source is the enabled hosts carrying the tag whose group equals that host's group. A host without a group gets an empty set: the rule matches nothing there.
+- **Compile:** address sets are shared by all hosts of a compile, except these. `sourceSetName` gives same-group sources their own set name (`src_tag_<id>_grp`), the shared loop skips them, and each host compiles with `{ ...sets, ...(await sameGroupSets(db, rules, hostId)) }`. `generateBundle`, the render preview and the out-of-date check build this identically (same hashes); the safety check, policy tests and their analysis, and the connection simulation resolve the source for the host in question. Search by IP reports such rules without checking the group. Kubernetes generation skips them with a warning.
+- **Approvals:** the flag is part of `versionContentHash` (and of the policy-test `rules_hash`), added only when set, so hashes of versions without it are unchanged.
+- **Staleness:** a renamed host, a changed override or a changed pattern changes what the recompile produces, so the affected hosts are listed as out of date; nothing deploys automatically.
+- **Carried by:** version clone, template rules and instantiation, policy diff, policy as code (`sameProjectGroup`), backup (`sourceSameGroup`, `groupOverride`, `hostGroupPattern`).
+- **Admin:** `GET`/`PUT /admin/host-group-setting` and `POST /admin/host-group-setting/preview` (`{ pattern }`; `400 invalid_pattern` unless it is a valid PostgreSQL regular expression with a capture group; audit `HOST_GROUP_PATTERN_UPDATE`). Host list and detail return `project_group`.
+- **Not group-aware:** FORWARD destinations, VLAN and HOST sources, IoT coverage, the excessive-rules audit, recommendations.
 
 ### Safety Guardrails
 

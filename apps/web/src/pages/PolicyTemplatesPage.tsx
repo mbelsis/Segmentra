@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
 
-const EMPTY_RULE_FORM = { direction: 'IN', action: 'ALLOW', protocol: 'tcp', ports: '', sourceType: 'CIDR', sourceValue: '0.0.0.0/0', logMode: 'NONE', comment: '', destinationType: 'CIDR', destinationValue: '' };
+const EMPTY_RULE_FORM = { direction: 'IN', action: 'ALLOW', protocol: 'tcp', ports: '', sourceType: 'CIDR', sourceValue: '0.0.0.0/0', sourceSameGroup: false, logMode: 'NONE', comment: '', destinationType: 'CIDR', destinationValue: '' };
 
 export function PolicyTemplatesPage() {
   const { roles } = useAuth();
@@ -97,6 +97,7 @@ export function PolicyTemplatesPage() {
         ports: ruleForm.ports || undefined,
         sourceType: ruleForm.sourceType,
         sourceValue: ruleForm.sourceValue,
+        sourceSameGroup: ruleForm.sourceType === 'TAG' && ruleForm.sourceSameGroup,
         logMode: ruleForm.logMode,
         comment: ruleForm.comment || undefined,
         ...(isForward ? { destinationType: ruleForm.destinationType, destinationValue: ruleForm.destinationValue.trim() } : {}),
@@ -306,7 +307,7 @@ export function PolicyTemplatesPage() {
                     <td><span style={{ color: r.action === 'ALLOW' ? '#5a7a3a' : '#a63d2f', fontWeight: 600 }}>{r.action}</span></td>
                     <td>{r.protocol}</td>
                     <td><code style={{ background: '#f0ebe2', padding: '1px 4px', borderRadius: 3, fontSize: '0.9em' }}>{r.ports || '*'}</code></td>
-                    <td style={{ fontSize: '12px' }}>{r.source_type}:{r.source_value}</td>
+                    <td style={{ fontSize: '12px' }}>{r.source_type}:{r.source_value}{r.source_same_group === true ? ' (same project group)' : ''}</td>
                     <td style={{ fontSize: '12px' }}>{r.direction === 'FORWARD' && r.destination_type ? `${r.destination_type === 'IOT_ASSET' ? 'IoT device' : r.destination_type}:${describeDestination(r.destination_type, r.destination_value)}` : ''}</td>
                     <td style={{ color: '#78644e', fontSize: '12px' }}>{r.comment || ''}</td>
                     {canManage && (
@@ -348,7 +349,13 @@ export function PolicyTemplatesPage() {
                   <option value="CIDR">CIDR</option><option value="TAG">TAG</option><option value="VLAN">VLAN</option>
                 </select></div>
                 <div><label style={{ fontSize: '11px', color: '#78644e', display: 'block', marginBottom: 2 }}>Source Value</label>
-                <input placeholder="e.g., 0.0.0.0/0" value={ruleForm.sourceValue} onChange={e => setRuleForm(f => ({ ...f, sourceValue: e.target.value }))} style={{ width: '100%' }} /></div>
+                <input placeholder="e.g., 0.0.0.0/0" value={ruleForm.sourceValue} onChange={e => setRuleForm(f => ({ ...f, sourceValue: e.target.value }))} style={{ width: '100%' }} />
+                {ruleForm.sourceType === 'TAG' && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, fontSize: '12px' }} title="On each host, only the hosts with this tag in the same project group as that host">
+                    <input type="checkbox" checked={ruleForm.sourceSameGroup} onChange={e => setRuleForm(f => ({ ...f, sourceSameGroup: e.target.checked }))} style={{ width: 'auto' }} />
+                    Same project group only
+                  </label>
+                )}</div>
                 {ruleForm.direction === 'FORWARD' && <>
                 <div><label style={{ fontSize: '11px', color: '#78644e', display: 'block', marginBottom: 2 }}>Destination Type</label>
                 <select value={ruleForm.destinationType} onChange={e => setRuleForm(f => ({ ...f, destinationType: e.target.value, destinationValue: '' }))} style={{ width: '100%' }}>

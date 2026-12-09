@@ -853,6 +853,12 @@ kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'ad
       warnings.push(`${label}: FORWARD rules (traffic routed through a gateway) have no NetworkPolicy equivalent; skipped`);
       continue;
     }
+    // "Same project group only" is resolved per host; a namespace has no project group. The rule is left out
+    // rather than widened to every host with the tag (an ALLOW would open the namespace to other projects).
+    if (rule.source_same_group === true && rule.source_type === 'TAG') {
+      warnings.push(`${label}: its source is limited to the same project group, which has no meaning for a cluster namespace; skipped${rule.action === 'DENY' ? ' (this DENY is NOT taken into account)' : ''}`);
+      continue;
+    }
 
     if (rule.action !== 'ALLOW') {
       if (rule.direction === 'OUT') {

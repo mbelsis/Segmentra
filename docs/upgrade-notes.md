@@ -2,6 +2,16 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Release with migration 063 (project groups)
+
+**Migration.** `063_host_groups` adds `policy_rules.source_same_group` and the same column on template rules (both `false` for every existing rule), `hosts.group_override`, the setting `host_group_pattern` and the SQL function `segmentra_host_group`. Nothing existing changes: no rule uses the option until someone ticks it, so compiled rules, approval hashes and drift baselines stay as they were.
+
+**New: Same project group only** on a rule's tag source, for fleets made of many copies of one layout. See [Project groups](guide.md#project-groups-one-policy-for-many-projects-with-the-same-layout).
+
+- The group of a host is read from its hostname (default: everything after the first dot). Admin → Project groups changes the pattern; the host form (admin) sets a single host's group by hand.
+- Renaming a host, changing its group or changing the pattern alters what such rules resolve to. Nothing is deployed by itself: the affected hosts are listed as out of date.
+- Policy-as-code documents carry the option as `sameProjectGroup: true` on a rule, the configuration backup as `sourceSameGroup` on a rule, `groupOverride` on a host and `hostGroupPattern` in the settings. A backup or document written by this release with the option set is refused by an older release (unknown key).
+
 ## Release with migrations 058–062 (audit round 9)
 
 **Migrations.** `058_host_drift_status` and `059_host_policy_staleness` add the tables behind scheduled drift detection and the out-of-date policy list, `060_api_tokens` adds API tokens, `061_host_ssh_listen_port` adds `hosts.ssh_listen_port`, and `062_policy_layers` adds `policy_sets.base_policy_set_id` and `deployments.base_policy_version_id`. All are additive; no existing row changes.

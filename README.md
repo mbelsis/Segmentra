@@ -12,6 +12,7 @@ The platform enables:
 - **Inventory creation and auto-tagging**
 - **Policy versioning**
 - **Policy layering**: a shared baseline policy under several policy sets, deployed as one ruleset per host
+- **Project groups**: one approved policy for many look-alike deployments (per customer or project); each host only allows the tagged hosts of its own project
 - **Policy impact analysis**
 - **Policy troubleshooting**
 - **Policy canary testing**

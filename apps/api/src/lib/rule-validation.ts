@@ -109,6 +109,8 @@ export type RuleSemanticsInput = {
   ports?: string | null;
   sourceType?: string | null;
   sourceValue?: string | null;
+  /** TAG sources only: limit the source to the hosts in the project group of the host the rule is deployed on. */
+  sourceSameGroup?: boolean | null;
   /** When given, FORWARD/destination consistency is checked. */
   direction?: string | null;
   destinationType?: string | null;
@@ -135,6 +137,9 @@ export function validateRuleSemantics(rule: RuleSemanticsInput): string[] {
     } else if (['TAG', 'VLAN', 'HOST'].includes(rule.sourceType)) {
       if (!UUID_REGEX.test(value)) problems.push(`Source value for ${rule.sourceType} must be the ${rule.sourceType.toLowerCase()} id (uuid)`);
     }
+  }
+  if (rule.sourceSameGroup === true && rule.sourceType !== 'TAG') {
+    problems.push('"Same project group only" applies to TAG sources; turn it off or choose a tag as the source');
   }
   if (rule.direction !== undefined) {
     const dType = rule.destinationType ?? null;

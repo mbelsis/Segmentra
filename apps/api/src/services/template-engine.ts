@@ -161,8 +161,8 @@ export async function instantiateTemplate(
         `INSERT INTO policy_rules
           (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value,
            log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-           destination_type, destination_value)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+           destination_type, destination_value, source_same_group)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
         [
           version.id,
           orderIndexes[i],
@@ -179,7 +179,8 @@ export async function instantiateTemplate(
           rule.interface_scope_roles,
           rule.interface_scope_names,
           rule.direction === 'FORWARD' ? rule.destination_type : null,
-          rule.direction === 'FORWARD' ? normalizeReferenceValue(rule.destination_type, rule.destination_value) : null
+          rule.direction === 'FORWARD' ? normalizeReferenceValue(rule.destination_type, rule.destination_value) : null,
+          rule.source_type === 'TAG' && rule.source_same_group === true
         ]
       );
       rulesCreated++;

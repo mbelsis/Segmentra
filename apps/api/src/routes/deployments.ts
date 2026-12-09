@@ -13,6 +13,7 @@ import { DEFAULT_ANSIBLE_TIMEOUT_MS, SEGMENTRA_MANAGER_PY } from '@segmentra/exe
 import { parseAnsibleRecap, runAnsiblePlaybook, runSshDeployment, checkHostReadiness, checkHostPersistence, checkPrivateKey, persistenceSummary, readHostFirewallRules, type AnsibleAgentKey, type PersistenceResult, type SshHost, type SshHostInfo } from '@segmentra/executor';
 
 import { PolicyLayerError, baseVersionProblem, currentBaseVersionId, layeredRuleRows } from '../services/policy-layers.js';
+import { isSameGroupRule, sameGroupSets, sourceSetName } from '../services/host-groups.js';
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
 import { clampPagination, countHostStatuses, finalDeploymentStatus, hostDeploymentTimeoutMs, isSafeAnsibleUsername, type FinalDeploymentStatus, type HostStatusCounts } from '../lib/deployment-status.js';
@@ -1635,8 +1636,9 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
   // resolved sets shared across hosts
   const sets: Record<string, string[]> = {};
   for (const rule of rRes.rows as any[]) {
-    if (rule.source_type === 'CIDR') continue;
-    const setName = `src_${rule.source_type.toLowerCase()}_${String(rule.source_value).replace(/-/g, '')}`;
+    // Same-group TAG sources differ per host: resolved in the host loop (sameGroupSets).
+    if (rule.source_type === 'CIDR' || isSameGroupRule(rule)) continue;
+    const setName = sourceSetName(rule);
     if (sets[setName]) continue;
 
     let ips: string[] = [];
@@ -1745,7 +1747,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
                 : undefined;
         const remote = r.source_type === 'CIDR'
           ? ({ kind: 'CIDR' as const })
-          : ({ kind: 'SET' as const, setName: `src_${r.source_type.toLowerCase()}_${String(r.source_value).replace(/-/g, '')}` });
+          : ({ kind: 'SET' as const, setName: sourceSetName(r) });
         return {
           id: r.id, // compiler tie-break key (same order as ORDER BY order_index, id)
           orderIndex: Number(r.order_index),
@@ -1780,7 +1782,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
           },
           policyInterfaceScope,
           rules,
-          sets,
+          sets: { ...sets, ...(await sameGroupSets(pool, rRes.rows, h.id)) },
           baseline: { mgmtSshCidrs },
           protectedDestinations,
           ...(await getDockerCompileInput(h.id))
