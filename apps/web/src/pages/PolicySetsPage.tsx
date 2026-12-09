@@ -551,7 +551,7 @@ export function PolicySetsPage() {
           filtered = filtered.filter(has[filterStatus] ?? (() => true));
         }
         const projectOptions = [...new Set(hosts.map((h: any) => h.project).filter(Boolean) as string[])].sort();
-        const blueprintOptions = [...new Map(policySets.filter(ps => ps.blueprint_id).map(ps => [ps.blueprint_id, ps.blueprint_name || 'Blueprint'] as [string, string])).entries()]
+        const blueprintOptions = [...new Map(policySets.filter(ps => ps.blueprint_id).map(ps => [ps.blueprint_id, ps.blueprint_name || 'Project template'] as [string, string])).entries()]
           .sort((a, b) => a[1].localeCompare(b[1]));
         const selectStyle = { width: '100%', padding: '7px 10px', border: '1px solid #d4c9b8', borderRadius: 6, fontSize: '13px' };
         const labelStyle = { display: 'block', fontSize: '12px', fontWeight: 600, color: '#5c4633', marginBottom: 4 };
@@ -650,7 +650,7 @@ export function PolicySetsPage() {
                 <select value={filterOrigin} onChange={(e) => setFilterOrigin(e.target.value)} style={selectStyle} aria-label="Filter by origin">
                   <option value="">All</option>
                   <option value="manual">Made by hand</option>
-                  {blueprintOptions.map(([id, name]) => <option key={id} value={id}>Blueprint: {name}</option>)}
+                  {blueprintOptions.map(([id, name]) => <option key={id} value={id}>Project template: {name}</option>)}
                 </select>
               </div>
             )}
@@ -703,7 +703,7 @@ export function PolicySetsPage() {
                 <tr key={ps.id}>
                   <td>
                     <strong>{ps.name}</strong>
-                    {ps.blueprint_id && <div style={{ fontSize: '11px', color: '#8b6914' }} title="Generated from a Project Blueprint">Blueprint: {ps.blueprint_name}</div>}
+                    {ps.blueprint_id && <div style={{ fontSize: '11px', color: '#8b6914' }} title="Generated from a Project Template">Project template: {ps.blueprint_name}</div>}
                     {ps.base_policy_set_name && <div style={{ fontSize: '11px', color: '#78644e' }}>Builds on: {ps.base_policy_set_name}</div>}
                   </td>
                   <td>{ps.description || '-'}</td>

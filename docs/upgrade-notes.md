@@ -2,6 +2,12 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Templates menu: Project Templates and Tag Templates
+
+- The menu entry **Templates** is now a group with two entries: **Project Templates** (the screen first released as "Project Blueprints") and **Tag Templates** (the existing Templates screen). Both pages open with a short explanation and a five-step flow.
+- Only the names on the screens and in the documentation changed. Addresses, API paths (`/api/project-blueprints`, `/api/templates`), tables and audit actions keep their names, so nothing needs updating.
+- Policy sets generated from now on say "Generated from project template ..." in their description; the next "Generate policies" updates the description of existing ones without creating a version.
+
 ## Release with migration 067 (not part of a project)
 
 - Migration 067 replaces the SQL function `segmentra_host_project` (one extra case) and adds `discovery_profiles.host_project`. Existing hosts and profiles behave as before.

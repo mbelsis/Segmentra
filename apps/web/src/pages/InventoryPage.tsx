@@ -934,7 +934,7 @@ export function InventoryPage() {
                     <small style={{ display: 'block' }}>This project already exists; the host will join it.</small>
                   )}
                   {hostProjectOverride === '-' && !hostProjectNew && (
-                    <small style={{ display: 'block' }}>This server belongs to no project, whatever its hostname looks like. Blueprints and "Same project only" rules do not cover it. You can change this later.</small>
+                    <small style={{ display: 'block' }}>This server belongs to no project, whatever its hostname looks like. Project templates and "Same project only" rules do not cover it. You can change this later.</small>
                   )}
                   <small>Leave on Automatic unless the hostname does not show the project, or choose "Not part of a project" for a server that only looks like it belongs to one. Rules with "Same project only" allow only hosts of the same project. Pick an existing project to avoid spelling differences; names are stored in lower case.</small>
                 </div>

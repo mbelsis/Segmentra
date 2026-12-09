@@ -206,8 +206,8 @@ export function PolicySetDetailPage() {
         <h3>Policy Set Details</h3>
         {policySet.blueprint_id && (
           <div style={{ background: '#fbf1dc', padding: '8px 12px', borderRadius: 6, marginBottom: 12, fontSize: '13px' }}>
-            Generated from a <Link to={`/project-blueprints?id=${policySet.blueprint_id}`}>Project Blueprint</Link> for servers named <strong>{policySet.blueprint_role}</strong>.
-            Change the blueprint's list instead of editing the rules here: the next "Generate policies" adds a new draft version with the blueprint's rules.
+            Generated from a <Link to={`/project-blueprints?id=${policySet.blueprint_id}`}>Project Template</Link> for servers named <strong>{policySet.blueprint_role}</strong>.
+            Change the project template's list instead of editing the rules here: the next "Generate policies" adds a new draft version with the project template's rules.
           </div>
         )}
         <div className="form-grid">

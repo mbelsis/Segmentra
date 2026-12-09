@@ -11,7 +11,7 @@ This guide walks through every step of using Segmentra — from initial setup to
 3. [Building Your Inventory](#3-building-your-inventory)
 4. [Auto-Tagging with Rules](#4-auto-tagging-with-rules)
 5. [Creating Firewall Policies](#5-creating-firewall-policies)
-6. [Using Policy Templates](#6-using-policy-templates)
+6. [Using Tag Templates](#6-using-tag-templates)
 7. [Visual Topology Design](#7-visual-topology-design)
 8. [Approval Workflow](#8-approval-workflow)
 9. [Deploying Policies](#9-deploying-policies)
@@ -328,11 +328,11 @@ From then on a deployment of the second set puts both on the hosts as one rulese
 - **One version per deployment.** The baseline version is fixed when the deployment is created and shown on its page; retries and resumes use the same one. An expiry REVERT puts back the previous deployment's rules with the baseline version it had.
 - **Limits.** One level only (a baseline cannot build on another set). The link is not part of policy-as-code documents or the configuration backup yet: set it again after an import. Kubernetes manifests, the IoT coverage view, the excessive-rules audit and recommendation de-duplication look at each set's own rules only.
 
-### Project blueprints: one list of who may talk to whom, for every project
+### Project templates: one list of who may talk to whom, for every project
 
-**Policies → Project Blueprints** is the simple way to use projects. Instead of creating tags, auto-tagging rules and one policy set per role by hand, you write one list and Segmentra creates them.
+**Policies → Templates → Project Templates** is the simple way to use projects. Instead of creating tags, auto-tagging rules and one policy set per role by hand, you write one list and Segmentra creates them.
 
-A blueprint always means **inside the same project**. With the line "worker-1 to pgsql01, tcp 5432", the `pgsql01` of each project accepts only the `worker-1` of its own project.
+A project template always means **inside the same project**. With the line "worker-1 to pgsql01, tcp 5432", the `pgsql01` of each project accepts only the `worker-1` of its own project.
 
 **1. Who may talk to whom.** One line per allowed communication:
 
@@ -343,11 +343,11 @@ A blueprint always means **inside the same project**. With the line "worker-1 to
 | Outside address `10.99.0.5` | Server `pgsql01` | TCP | 9100 |
 
 - A **server** is named by its hostname up to the first dot: `worker-1.customer.country.project1` is `worker-1`. The field suggests the names that exist in your inventory.
-- A name ending in `*` means any ending: `worker-*` covers `worker-1`, `worker-2` and so on. A server must match one name only, so `worker-*` and `worker-1` cannot be used in the same blueprint.
+- A name ending in `*` means any ending: `worker-*` covers `worker-1`, `worker-2` and so on. A server must match one name only, so `worker-*` and `worker-1` cannot be used in the same project template.
 - **Outside address** is for something fixed outside the projects, for example a monitoring server or a SOC collector.
 - Everything inbound that is not listed is blocked on the servers named in the list. Segmentra's own management SSH always stays open. A server that appears only in the From column gets a policy that allows nothing in.
 
-**2. Which projects.** Tick the projects the blueprint applies to, or choose "All projects, including ones added later". Hosts without a project are not covered by blueprints.
+**2. Which projects.** Tick the projects the project template applies to, or choose "All projects, including ones added later". Hosts without a project are not covered by project templates.
 
 **3. Policies.** After **Save**, click **Generate policies**. Segmentra creates, per server name, a tag `bp-<name>`, an auto-tagging rule that gives the tag to every server with that name, and a policy set `<blueprint>: <name>` with a draft version. Nothing is active yet. Then:
 
@@ -359,21 +359,21 @@ A blueprint always means **inside the same project**. With the line "worker-1 to
 
 **Changing the list.** Edit the lines, save, and click **Generate policies** again. Only the server names whose rules changed get a new draft version; it must be approved and deployed like the first one. Servers keep their current rules until then.
 
-**Adding a project.** Add its servers to the inventory with the usual names. They get their tags automatically. Tick the new project in the blueprint (not needed with "All projects") and click **Create deployments**. Because the servers joined after the versions were approved, these deployments need the usual deployment approval.
+**Adding a project.** Add its servers to the inventory with the usual names. They get their tags automatically. Tick the new project in the project template (not needed with "All projects") and click **Create deployments**. Because the servers joined after the versions were approved, these deployments need the usual deployment approval.
 
-**Baseline policy.** If every server should also get some common rules (monitoring, backup, jump host), put those rules in an ordinary policy set, have it approved, and choose it in the blueprint's **Baseline policy** field. Every policy the blueprint generates then builds on it: a server gets the baseline's rules first and the blueprint's rules after them, in one deployment. The baseline must have an approved version before deployments can be created. If you choose another baseline later (or none), click **Generate policies** again: approvals given before the change no longer count, so the page creates new drafts with the same rules to submit and approve. A policy set that a blueprint uses as its baseline cannot be deleted.
+**Baseline policy.** If every server should also get some common rules (monitoring, backup, jump host), put those rules in an ordinary policy set, have it approved, and choose it in the project template's **Baseline policy** field. Every policy the project template generates then builds on it: a server gets the baseline's rules first and the project template's rules after them, in one deployment. The baseline must have an approved version before deployments can be created. If you choose another baseline later (or none), click **Generate policies** again: approvals given before the change no longer count, so the page creates new drafts with the same rules to submit and approve. A policy set that a project template uses as its baseline cannot be deleted.
 
-**Large inventories.** A blueprint makes one policy per server name, not per server or per project: 3000 servers in 300 projects with the same 7 names are 7 policies. Use `worker-*` instead of listing `worker-1`, `worker-2`, ... The project list has a search box with "Tick the N found"; the Policies table shows a count per server name with a **Show** button; the check card lists only the projects with something to look at. On **Policy Sets**, filter by **Project** (the policy sets whose scope contains a server of that project), by **Made by** (by hand, or a blueprint) and by **Versions** (deployed, approved, waiting for approval, draft, rejected, nothing approved yet).
+**Large inventories.** A project template makes one policy per server name, not per server or per project: 3000 servers in 300 projects with the same 7 names are 7 policies. Use `worker-*` instead of listing `worker-1`, `worker-2`, ... The project list has a search box with "Tick the N found"; the Policies table shows a count per server name with a **Show** button; the check card lists only the projects with something to look at. On **Policy Sets**, filter by **Project** (the policy sets whose scope contains a server of that project), by **Made by** (by hand, or a project template) and by **Versions** (deployed, approved, waiting for approval, draft, rejected, nothing approved yet).
 
 **What to know**
 
-- The generated policy sets are ordinary policy sets, marked "Generated from a Project Blueprint". Do not edit their rules by hand: the next Generate adds a new draft with the blueprint's rules.
-- One server gets its rules from one policy set. If a server is covered by two blueprints, or by a blueprint and a hand-made policy set, the one deployed last replaces the other.
+- The generated policy sets are ordinary policy sets, marked "Generated from a Project Template". Do not edit their rules by hand: the next Generate adds a new draft with the project template's rules.
+- One server gets its rules from one policy set. If a server is covered by two project templates, or by a project template and a hand-made policy set, the one deployed last replaces the other.
 - A line between two servers creates only the inbound rule on the destination. Segmentra does not restrict outbound traffic unless a policy contains a deny rule, so nothing is needed on the source.
 - Removing a name from the list does not delete its policy set or change any firewall. The screen lists such policy sets under "No longer in the list".
-- Deleting a blueprint deletes only the list. The policy sets, tags and auto-tagging rules it generated stay.
+- Deleting a project template deletes only the list. The policy sets, tags and auto-tagging rules it generated stay.
 - A version that is high-risk by the normal rules (for example a line without ports) makes its deployment need approval, as for any policy.
-- Blueprints are not included in the configuration backup or in policy as code. The policy sets they generated are.
+- Project templates are not included in the configuration backup or in policy as code. The policy sets they generated are.
 
 ### Projects: one policy for many projects with the same layout
 
@@ -385,7 +385,7 @@ A rule that allows "from tag `worker`" normally means every host with that tag, 
 
 **Reviewing the projects before you deploy.** **Inventory → Projects** lists every project with the number of hosts and the roles (tags) found in it; click a project to see its hosts, their addresses, tags, the **current policy** of each (the policy whose rules are on the server now: the last one deployed to it, with its baseline) and whether the project came from the hostname or was set by hand. Hosts without a project are listed separately. A project with a single host is marked, because it is usually a misspelled name. **Show in Hosts list** opens the Hosts tab filtered to that project (the Hosts tab also has a **Filter by Project** box). Projects are not stored anywhere: the list is read from the hostnames each time, so it always shows exactly what a deployment will use.
 
-**A server that is not part of any project.** Not every server belongs to a project: `server.example.org` only shares a domain with 500 others. With the default pattern such servers would all appear as one project named after the domain. Either make the pattern stricter under Admin (for example `^[^.]+\.([^.]+\.[^.]+\.[^.]+)$`, which needs three parts after the server name), or choose **Not part of a project** in the host form's Project dropdown (admin). Such a server has no project whatever its hostname looks like; blueprints and "Same project only" rules do not cover it. It can be changed later on the host.
+**A server that is not part of any project.** Not every server belongs to a project: `server.example.org` only shares a domain with 500 others. With the default pattern such servers would all appear as one project named after the domain. Either make the pattern stricter under Admin (for example `^[^.]+\.([^.]+\.[^.]+\.[^.]+)$`, which needs three parts after the server name), or choose **Not part of a project** in the host form's Project dropdown (admin). Such a server has no project whatever its hostname looks like; project templates and "Same project only" rules do not cover it. It can be changed later on the host.
 
 **Discovery.** A discovery profile has **Project of the hosts found**: *Automatic* (read from each hostname), *Not part of a project*, an existing project, or a new one. It is written to each host the profile imports and can be changed on the host afterwards; hosts already in the inventory are not touched.
 
@@ -423,13 +423,15 @@ A rule that allows "from tag `worker`" normally means every host with that tag, 
 
 ---
 
-## 6. Using Policy Templates
+## 6. Using Tag Templates
 
-Templates let you create reusable policy blueprints for common server roles.
+A tag template is a reusable set of rules for one kind of server (for example "Web Server"), usually the servers that carry one tag. It is not a policy: you create a policy set from it, which is then approved and deployed as usual. The screen is **Policies → Templates → Tag Templates** (it was called Templates, or Policy Templates, before).
+
+If several kinds of server in a project must talk to each other and the same layout repeats in many projects, use a [project template](#project-templates-one-list-of-who-may-talk-to-whom-for-every-project) instead.
 
 ### Step 1: Create a Template
 
-Go to **Templates** in the sidebar:
+Go to **Templates → Tag Templates** in the sidebar:
 
 1. Click **+ New Template**
 2. **Name:** e.g., "Web Server Standard"
@@ -444,9 +446,9 @@ Click the template and add rules (same fields as policy rules, including FORWARD
 - Allow TCP 53 OUT to DNS servers
 - Allow TCP 443 OUT for package updates
 
-### Step 3: Instantiate
+### Step 3: Generate policy
 
-Click **Instantiate** to create a real policy set + version + rules from the template. The created version starts in DRAFT status and goes through the normal approval workflow. A HOST_LIST instantiation needs at least one host (`400 host_ids_required`).
+Click **Generate policy** (called Instantiate before) to create a real policy set + version + rules from the template. The created version starts in DRAFT status and goes through the normal approval workflow. A HOST_LIST instantiation needs at least one host (`400 host_ids_required`).
 
 ### Auto-Apply
 
@@ -1252,7 +1254,7 @@ These jobs run as `setInterval` callbacks in the API process — no external sch
 
 ```
                     ┌─────────┐
-                    │  DRAFT  │ ← Create / Clone / Template Instantiate
+                    │  DRAFT  │ ← Create / Clone / Template: Generate policy
                     └────┬────┘
                          │ Submit for Approval
                          ▼

@@ -2,9 +2,10 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api, ApiError, errorMessage, type BlueprintLine, type BlueprintOverview } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
+import { FlowSteps } from '../components/FlowSteps';
 
 /**
- * Project Blueprints: one list of "who may talk to whom" between the servers of a project, written by server name,
+ * Project Templates: one list of "who may talk to whom" between the servers of a project, written by server name,
  * applied to the projects the user ticks. Generating turns the list into ordinary tags, auto-tagging rules and
  * policy sets; submitting, approving and deploying use the ordinary endpoints, looped over the generated versions.
  */
@@ -130,7 +131,7 @@ export function ProjectBlueprintsPage() {
 
   async function save() {
     setError(null); setNotice(null); setResults([]);
-    if (!name.trim()) { setError('Give the blueprint a name.'); return; }
+    if (!name.trim()) { setError('Give the project template a name.'); return; }
     const body = {
       name: name.trim(),
       description: description.trim() || null,
@@ -192,10 +193,10 @@ export function ProjectBlueprintsPage() {
 
   async function remove() {
     if (!selectedId || !data) return;
-    if (!confirm(`Delete the blueprint "${data.blueprint.name}"?\n\nOnly the list is deleted. The policy sets it generated, their tags and auto-tagging rules stay, and nothing changes on any firewall.`)) return;
+    if (!confirm(`Delete the project template "${data.blueprint.name}"?\n\nOnly the list is deleted. The policy sets it generated, their tags and auto-tagging rules stay, and nothing changes on any firewall.`)) return;
     try {
       await api.projectBlueprints.remove(selectedId);
-      setSelectedId(null); setData(null); setNotice('Blueprint deleted. Its policy sets were kept.');
+      setSelectedId(null); setData(null); setNotice('Project template deleted. Its policy sets were kept.');
       setSearchParams({}, { replace: true });
       await loadList();
     } catch (e) { setError(errorMessage(e)); }
@@ -235,7 +236,7 @@ export function ProjectBlueprintsPage() {
   return (
     <div className="page">
       <div className="page-header">
-        <h2>Project Blueprints</h2>
+        <h2>Project Templates</h2>
       </div>
       <div style={{ maxWidth: 1100, marginBottom: 16 }}>
         <p style={{ fontSize: '14px', marginTop: 0 }}>
@@ -246,21 +247,14 @@ export function ProjectBlueprintsPage() {
           <strong>The rule that always holds:</strong> servers talk only <strong>inside their own project</strong>. With the line
           "worker-1 to pgsql01", the pgsql01 of project A accepts the worker-1 of project A, and refuses the worker-1 of project B.
         </p>
-        <div style={{ display: 'flex', alignItems: 'stretch', gap: 6, flexWrap: 'wrap', margin: '12px 0' }} aria-label="How a blueprint works">
-          {HOW_IT_WORKS.map((step, i) => (
-            <div key={step.title} style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 170px' }}>
-              <div style={{ flex: 1, alignSelf: 'stretch', border: '1px solid #e6dcc8', borderRadius: 8, padding: '8px 10px', background: '#fdfbf6' }}>
-                <div style={{ fontSize: '11px', color: '#8b6914', fontWeight: 700 }}>STEP {i + 1} · {step.where}</div>
-                <div style={{ fontWeight: 600, fontSize: '13px', margin: '2px 0' }}>{step.title}</div>
-                <div style={{ fontSize: '12px', color: '#78644e' }}>{step.text}</div>
-              </div>
-              {i < HOW_IT_WORKS.length - 1 && <div aria-hidden="true" style={{ color: '#8b6914', fontSize: '18px' }}>→</div>}
-            </div>
-          ))}
-        </div>
+        <FlowSteps steps={HOW_IT_WORKS} label="How a project template works" />
         <p style={{ fontSize: '13px', color: '#78644e', marginBottom: 0 }}>
           A server is recognised by its name: the hostname up to the first dot (worker-1.customer.country.project1 is "worker-1").
           Servers without a project are not covered. Nothing changes on a firewall until step 5.
+        </p>
+        <p style={{ fontSize: '13px', color: '#78644e', margin: '6px 0 0' }}>
+          <strong>Project template or tag template?</strong> Use a project template when several kinds of server in a project must talk to each other and the same layout repeats in many projects.
+          Use a <Link to="/policy-templates">tag template</Link> when you only need a ready-made set of rules for one kind of server (one tag).
         </p>
       </div>
       {error && <div className="error-banner" style={{ marginBottom: 12 }}>{error}</div>}
@@ -269,10 +263,10 @@ export function ProjectBlueprintsPage() {
       <div style={{ display: 'grid', gridTemplateColumns: '280px 1fr', gap: 16, alignItems: 'start' }}>
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <h3 style={{ margin: 0 }}>Blueprints</h3>
+            <h3 style={{ margin: 0 }}>Project templates</h3>
             {canEdit && <button className="btn-primary" onClick={startNew}>+ New</button>}
           </div>
-          {list.length === 0 && <p style={{ color: '#78644e', fontSize: '13px' }}>No blueprints yet.</p>}
+          {list.length === 0 && <p style={{ color: '#78644e', fontSize: '13px' }}>No project templates yet.</p>}
           {list.map((b) => (
             <div key={b.id} onClick={() => open(b.id)} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter') open(b.id); }}
               style={{ padding: '8px 10px', borderRadius: 6, cursor: 'pointer', marginBottom: 4, background: selectedId === b.id ? '#f0e8d6' : 'transparent', border: '1px solid #e6dcc8' }}>
@@ -285,7 +279,7 @@ export function ProjectBlueprintsPage() {
           ))}
         </div>
 
-        {!creating && !data && <div className="card" style={{ color: '#78644e' }}>Choose a blueprint on the left{canEdit ? ', or create one with "+ New"' : ''}.</div>}
+        {!creating && !data && <div className="card" style={{ color: '#78644e' }}>Choose a project template on the left{canEdit ? ', or create one with "+ New"' : ''}.</div>}
 
         {(creating || data) && (
           <div>
@@ -406,9 +400,9 @@ export function ProjectBlueprintsPage() {
 
             {canEdit && (
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 16 }}>
-                <button className="btn-primary" disabled={busy || !dirty} onClick={save}>{creating ? 'Create blueprint' : 'Save changes'}</button>
+                <button className="btn-primary" disabled={busy || !dirty} onClick={save}>{creating ? 'Create project template' : 'Save changes'}</button>
                 {!creating && dirty && <span style={{ color: '#a33', fontSize: '13px' }}>Unsaved changes</span>}
-                {!creating && <button className="btn-secondary" style={{ marginLeft: 'auto' }} disabled={busy} onClick={remove}>Delete blueprint</button>}
+                {!creating && <button className="btn-secondary" style={{ marginLeft: 'auto' }} disabled={busy} onClick={remove}>Delete project template</button>}
               </div>
             )}
 
@@ -430,7 +424,7 @@ export function ProjectBlueprintsPage() {
                     {canEdit && (
                       <button className="btn-secondary" disabled={busy || dirty || drafts.length === 0}
                         onClick={() => forEachPolicy(drafts, (n) => n.name, async (n) => {
-                          await api.submitApproval(n.draft!.id, `Project blueprint "${data.blueprint.name}"`, { allowEmpty: n.draft!.rules === 0 });
+                          await api.submitApproval(n.draft!.id, `Project template "${data.blueprint.name}"`, { allowEmpty: n.draft!.rules === 0 });
                           return `v${n.draft!.number} submitted for approval`;
                         })}>
                         Submit drafts for approval ({drafts.length})
@@ -555,7 +549,7 @@ export function ProjectBlueprintsPage() {
                             <td><strong>{p.project}</strong></td>
                             <td>{p.hostCount}</td>
                             <td style={{ fontSize: '13px' }}>{p.missingNames.length ? <span style={{ color: '#a33' }}>{p.missingNames.join(', ')}</span> : 'none'}</td>
-                            <td style={{ fontSize: '13px' }}>{p.notCovered.length ? <span style={{ color: '#a33' }} title="These servers get no policy from this blueprint">{shortList(p.notCovered)}</span> : 'none'}</td>
+                            <td style={{ fontSize: '13px' }}>{p.notCovered.length ? <span style={{ color: '#a33' }} title="These servers get no policy from this project template">{shortList(p.notCovered)}</span> : 'none'}</td>
                           </tr>
                         ))}
                       </tbody>
