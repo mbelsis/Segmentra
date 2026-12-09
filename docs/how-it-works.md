@@ -51,7 +51,7 @@ This is the typical path from an empty installation to enforced firewall rules. 
 
 ### 2. Inventory: tell Segmentra what you have (`operator` or `admin`)
 
-- **Hosts:** add hosts one by one or with **Bulk Import** (CSV). Each host has a management IP, SSH port and firewall backend (`nftables`, `iptables`, `firewalld`, `ufw` or auto).
+- **Hosts:** add hosts one by one or with **Bulk Import** (CSV). Each host has a management IP, SSH port and firewall backend (`nftables`, `iptables`, `firewalld`, `ufw` or auto). For a host reached through a port forward (NAT gateway, bastion), an admin also records the port sshd listens on, so the automatic management SSH rule opens that port.
 - **Check Readiness:** confirms Segmentra can log in over SSH, use `sudo`, and find the firewall tool.
 - **Tags and VLANs:** group hosts (e.g. `web`, `db`) and network zones (VLANs with subnets). Rules can target whole groups instead of single IPs.
 - **Auto-Tagging:** tag hosts automatically by hostname, IP, OS and so on. Use **Preview Matches** before saving.
@@ -61,6 +61,8 @@ This is the typical path from an empty installation to enforced firewall rules. 
 ### 3. Policy Sets: decide where a policy applies (`operator` or `admin`)
 
 A **policy set** is a named policy with a **scope**: the hosts it applies to, chosen by tag, VLAN or an explicit host list. Create one under **Policy Sets → + Create Policy Set**; names are unique ignoring case. Deploying the set to hosts outside its scope is possible but needs a deployment approval (see step 5); the reason is shown on the deployment.
+
+A policy set can **build on** another one (**Builds on**): rules every server needs, such as SSH from the bastion or monitoring, live in one baseline set, and each deployment of a set built on it puts the baseline's newest approved version on the hosts ahead of the set's own rules, as one ruleset. See [Layering](guide.md#layering-a-shared-baseline-under-several-policy-sets).
 
 ### 4. Versions and rules: describe the access (`operator` or `admin`)
 
@@ -88,8 +90,11 @@ A **policy set** is a named policy with a **scope**: the hosts it applies to, ch
 
 - **Inventory → Active Rules:** answers "what exactly is enforced on this host right now?" (policy version, rules, drift status, live versus expected ruleset).
 - **Inventory → Check Compliance:** detects drift when someone changes Segmentra's rules on a host by hand, and on iptables hosts reports `drifted` (bypass possible) when another rule accepts traffic ahead of Segmentra's jump.
+- **Dashboard → Out-of-date policies:** tags, VLANs and hosts in rules are turned into addresses when a deployment is compiled. When the inventory changes afterwards (a host joins a tag, an address changes, a baseline gets a new approved version), the hosts whose rules would now be different are listed here. **Redeploy…** creates a normal deployment of the same approved version; nothing is deployed until a person starts it.
+- **Dashboard → Firewall drift:** with `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` set, the drift check runs on a schedule for every host with a deployed policy and lists the drifted ones. Nothing is repaired automatically.
 - **Troubleshoot:** simulate whether traffic between two IPs would be allowed, search which policies affect an IP or host, or run **Firewall Learning** (log-only mode) to discover real traffic.
 - **Policy Impact Analysis:** run a version in log-only mode on a host before enforcing it, then analyze which observed traffic it would allow or block.
-- **Security Audit, Audit Log, Notifications and Integrations:** scan for risky rules, review who did what, get alerts (Slack or webhook), and forward the audit log to a SIEM.
+- **Security Audit, Audit Log, Notifications and Integrations:** scan for risky rules, review who did what, get alerts (Slack, webhook or email), and forward the audit log to a SIEM.
+- **API tokens** (sidebar): personal tokens for scripts and CI, shown once, expiring, optionally read-only. `GET /api/metrics` gives Prometheus counts when a metrics token is configured.
 
 Typical lifecycle of a version: `DRAFT` → `PENDING_APPROVAL` → `APPROVED` (or `REJECTED` → fix → resubmit) → `DEPLOYED`; old versions can be `ARCHIVED`.

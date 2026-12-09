@@ -11,6 +11,7 @@
 The platform enables:
 - **Inventory creation and auto-tagging**
 - **Policy versioning**
+- **Policy layering**: a shared baseline policy under several policy sets, deployed as one ruleset per host
 - **Policy impact analysis**
 - **Policy troubleshooting**
 - **Policy canary testing**
@@ -19,13 +20,15 @@ The platform enables:
 - **Approval tracking**
 - **Audit trails**
 - **Backup and restore** of the whole configuration, into a fresh installation if needed
-- **Compliance monitoring**
+- **Compliance monitoring**, with optional scheduled drift detection
+- **Out-of-date policy detection**: hosts whose deployed rules no longer match today's inventory are listed, with a one-click redeployment that a person starts
 - **Topology building**
 - **OT/IoT protection** through gateway firewalls, with device discovery
-- **Notifications** to Slack and webhooks on approvals, deployments and expiry
+- **Notifications** to Slack, webhooks and email on approvals, deployments, expiry, drift and out-of-date policies
+- **API tokens** for scripts and CI, and a **Prometheus metrics** endpoint
 - **Default access rules for each policy**
 
-**Future plans** include more integration adapters (SOAR, vulnerability databases), Kubernetes workload discovery from the cluster, and a real email notification channel. See [Testing status and future work](docs/testing-status.md#not-implemented-yet).
+**Future plans** include more integration adapters (SOAR, vulnerability databases), Kubernetes workload discovery from the cluster, and forwarding firewall logs to the SIEM. See [Testing status and future work](docs/testing-status.md#not-implemented-yet).
 
 To go further, see [how it works](docs/how-it-works.md), the [features](docs/features.md) and the rest of the [documentation](#documentation).
 

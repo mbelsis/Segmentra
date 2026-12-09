@@ -154,6 +154,7 @@ Go to **Inventory → Hosts** tab. Long lists are paged: a bar below the table s
 **Individual hosts:**
 - Click **+ Add Host**
 - Enter hostname, management IP, SSH port (default 22)
+- *SSH listen port on the host (optional)* (admins only): fill it in only when Segmentra reaches the host through a port forward (NAT gateway, bastion), so the SSH port above is not the port sshd listens on. The management SSH rule then opens the listen port; empty means the same as the SSH port
 - Select firewall backend (`auto`, `nftables`, `iptables`, `firewalld`, or `ufw`)
 - **Docker** section: mark the host as a Docker Swarm node (swarm name, manager/worker, address; these three fields are admin-only) so the cluster ports between the nodes are always allowed, and optionally apply your inbound rules to Docker-published ports (they never reach the INPUT chain, so ordinary rules do not restrict them). iptables and nftables only; see [docker-swarm.md](docker-swarm.md)
 - Assign VLAN and tags. Hostnames are unique ignoring case
@@ -878,6 +879,24 @@ Detect when hosts have been manually modified after a deployment.
 - **Bulk**: Select multiple hosts and click **Check Compliance (N)**
 - **API**: `GET /api/compliance/hosts/:hostId` or `POST /api/compliance/hosts/bulk`
 
+### Scheduled Drift Detection
+
+Off by default. Set `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` (5 to 10080) on the API and the same read-only check runs for every host with a deployed policy, two hosts at a time. The Dashboard card **Firewall drift** (operators and admins) lists the drifted hosts with the time of the last run, and **Check now** runs it immediately. A host that becomes drifted gets a `COMPLIANCE_DRIFT_DETECTED` audit entry, and one `COMPLIANCE_DRIFT` notification is sent per run; `COMPLIANCE_DRIFT_RESOLVED` is recorded when it is compliant again. Hosts with a deployment or a log-only session in progress are skipped for that run. Nothing is repaired automatically: redeploy to put the rules back.
+
+### Out-of-Date Policies
+
+Drift is about someone changing the rules on a host. A policy is **out of date** when nobody touched the host but the inventory moved on: rules that name a tag, a VLAN or a host are turned into addresses when a deployment is compiled, so a server added to the `web` tag afterwards is not in the rules of the hosts deployed before.
+
+Every 10 minutes (`SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES`, `0` turns it off) Segmentra recompiles the version each host runs with today's inventory and compares the result with what was deployed. No host is contacted. The Dashboard card **Out-of-date policies** lists the affected hosts by policy version:
+
+1. Review the list (newly affected hosts also get a `POLICY_OUT_OF_DATE` audit entry and notification).
+2. Click **Redeploy…** on a version. This creates a normal deployment of the same approved version for those hosts.
+3. Open the deployment and **Start** it, as for any deployment (approval rules apply as usual).
+
+Segmentra never redeploys by itself. A host is also listed after a base policy set got a newer approved version (see [Layering](#layering-a-shared-baseline-under-several-policy-sets)), after the management VLAN changed, and after a Segmentra upgrade that changes the compiled rules.
+
+**API**: `GET /api/compliance/outdated`, `GET /api/compliance/drift`, and `POST .../run` on either to check now.
+
 ---
 
 ## 17. Integrations
@@ -901,6 +920,16 @@ Go to **Integrations** in the sidebar (admin only) and click **+ New Integration
 2. Press **Generate report**. The report opens with its hash and integrity status, summary cards (red where something needs attention), a table per framework (control, status **Evidence** / **Attention** / **Not covered**, and the evidence behind it), and the hosts without a deployed policy and IoT assets without a gateway.
 3. **Open printable report** and the browser's print dialog give a PDF; **JSON** and the **CSV dataset** list (controls, hosts, changes, deployment failures, inactive users, SSH credentials, IoT assets, full audit events) are for spreadsheets and archives.
 4. Earlier reports stay under **Stored reports** and cannot be changed or deleted; opening one re-checks its integrity.
+
+## API tokens and metrics
+
+**API tokens** let scripts and CI call the API without a password. Open **API tokens** in the sidebar, give the token a name, choose an expiry (7 days to 1 year, default 90 days) and optionally **read-only**, and copy the token: it is shown once. Send it as `Authorization: Bearer sgm_…`.
+
+- A token acts as its user, with the roles that user has at that moment. A read-only token can only read.
+- No token can reach user administration, system settings, SSH credentials or token management.
+- Revoke a token on the same page; an admin can revoke anyone's. Only local users (not LDAP users) can create tokens.
+
+**Metrics:** with `SEGMENTRA_METRICS_TOKEN` set, `GET /api/metrics` returns Prometheus counts (hosts, deployments and versions per status, drifted and out-of-date hosts) to a scraper that sends that value as a bearer token. Details in [security.md](security.md#api-tokens).
 
 ## Policy as code
 

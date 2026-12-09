@@ -2,6 +2,32 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Release with migrations 058–062 (audit round 9)
+
+**Migrations.** `058_host_drift_status` and `059_host_policy_staleness` add the tables behind scheduled drift detection and the out-of-date policy list, `060_api_tokens` adds API tokens, `061_host_ssh_listen_port` adds `hosts.ssh_listen_port`, and `062_policy_layers` adds `policy_sets.base_policy_set_id` and `deployments.base_policy_version_id`. All are additive; no existing row changes.
+
+**New, and on by default:**
+
+- **Out-of-date policies.** Every 10 minutes the API recompiles the version each host runs and lists hosts whose rules would now differ on the Dashboard, with an audit entry and a `POLICY_OUT_OF_DATE` notification. Expect hosts to be listed right after this upgrade: the release changes the compiled rules of firewalld hosts (below), and inventory changes since each host's last deployment show up for the first time. Nothing is deployed automatically; use **Redeploy…** when it suits you, or set `SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES=0` to turn the check off.
+
+**New, and off until you use it:**
+
+- **Policy layering** (**Builds on** on a policy set). Choosing or changing a set's base makes that set's approved versions answer `409 version_changed_since_approval` until a version is approved again. Sets without a base are unaffected.
+- **Scheduled drift detection** (`SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES`).
+- **API tokens** (sidebar → API tokens). Tokens cannot reach `/api/admin`, SSH credentials, the password change or token management (`403 session_required`).
+- **Prometheus metrics** at `GET /api/metrics` (`SEGMENTRA_METRICS_TOKEN`).
+- **Email notification channels** (`SEGMENTRA_SMTP_URL`, `SEGMENTRA_SMTP_FROM`). Email channels created earlier failed on every send; they start delivering once SMTP is configured.
+- **SSH listen port** on a host reached through a port forward (admin only). Without it the management SSH rule opens the SSH port Segmentra connects to, as before.
+- **`SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY=true`** reserves the expiry action **Remove** for admins.
+
+**Compiled rules change on firewalld hosts** (they are listed as out of date until the next deployment): the input path now accepts MLD (link-local ICMPv6 to multicast groups), as the other backends already did. Rules of iptables, nftables and UFW hosts are unchanged unless an SSH listen port is set.
+
+**Behaviour changes to expect:**
+
+- The `COMPLIANCE_DRIFT` notification event is now sent (by scheduled drift detection); channels subscribed to it start receiving it once the schedule is on.
+- firewalld older than 0.9.5 refuses a policy with an outbound DENY before anything changes, instead of applying rules that would cut established connections.
+- A policy set that others build on cannot be deleted (`409 policy_set_in_use_as_base`).
+
 ## Release with migrations 051–053 (audit round 7)
 
 **Migrations.** `051_scope_membership_times` records when a host joined a tag, a VLAN or a policy set's host list, and when a policy set's scope changed; all existing memberships count as old (`-infinity`), so nothing that deploys today starts needing an approval because of the upgrade. It also adds `deployment_hosts.may_be_applied`, filled from the messages of hosts whose outcome was unknown. `052_unique_mgmt_ip` and `053_unique_mgmt_ip_port` make the SSH target unique: one host row per management address **and SSH port** (053 replaces 052's address-only index, so several machines behind one NAT gateway or bastion can be managed through different SSH ports). If several hosts share an address and port, the migration prints a `WARNING` listing them and skips the index (give each machine one host row, then run the migrations again); the API refuses new duplicates either way (`409 mgmt_ip_taken`).
