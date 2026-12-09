@@ -2,6 +2,12 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Project Templates: "Keep the servers up to date"
+
+- The Project Templates page has a new card that lists, for the selected projects, the servers a deployment would change: new servers without rules, servers whose address lists are out of date because another server joined or left, and servers still on an older approved version. **Deploy to these N servers** creates one deployment per policy for exactly those servers and starts it; a deployment that needs approval (new servers, high-risk policies) is only created.
+- Nothing is deployed automatically, and there is no new setting. `GET /api/project-blueprints/:id` now returns `rollout`, `rolloutReason` and `openDeployment` per host and `stalenessCheckedAt`. No migration.
+- "Out of date" comes from the existing out-of-date check (`SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES`, default 10). With the check turned off (0), use **Check again now** on the card.
+
 ## Templates menu: Project Templates and Rule Set Templates
 
 - The menu entry **Templates** is now a group with two entries: **Project Templates** (the screen first released as "Project Blueprints") and **Rule Set Templates** (the existing Templates screen). Both pages open with a short explanation and a five-step flow.
