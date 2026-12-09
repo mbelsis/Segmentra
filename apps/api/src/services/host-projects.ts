@@ -10,11 +10,22 @@
  * matches nothing there (it must never widen to "every host with the tag").
  */
 
+import { z } from 'zod';
+
 type Queryable = { query: (text: string, params?: any[]) => Promise<any> };
 
 export const DEFAULT_HOST_PROJECT_PATTERN = '^[^.]+\\.(.+)$';
 export const HOST_PROJECT_PATTERN_KEY = 'host_project_pattern';
 export const HOST_PROJECT_PATTERN_MAX = 200;
+/**
+ * hosts.project_override value for "not part of a project" (migration 067): the host has no project whatever its
+ * hostname looks like. Not a valid project name, so it cannot collide with one.
+ */
+export const NO_PROJECT = '-';
+const PROJECT_NAME_REGEX = /^[a-z0-9][a-z0-9._-]*$/;
+/** A project set by hand: a project name, or NO_PROJECT. null (where a caller allows it) = automatic. */
+export const projectOverrideSchema = z.string().trim().toLowerCase().min(1).max(253)
+  .refine((v) => v === NO_PROJECT || PROJECT_NAME_REGEX.test(v), { message: 'Project: letters, digits, dots, hyphens and underscores, or "-" for not part of a project' });
 
 /** SQL expression for the project of the hosts row aliased `alias`. */
 export function hostProjectSql(alias: string): string {
@@ -104,7 +115,7 @@ export async function hostProjectPatternProblem(db: Queryable, pattern: string):
 export async function previewHostProjects(db: Queryable, pattern: string, limit = 200): Promise<Array<{ hostname: string; project: string | null; overridden: boolean }>> {
   const { rows } = await db.query(
     `SELECT h.hostname,
-            COALESCE(NULLIF(h.project_override, ''), NULLIF(substring(lower(h.hostname) from $1), '')) AS grp,
+            CASE WHEN h.project_override = '-' THEN NULL ELSE COALESCE(NULLIF(h.project_override, ''), NULLIF(substring(lower(h.hostname) from $1), '')) END AS grp,
             (h.project_override IS NOT NULL) AS overridden
        FROM hosts h ORDER BY h.hostname LIMIT $2`,
     [pattern, limit]

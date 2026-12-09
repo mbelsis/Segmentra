@@ -148,7 +148,7 @@ function logPageQuery(page: { flowOffset?: number; flowLimit?: number; entryOffs
 
 type HostListParams = { hostname?: string; ip?: string; tag?: string; vlan?: string; project?: string; noproject?: boolean; enabled?: boolean; page?: number; limit?: number };
 
-export type ProjectHost = { id: string; hostname: string; mgmtIp: string; enabled: boolean; firewallBackend: string; setByHand: boolean; tags: string[]; currentPolicy: { policySetId: string; name: string; version: number; baseName: string | null } | null };
+export type ProjectHost = { id: string; hostname: string; mgmtIp: string; enabled: boolean; firewallBackend: string; setByHand: boolean; excluded: boolean; tags: string[]; currentPolicy: { policySetId: string; name: string; version: number; baseName: string | null } | null };
 export type BlueprintLine = { fromType: 'NAME' | 'CIDR'; fromValue: string; toType: 'NAME' | 'CIDR'; toValue: string; protocol: 'tcp' | 'udp' | 'icmp' | 'any'; ports: string | null; comment: string | null };
 type BlueprintVersion = { id: string; number: number; status: string; submittedAt: string | null; rules: number };
 export type BlueprintOverview = {

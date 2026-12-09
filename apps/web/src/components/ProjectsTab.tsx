@@ -61,7 +61,7 @@ export function ProjectsTab({ onShowHosts }: { onShowHosts: (project: string | n
             </td>
             <td>{h.firewallBackend}</td>
             <td>{h.enabled ? 'Enabled' : <span style={{ color: '#a33' }} title="A disabled host is not counted in any rule">Disabled (not counted in rules)</span>}</td>
-            <td>{h.setByHand ? 'set by hand' : 'hostname'}</td>
+            <td>{h.excluded ? 'set by hand: not part of a project' : h.setByHand ? 'set by hand' : 'hostname'}</td>
           </tr>
         ))}
       </tbody>

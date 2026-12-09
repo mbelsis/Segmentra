@@ -221,3 +221,25 @@ test('renamed keys: old backup and policy files keep their meaning, and the appr
   assert.match(fs.readFileSync(new URL('lib/policy-editors.js', DIST), 'utf8'), /source_same_project === true \? \['same_group'\]/);
   assert.ok(projects.sourceSetName({ source_type: 'TAG', source_value: TAG, source_same_project: true }).endsWith('_grp'));
 });
+
+test('"not part of a project": a value no project name can have, honoured by the one SQL function, carried by discovery', () => {
+  assert.equal(projects.NO_PROJECT, '-');
+  const ok = (v) => projects.projectOverrideSchema.safeParse(v);
+  assert.equal(ok('-').data, '-');
+  assert.equal(ok(' Shared-Services ').data, 'shared-services');
+  for (const bad of ['--', '-a', '', ' ', 'a b', '.x', '_x']) assert.equal(ok(bad).success, false, JSON.stringify(bad));
+
+  const sql = fs.readFileSync(new URL('../packages/db/migrations/067_no_project.sql', import.meta.url), 'utf8');
+  assert.match(sql, /CREATE OR REPLACE FUNCTION segmentra_host_project\(p_hostname text, p_override text\)/);
+  assert.match(sql, /CASE WHEN btrim\(COALESCE\(p_override, ''\)\) = '-' THEN NULL ELSE COALESCE\(/, 'no project wins over the hostname');
+  assert.match(sql, /ALTER TABLE discovery_profiles ADD COLUMN IF NOT EXISTS host_project text/);
+  // the admin preview applies a candidate pattern itself, so it needs the same case
+  assert.match(fs.readFileSync(new URL('services/host-projects.js', DIST), 'utf8'), /CASE WHEN h\.project_override = '-' THEN NULL ELSE COALESCE/);
+
+  const routes = fs.readFileSync(new URL('routes/inventory/discovery.js', DIST), 'utf8');
+  assert.match(routes, /hostProject: projectOverrideSchema\.nullable\(\)\.default\(null\)/);
+  assert.match(routes, /discoveryRouter\.post\('\/profiles', requireRole\('admin'\)/, 'choosing the project of imported hosts is an admin matter, like on a host');
+  const svc = fs.readFileSync(new URL('services/discovery.js', DIST), 'utf8');
+  assert.match(svc, /INSERT INTO hosts \(hostname, mgmt_ip, ssh_port, os_family, firewall_backend, enabled, project_override\)\s+VALUES \(\$1, \$2, \$3, \$4, \$5, false, \$6\)/);
+  assert.match(svc, /hostProject: profile\.host_project \?\? null/);
+});

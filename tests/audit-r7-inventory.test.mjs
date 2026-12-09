@@ -407,7 +407,8 @@ test('6: backup import records the importer as editor of PENDING_APPROVAL versio
 
 test('7: discovered hosts are added disabled, with a note, and are not tag-evaluated', async () => {
   const src = readFileSync(new URL('services/discovery.js', DIST), 'utf8');
-  assert.match(src, /VALUES \(\$1, \$2, \$3, \$4, \$5, false\) RETURNING id/);
+  // enabled is the literal false; $6 is the profile's project choice (migration 067)
+  assert.match(src, /VALUES \(\$1, \$2, \$3, \$4, \$5, false, \$6\) RETURNING id/);
   assert.doesNotMatch(src, /evaluateHostAgainstRules/);
   assert.match(DISCOVERED_HOST_DISABLED_NOTE, /added disabled/);
   // Disabled hosts are not part of any evaluation (dry run included).

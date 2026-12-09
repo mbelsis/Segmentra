@@ -437,7 +437,7 @@ async function executeRun(runId: string, profileId: string, trigger: 'manual' | 
         }
         counts.loginOk++;
         try {
-          return await importHost({ ip, port: t.sshPort, facts: r.facts, credRow, tagId: await getTagId(), profileName: profile.name });
+          return await importHost({ ip, port: t.sshPort, facts: r.facts, credRow, tagId: await getTagId(), profileName: profile.name, hostProject: profile.host_project ?? null });
         } catch (e: any) {
           return { ip, port: t.sshPort, status: 'error', credentialName: credRow.name, reason: `import failed: ${e?.message ?? e}` };
         }
@@ -545,6 +545,8 @@ async function importHost(params: {
   credRow: any;
   tagId: string;
   profileName: string;
+  /** discovery_profiles.host_project: null = automatic, "-" = not part of a project, or a project name */
+  hostProject: string | null;
 }): Promise<DiscoveryAddressResult> {
   const { ip, port, facts, credRow } = params;
   const warnings: string[] = [];
@@ -582,9 +584,9 @@ async function importHost(params: {
     // deployments and tag rules (which may assign tags SSH credentials are scoped to). An operator reviews the host in
     // the inventory and enables it; tag rules evaluate it from then on.
     const inserted = await insertWithFreeHostname(client, base, ip, (name) => client.query(
-      `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, os_family, firewall_backend, enabled)
-       VALUES ($1, $2, $3, $4, $5, false) RETURNING id`,
-      [name, ip, port, facts.osId, backend]
+      `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, os_family, firewall_backend, enabled, project_override)
+       VALUES ($1, $2, $3, $4, $5, false, $6) RETURNING id`,
+      [name, ip, port, facts.osId, backend, params.hostProject]
     ));
     hostname = inserted.hostname;
     hostId = inserted.id;

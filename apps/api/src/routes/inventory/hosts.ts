@@ -20,7 +20,7 @@ import { SecretDecryptError } from '../../services/crypto.js';
 import { acquireRuleGuardLock, createSharedRuleMatcher, evaluateHostAgainstRules, ruleTagScopeGuard, TAG_RULE_EVALUATION_INCOMPLETE } from '../../services/tag-rule-engine.js';
 import { triggerTemplateAutoApply } from '../../services/template-engine.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
-import { getHostProjectPattern } from '../../services/host-projects.js';
+import { getHostProjectPattern, NO_PROJECT, projectOverrideSchema } from '../../services/host-projects.js';
 
 /** Re-run tag rules for a host after attributes changed; never fails the request. */
 function reevaluateHostTags(hostId: string) {
@@ -346,9 +346,8 @@ const createHostSchema = z.object({
    */
   sshListenPort: z.number().int().min(1).max(65535).nullable().optional(),
   // Project set by hand; null/absent = derived from the hostname (services/host-projects.ts). Admin only.
-  projectOverride: z.string().trim().toLowerCase().min(1).max(253)
-    .regex(/^[a-z0-9][a-z0-9._-]*$/, 'Project: letters, digits, dots, hyphens and underscores')
-    .nullable().optional(),
+  // "-" (NO_PROJECT) = not part of a project, whatever the hostname looks like.
+  projectOverride: projectOverrideSchema.nullable().optional(),
   environment: z.string().optional(),
   osFamily: z.string().optional(),
   firewallBackend: z.enum(['nftables', 'iptables', 'firewalld', 'ufw', 'auto']).optional(),
@@ -538,7 +537,7 @@ hostsRouter.get('/projects/overview', requireRole('viewer', 'operator', 'approve
   const noProject: any[] = [];
   for (const r of rows) {
     const host = { id: r.id, hostname: r.hostname, mgmtIp: r.mgmt_ip, enabled: r.enabled, firewallBackend: r.firewall_backend,
-      setByHand: r.project_override != null, tags: r.tags as string[],
+      setByHand: r.project_override != null, excluded: r.project_override === NO_PROJECT, tags: r.tags as string[],
       // null: Segmentra has no rules on this host (nothing deployed, or removed on expiry)
       currentPolicy: current.has(r.id)
         ? { policySetId: current.get(r.id).policy_set_id, name: current.get(r.id).policy_set_name, version: current.get(r.id).version_number, baseName: current.get(r.id).base_name ?? null }

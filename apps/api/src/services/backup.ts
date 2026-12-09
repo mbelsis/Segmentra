@@ -39,7 +39,7 @@ import {
   validateRuleSemantics,
 } from '../lib/rule-validation.js';
 import { isPolicyVersionHighRisk } from './high-risk.js';
-import { DEFAULT_HOST_PROJECT_PATTERN, HOST_PROJECT_PATTERN_KEY, HOST_PROJECT_PATTERN_MAX, getHostProjectPattern, hostProjectPatternProblem } from './host-projects.js';
+import { DEFAULT_HOST_PROJECT_PATTERN, HOST_PROJECT_PATTERN_KEY, HOST_PROJECT_PATTERN_MAX, getHostProjectPattern, hostProjectPatternProblem, projectOverrideSchema } from './host-projects.js';
 import { IOT_ADDRESS_TOO_BROAD_MESSAGE, isAllAddressesCidr, isIotAddressTooBroad, isUsableHostAddress, isValidCidr, normalizeIotAddress, parseCidr } from './ip-utils.js';
 import { TAG_RULE_FIELDS, TAG_RULE_OPERATORS, validateCriteria, type TagRuleCriteria } from './tag-rule-engine.js';
 
@@ -144,7 +144,8 @@ const hostSchema = z.object({
     .optional(),
   dockerPublishedPorts: z.boolean().default(false),
   // Project set by hand (null = derived from the hostname)
-  projectOverride: z.string().trim().toLowerCase().min(1).max(253).regex(/^[a-z0-9][a-z0-9._-]*$/, 'Project: letters, digits, dots, hyphens and underscores').nullable().optional(),
+  // "-" = not part of a project
+  projectOverride: projectOverrideSchema.nullable().optional(),
   tags: z.array(z.string()).default([]),
   interfaces: z
     .array(
