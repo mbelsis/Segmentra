@@ -5,10 +5,11 @@ import { parseRuleAddresses } from '@segmentra/compiler';
 
 import { pool } from '../db/pool.js';
 import { createDestinationResolver, getProtectedDestinations } from './forward-rules.js';
-import { cidrContains } from './ip-utils.js';
+import { cidrContains, hostIpOnly } from './ip-utils.js';
 import type { CommunicationFlow } from './log-parser.js';
 import { managementSshSources } from './safety-check.js';
 import { createSourceResolver } from './source-resolver.js';
+import { isSameGroupRule, sameGroupTagAddresses } from './host-groups.js';
 
 // Helper: check if an IP matches a CIDR (IPv4 or IPv6; a bare IP is a /32 or /128)
 function ipMatchesCidr(ip: string, cidr: string): boolean {
@@ -87,6 +88,8 @@ export function testedRulesHash(version: any, rules: any[]): string {
       Number(r.order_index), norm(r.direction), norm(r.action), norm(r.protocol), norm(r.ports), norm(r.source_type), norm(r.source_value),
       norm(r.destination_type), norm(r.destination_value), !!r.use_policy_interface_scope, norm(r.interface_scope_type),
       norm(r.interface_scope_roles), norm(r.interface_scope_names),
+      // Added only when set, so hashes of tests started before migration 063 stay valid.
+      ...(r.source_same_group === true ? ['same_group'] : []),
     ]),
   };
   return createHash('sha256').update(JSON.stringify(doc)).digest('hex');
@@ -102,13 +105,17 @@ const notAnalyzable = (status: string) =>
  * source resolver (HOST = the host's mgmt_ip, TAG/VLAN = mgmt_ip of the enabled member hosts — never
  * the VLAN subnet, which the compiler does not use).
  */
-async function resolveSourceValue(rule: any, resolve: ReturnType<typeof createSourceResolver>): Promise<string[] | null> {
+async function resolveSourceValue(rule: any, resolve: ReturnType<typeof createSourceResolver>, hostId: string): Promise<string[] | null> {
   if (rule.source_type === 'CIDR') {
     try {
       return parseRuleAddresses(String(rule.source_value ?? ''));
     } catch {
       return [];
     }
+  }
+  // "Same project group only": the tagged hosts in the tested host's own group, as the compiler resolved them.
+  if (isSameGroupRule(rule)) {
+    return (await sameGroupTagAddresses(pool, String(rule.source_value ?? ''), hostId)).map((a) => hostIpOnly(a)).filter((a): a is string => !!a);
   }
   return resolve(String(rule.source_type), String(rule.source_value ?? ''));
 }
@@ -241,7 +248,7 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
   const ruleDestIps = new Map<string, string[] | null>();
   const ruleIfNames = new Map<string, string[] | null>();
   for (const rule of rules) {
-    ruleSourceIps.set(rule.id, await resolveSourceValue(rule, resolve));
+    ruleSourceIps.set(rule.id, await resolveSourceValue(rule, resolve, String(session.host_id)));
     if (rule.direction === 'FORWARD') ruleDestIps.set(rule.id, await resolveDestinationValue(rule, resolveDest));
     ruleIfNames.set(rule.id, rule.direction === 'FORWARD' ? null : ruleInterfaceNames(rule, policyScope, interfaces));
   }

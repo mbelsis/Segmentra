@@ -173,6 +173,7 @@ const templateRuleSchema = z.object({
   ports: portsSchema.or(z.literal('')).optional().nullable(),
   sourceType: sourceTypeSchema.default('CIDR'),
   sourceValue: z.string().trim().min(1).default('0.0.0.0/0'),
+  sourceSameGroup: z.boolean().default(false),
   destinationType: destinationTypeSchema.optional().nullable(),
   destinationValue: z.string().trim().min(1).optional().nullable(),
   logMode: z.enum(['NONE', 'LOG', 'LOG_RATE_LIMITED']).default('NONE'),
@@ -192,6 +193,7 @@ const templateRuleUpdateSchema = z.object({
   ports: portsSchema.or(z.literal('')).nullable(),
   sourceType: sourceTypeSchema,
   sourceValue: z.string().trim().min(1),
+  sourceSameGroup: z.boolean(),
   destinationType: destinationTypeSchema.nullable(),
   destinationValue: z.string().trim().min(1).nullable(),
   logMode: z.enum(['NONE', 'LOG', 'LOG_RATE_LIMITED']),
@@ -210,6 +212,7 @@ const TEMPLATE_RULE_COLUMNS: Record<string, { column: string; nullable: boolean 
   ports: { column: 'ports', nullable: true },
   sourceType: { column: 'source_type', nullable: false },
   sourceValue: { column: 'source_value', nullable: false },
+  sourceSameGroup: { column: 'source_same_group', nullable: false },
   destinationType: { column: 'destination_type', nullable: true },
   destinationValue: { column: 'destination_value', nullable: true },
   logMode: { column: 'log_mode', nullable: false },
@@ -289,6 +292,7 @@ export function validateStoredTemplateRules(rules: any[]): string[] {
       ports: r.ports,
       sourceType: r.source_type,
       sourceValue: r.source_value,
+      sourceSameGroup: r.source_same_group === true,
       direction: r.direction ?? 'IN',
       destinationType: r.destination_type ?? null,
       destinationValue: r.destination_value ?? null
@@ -316,6 +320,7 @@ templatesRouter.post('/:id/rules', requireRole('operator', 'admin'), async (req,
     ports: b.ports ?? null,
     sourceType: b.sourceType,
     sourceValue: b.sourceValue,
+    sourceSameGroup: b.sourceSameGroup,
     direction: b.direction,
     destinationType: b.destinationType ?? null,
     destinationValue: b.destinationValue ?? null
@@ -328,13 +333,14 @@ templatesRouter.post('/:id/rules', requireRole('operator', 'admin'), async (req,
       `INSERT INTO policy_template_rules
         (policy_template_id, order_index, direction, action, protocol, ports, source_type, source_value,
          log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-         destination_type, destination_value)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
+         destination_type, destination_value, source_same_group)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING *`,
       [req.params.id, b.orderIndex, b.direction, b.action, b.protocol, b.ports || null,
        b.sourceType, normalizeReferenceValue(b.sourceType, b.sourceValue), b.logMode, b.comment ?? null,
        b.usePolicyInterfaceScope, b.interfaceScopeType ?? null,
        b.interfaceScopeRoles ?? null, b.interfaceScopeNames ?? null,
-       isForward ? b.destinationType : null, isForward ? normalizeReferenceValue(b.destinationType, b.destinationValue) : null]
+       isForward ? b.destinationType : null, isForward ? normalizeReferenceValue(b.destinationType, b.destinationValue) : null,
+       b.sourceSameGroup]
     );
     await auditRequest(req, {
       action: 'TEMPLATE_RULE_CREATE', entityType: 'policy_template', entityId: req.params.id,
@@ -375,6 +381,7 @@ templatesRouter.put('/rules/:ruleId', requireRole('operator', 'admin'), async (r
       ports: (presentKeys.includes('ports') ? b.ports : cur.ports) as string | null,
       sourceType: (presentKeys.includes('sourceType') ? b.sourceType : cur.source_type) as string,
       sourceValue: (presentKeys.includes('sourceValue') ? b.sourceValue : cur.source_value) as string,
+      sourceSameGroup: (presentKeys.includes('sourceSameGroup') ? b.sourceSameGroup : cur.source_same_group) as boolean,
       direction: (presentKeys.includes('direction') ? b.direction : cur.direction ?? 'IN') as string,
       destinationType: (presentKeys.includes('destinationType') ? b.destinationType : cur.destination_type) as string | null,
       destinationValue: (presentKeys.includes('destinationValue') ? b.destinationValue : cur.destination_value) as string | null

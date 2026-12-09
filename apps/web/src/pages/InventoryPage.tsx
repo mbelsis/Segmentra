@@ -36,6 +36,9 @@ export function InventoryPage() {
   const [mgmtIp, setMgmtIp] = useState('');
   const [hostSshPort, setHostSshPort] = useState<string>('22');
   const [hostSshListenPort, setHostSshListenPort] = useState<string>('');
+  // Project group set by hand (admin); empty = derived from the hostname. hostDerivedGroup: what the server computed.
+  const [hostGroupOverride, setHostGroupOverride] = useState<string>('');
+  const [hostDerivedGroup, setHostDerivedGroup] = useState<string>('');
   const [hostVlanId, setHostVlanId] = useState<string>('');
   const [hostTagIds, setHostTagIds] = useState<string[]>([]);
   const [hostFirewallBackend, setHostFirewallBackend] = useState<string>('auto');
@@ -407,6 +410,8 @@ export function InventoryPage() {
     setMgmtIp('');
     setHostSshPort('22');
     setHostSshListenPort('');
+    setHostGroupOverride('');
+    setHostDerivedGroup('');
     setHostVlanId('');
     setHostTagIds([]);
     setHostFirewallBackend('auto');
@@ -461,6 +466,8 @@ export function InventoryPage() {
         if (newIp !== (orig.mgmt_ip ?? '')) payload.mgmtIp = newIp === '' ? null : newIp;
         if (sshPortNum !== (orig.ssh_port ?? 22)) payload.sshPort = sshPortNum;
         if (isAdmin && listenPortNum !== (orig.ssh_listen_port ?? null)) payload.sshListenPort = listenPortNum;
+        const groupWanted = hostGroupOverride.trim().toLowerCase() || null;
+        if (isAdmin && groupWanted !== (orig.group_override ?? null)) payload.groupOverride = groupWanted;
         if ((hostVlanId || '') !== (orig.vlan_id ?? '')) payload.vlanId = hostVlanId ? hostVlanId : null;
         const newBackend = hostFirewallBackend || 'auto';
         if (newBackend !== (orig.firewall_backend ?? 'auto')) payload.firewallBackend = newBackend;
@@ -483,6 +490,7 @@ export function InventoryPage() {
           mgmtIp: mgmtIp.trim() || undefined,
           sshPort: sshPortNum,
           ...(isAdmin && listenPortNum !== null ? { sshListenPort: listenPortNum } : {}),
+          ...(isAdmin && hostGroupOverride.trim() ? { groupOverride: hostGroupOverride.trim().toLowerCase() } : {}),
           vlanId: hostVlanId || undefined,
           tagIds: hostTagIds,
           firewallBackend: hostFirewallBackend || 'auto',
@@ -507,6 +515,8 @@ export function InventoryPage() {
     setMgmtIp(host.mgmt_ip || '');
     setHostSshPort(String(host.ssh_port || 22));
     setHostSshListenPort(host.ssh_listen_port ? String(host.ssh_listen_port) : '');
+    setHostGroupOverride(host.group_override || '');
+    setHostDerivedGroup(host.group_override ? '' : (host.project_group || ''));
     setHostVlanId(host.vlan_id || '');
     setHostTagIds((host.tags || []).map((t: any) => t.id));
     setHostFirewallBackend(host.firewall_backend || 'auto');
@@ -872,6 +882,13 @@ export function InventoryPage() {
                   <small>Only for a host reached through a port forward (for example gateway:2222 to host:22): the port sshd listens on, which the management SSH rule must open.</small>
                 </div>
               )}
+              {isAdmin && (
+                <div className="form-group">
+                  <label>Project group (optional)</label>
+                  <input type="text" value={hostGroupOverride} onChange={(e) => setHostGroupOverride(e.target.value)} placeholder={hostDerivedGroup ? `from the hostname: ${hostDerivedGroup}` : 'from the hostname'} maxLength={253} />
+                  <small>Rules with "Same project group only" allow only hosts of the same group. Leave empty to take the group from the hostname (by default the part after the first dot); fill it in only for a host whose name does not follow the pattern.</small>
+                </div>
+              )}
               <div className="form-group">
                 <label>VLAN</label>
                 <select value={hostVlanId} onChange={(e) => setHostVlanId(e.target.value)}>
@@ -1204,7 +1221,10 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                         onChange={() => toggleHostSelection(h.id)}
                       />
                     </td>
-                    <td><strong>{h.hostname}</strong></td>
+                    <td>
+                      <strong>{h.hostname}</strong>
+                      {h.project_group && <div title={h.group_override ? 'Project group (set by hand)' : 'Project group (from the hostname)'} style={{ fontSize: '11px', color: '#78644e' }}>group: {h.project_group}</div>}
+                    </td>
                     <td>{h.mgmt_ip || '-'}</td>
                     <td><code>{h.ssh_port || 22}</code></td>
                     <td>

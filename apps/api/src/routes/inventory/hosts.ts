@@ -268,7 +268,7 @@ hostsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), asy
 
   // Get paginated hosts
   const sql = `
-    SELECT DISTINCT h.*, v.vlan_tag, v.name as vlan_name
+    SELECT DISTINCT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_group(h.hostname, h.group_override) AS project_group
     FROM hosts h
     LEFT JOIN vlans v ON v.id = h.vlan_id
     LEFT JOIN host_tags ht ON ht.host_id = h.id
@@ -335,6 +335,10 @@ const createHostSchema = z.object({
    * Admin only, like the SSH target itself.
    */
   sshListenPort: z.number().int().min(1).max(65535).nullable().optional(),
+  // Project group set by hand; null/absent = derived from the hostname (services/host-groups.ts). Admin only.
+  groupOverride: z.string().trim().toLowerCase().min(1).max(253)
+    .regex(/^[a-z0-9][a-z0-9._-]*$/, 'Project group: letters, digits, dots, hyphens and underscores')
+    .nullable().optional(),
   environment: z.string().optional(),
   osFamily: z.string().optional(),
   firewallBackend: z.enum(['nftables', 'iptables', 'firewalld', 'ufw', 'auto']).optional(),
@@ -375,6 +379,7 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   if (credProblem) return res.status(credProblem.status).json(credProblem.body);
   if (createSshTargetForbidden(req, b)) return res.status(403).json(SSH_TARGET_FORBIDDEN);
   if (!isAdmin(req) && b.sshListenPort != null) return res.status(403).json({ error: 'forbidden', message: 'Only an admin can set the SSH listen port of a host' });
+  if (!isAdmin(req) && b.groupOverride != null) return res.status(403).json({ error: 'forbidden', message: 'Only an admin can set the project group of a host by hand' });
 
   const swarmCols = swarmColumns(b);
   // Swarm membership opens the Swarm ports to the node's address on every other node: admin-only like mgmtIp.
@@ -433,6 +438,10 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
       await client.query(`UPDATE hosts SET ssh_listen_port = $2 WHERE id = $1`, [host.id, b.sshListenPort]);
       host.ssh_listen_port = b.sshListenPort;
     }
+    if (b.groupOverride != null) {
+      await client.query(`UPDATE hosts SET group_override = $2 WHERE id = $1`, [host.id, b.groupOverride]);
+      host.group_override = b.groupOverride;
+    }
 
     // Add tags
     if (b.tagIds && b.tagIds.length > 0) {
@@ -463,7 +472,7 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
 
     // Fetch host with tags and VLAN
     hostRow = (await client.query(
-      `SELECT h.*, v.vlan_tag, v.name as vlan_name
+      `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_group(h.hostname, h.group_override) AS project_group
        FROM hosts h
        LEFT JOIN vlans v ON v.id = h.vlan_id
        WHERE h.id = $1`,
@@ -509,7 +518,7 @@ hostsRouter.get('/swarms/overview', requireRole('viewer', 'operator', 'approver'
 
 hostsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT h.*, v.vlan_tag, v.name as vlan_name
+    `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_group(h.hostname, h.group_override) AS project_group
      FROM hosts h
      LEFT JOIN vlans v ON v.id = h.vlan_id
      WHERE h.id=$1`,
@@ -539,7 +548,7 @@ const updateHostSchema = updateSchema(createHostSchema).extend({
 
 /** Host columns whose old and new values are recorded in HOST_UPDATE (they change what the compiler emits). */
 const AUDITED_HOST_COLUMNS = [
-  'hostname', 'mgmt_ip', 'ssh_port', 'ssh_listen_port', 'vlan_id', 'enabled', 'firewall_backend', 'docker_published_ports',
+  'hostname', 'mgmt_ip', 'ssh_port', 'ssh_listen_port', 'group_override', 'vlan_id', 'enabled', 'firewall_backend', 'docker_published_ports',
   'swarm_cluster', 'swarm_role', 'swarm_addr', 'swarm_encrypted_overlay', 'ssh_credential_id', 'environment', 'os_family'
 ] as const;
 
@@ -639,7 +648,7 @@ async function updateHost(req: any, res: any) {
     // Current row (locked) for the admin-only checks below and the old/new values in the audit event.
     // A missing row is answered by the UPDATE (404).
     const before = (await client.query(
-      `SELECT id, hostname, host(mgmt_ip) AS mgmt_ip, ssh_port, ssh_listen_port, vlan_id, enabled, firewall_backend, docker_published_ports,
+      `SELECT id, hostname, host(mgmt_ip) AS mgmt_ip, ssh_port, ssh_listen_port, group_override, vlan_id, enabled, firewall_backend, docker_published_ports,
               swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, ssh_credential_id, environment, os_family
          FROM hosts WHERE id = $1 FOR UPDATE`,
       [req.params.id]
@@ -752,6 +761,19 @@ async function updateHost(req: any, res: any) {
         rows[0].ssh_listen_port = wanted;
       }
     }
+    // groupOverride: present (text or null) = set/clear. It decides which hosts "same project group only" rules
+    // resolve to, so a change is admin only; operators may send the unchanged value.
+    if (Object.prototype.hasOwnProperty.call(req.body ?? {}, 'groupOverride')) {
+      const wanted = b.groupOverride ?? null;
+      if (wanted !== (before?.group_override ?? null)) {
+        if (!isAdmin(req)) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({ error: 'forbidden', message: 'Only an admin can change the project group of a host by hand' });
+        }
+        await client.query(`UPDATE hosts SET group_override = $2 WHERE id = $1`, [req.params.id, wanted]);
+        rows[0].group_override = wanted;
+      }
+    }
 
     // Update tags if provided. tagIds is the desired set of MANUAL tags: rule-assigned tags
     // (source='rule') are managed by tag rules and are left untouched, including their source.
@@ -787,7 +809,7 @@ async function updateHost(req: any, res: any) {
 
     // Fetch updated host with tags and VLAN
     hostRow = (await client.query(
-      `SELECT h.*, v.vlan_tag, v.name as vlan_name
+      `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_group(h.hostname, h.group_override) AS project_group
        FROM hosts h
        LEFT JOIN vlans v ON v.id = h.vlan_id
        WHERE h.id = $1`,

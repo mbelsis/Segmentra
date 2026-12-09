@@ -7,6 +7,7 @@ import { addDestinationSets, compilerDestination, getProtectedDestinations } fro
 import { getManagementVlanCidrs } from './management-vlan.js';
 import { sendNotification } from './notifications.js';
 import { getDockerCompileInput } from './swarm.js';
+import { isSameGroupRule, sameGroupSets, sourceSetName } from './host-groups.js';
 
 /**
  * Out-of-date policies. Tags, VLANs, hosts and IoT assets in rules are resolved to addresses when a deployment is
@@ -76,8 +77,8 @@ async function versionInput(versionId: string) {
   const rRes = { rows: await layeredRuleRows(pool, versionId, await currentBaseVersionIdOrNull(pool, versionId)) };
   const sets: Record<string, string[]> = {};
   for (const rule of rRes.rows as any[]) {
-    if (rule.source_type === 'CIDR') continue;
-    const setName = `src_${rule.source_type.toLowerCase()}_${String(rule.source_value).replace(/-/g, '')}`;
+    if (rule.source_type === 'CIDR' || isSameGroupRule(rule)) continue;
+    const setName = sourceSetName(rule);
     if (sets[setName]) continue;
     let ips: string[] = [];
     if (rule.source_type === 'HOST') {
@@ -117,12 +118,12 @@ async function versionInput(versionId: string) {
     interfaceScope: scope(r.interface_scope_type, r.interface_scope_roles, r.interface_scope_names),
     remote: r.source_type === 'CIDR'
       ? ({ kind: 'CIDR' as const })
-      : ({ kind: 'SET' as const, setName: `src_${r.source_type.toLowerCase()}_${String(r.source_value).replace(/-/g, '')}` }),
+      : ({ kind: 'SET' as const, setName: sourceSetName(r) }),
     ...compilerDestination(r),
   }));
   const policyInterfaceScope = scope(v.interface_scope_type, v.interface_scope_roles, v.interface_scope_names)
     ?? { type: 'INTERFACE_ROLE' as const, roles: (v.interface_scope_roles ?? []) as string[] };
-  return { policyInterfaceScope, rules, sets };
+  return { policyInterfaceScope, rules, sets, ruleRows: rRes.rows as any[] };
 }
 
 /** What a comparison of the recorded and the recompiled hash means (exported for tests). */
@@ -197,7 +198,7 @@ export async function computeStaleness(): Promise<HostStaleness[]> {
             },
             policyInterfaceScope: input.policyInterfaceScope,
             rules: input.rules,
-            sets: input.sets,
+            sets: { ...input.sets, ...(await sameGroupSets(pool, input.ruleRows, r.host_id)) },
             baseline: { mgmtSshCidrs },
             protectedDestinations: await getProtectedDestinations(r.host_id),
             ...(await getDockerCompileInput(r.host_id)),

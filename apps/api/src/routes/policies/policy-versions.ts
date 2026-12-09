@@ -538,7 +538,7 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
     const sourceRulesRes = await client.query(
       `SELECT order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment,
               use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-              destination_type, destination_value
+              destination_type, destination_value, source_same_group
        FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
       [req.params.versionId]
     );
@@ -548,8 +548,8 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
         `INSERT INTO policy_rules
           (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment,
            use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-           destination_type, destination_value)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+           destination_type, destination_value, source_same_group)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
         [
           newVersion.id,
           rule.order_index,
@@ -566,7 +566,8 @@ policyVersionsRouter.post('/policy-versions/:versionId/clone', requireRole('oper
           rule.interface_scope_roles,
           rule.interface_scope_names,
           rule.destination_type,
-          normalizeReferenceValue(rule.destination_type, rule.destination_value)
+          normalizeReferenceValue(rule.destination_type, rule.destination_value),
+          rule.source_type === 'TAG' && rule.source_same_group === true
         ]
       );
     }
@@ -603,12 +604,12 @@ policyVersionsRouter.get('/policy-versions/:versionId/diff', requireRole('viewer
 
   const [aRules, bRules] = await Promise.all([
     pool.query(
-      `SELECT order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value, log_mode, comment
+      `SELECT order_index, direction, action, protocol, ports, source_type, source_value, source_same_group, destination_type, destination_value, log_mode, comment
        FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
       [from]
     ),
     pool.query(
-      `SELECT order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value, log_mode, comment
+      `SELECT order_index, direction, action, protocol, ports, source_type, source_value, source_same_group, destination_type, destination_value, log_mode, comment
        FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
       [req.params.versionId]
     )

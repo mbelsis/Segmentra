@@ -11,6 +11,7 @@ import { analyzePolicyTest, testedRulesHash } from '../services/policy-test-anal
 import { compileHostPolicy, type RuleDirection } from '@segmentra/compiler';
 import { addDestinationSets, compilerDestination, getProtectedDestinations } from '../services/forward-rules.js';
 import { getDockerCompileInput } from '../services/swarm.js';
+import { isSameGroupRule, sameGroupSets, sourceSetName } from '../services/host-groups.js';
 import { acquireHostLock, activeFirewallSession } from '../services/host-lock.js';
 import { startAuditSession, deployLogOnlyPolicy, noLogSourceMessage, restoreAuditSession, type AuditLogSource } from '@segmentra/executor';
 import { pagedSessionLog, sessionLogPage, sessionLogPageSql, sessionLogSummarySql } from '../services/log-parser.js';
@@ -266,8 +267,8 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
     const sets: Record<string, string[]> = {};
     async function resolveRemote(ruleRow: any): Promise<{ kind: 'CIDR' } | { kind: 'SET'; setName: string }> {
       if (ruleRow.source_type === 'CIDR') return { kind: 'CIDR' };
-      const setName = `src_${ruleRow.source_type.toLowerCase()}_${String(ruleRow.source_value).replace(/-/g, '')}`;
-      if (sets[setName]) return { kind: 'SET', setName };
+      const setName = sourceSetName(ruleRow);
+      if (sets[setName] || isSameGroupRule(ruleRow)) return { kind: 'SET', setName };
       let ips: string[] = [];
       if (ruleRow.source_type === 'HOST') {
         const h = await pool.query(`SELECT mgmt_ip FROM hosts WHERE id=$1`, [ruleRow.source_value]);
@@ -328,6 +329,8 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
       })
     );
     await addDestinationSets(layeredRules, sets);
+    // "Same project group only" sources, for this host (an empty one gets the same placeholder as above).
+    for (const [name, ips] of Object.entries(await sameGroupSets(pool, layeredRules, host.id))) sets[name] = ips.length ? ips : ['0.0.0.0/32'];
     const protectedDestinations = await getProtectedDestinations(host.id);
 
     let compiled;

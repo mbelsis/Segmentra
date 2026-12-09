@@ -328,6 +328,45 @@ From then on a deployment of the second set puts both on the hosts as one rulese
 - **One version per deployment.** The baseline version is fixed when the deployment is created and shown on its page; retries and resumes use the same one. An expiry REVERT puts back the previous deployment's rules with the baseline version it had.
 - **Limits.** One level only (a baseline cannot build on another set). The link is not part of policy-as-code documents or the configuration backup yet: set it again after an import. Kubernetes manifests, the IoT coverage view, the excessive-rules audit and recommendation de-duplication look at each set's own rules only.
 
+### Project groups: one policy for many projects with the same layout
+
+Use this when you run several copies of one layout (one per customer, country or project) whose servers have look-alike names but different addresses: `worker-1.customer.country.project1`, `worker-2.customer.country.project1`, `pgsql01.customer.country.project1`, `barman.customer.country.project1`, and the same again for `customer.country2.project1` and `customer.country.project2`. The communication inside each copy is always the same, and copies must not reach each other.
+
+A rule that allows "from tag `worker`" normally means every host with that tag, in every project. With **Same project group only** ticked on the rule's tag source, each host gets only the workers of **its own project**. So the policy is written and approved once and serves every project.
+
+**How a host gets its group.** By default it is everything after the first dot of the hostname: `worker-1.customer.country.project1` and `pgsql01.customer.country.project1` are both in group `customer.country.project1`; `worker1.customer.country.project2` is in `customer.country.project2`. The Inventory shows each host's group under its name. An admin can change the pattern under **Admin → Project groups** (with a preview of the result for the current hostnames), and can set the group of a single host by hand in the host form when its name does not fit.
+
+**Setting it up**
+
+1. **Roles from names.** Create one tag per role (`worker`, `pgsql`, `barman`) and an auto-tagging rule for each (Inventory → Auto-Tagging), for example hostname matches `^worker-?[0-9]+\.` → `worker`, `^pgsql` → `pgsql`, `^barman\.` → `barman`.
+2. **One policy set per role**, scoped to the role tag. In each, add the rules with a tag source and tick **Same project group only**:
+
+   | Policy set (scope) | Rule |
+   |---|---|
+   | `workers` (tag `worker`) | ALLOW tcp/xxx from tag `worker`, same project group only |
+   | `postgres` (tag `pgsql`) | ALLOW tcp/5432 from tag `worker`, same project group only |
+   | `barman` (tag `barman`) | ALLOW tcp/xxx from tag `pgsql`, same project group only |
+
+3. Traffic from fixed places outside the project (monitoring, the SOC) goes in a baseline policy set that these sets **build on** (see Layering above), with ordinary CIDR sources.
+4. Submit, get each version approved, deploy.
+
+**Day to day**
+
+- **A new project:** add or discover its servers. They get their role tags and their group from their names. Create a deployment of the already approved versions for them; no new policy and no new rule approval. (A host that joined a tag after the version was approved needs the usual deployment approval.)
+- **A server added to an existing project:** the other servers of that project are listed under **Out-of-date policies** on the Dashboard, because their rules do not contain the new address yet. **Redeploy…** brings them up to date. Servers of other projects are not affected.
+- **Changing the template:** edit the rule in a new version, get it approved once, deploy it to all projects.
+
+**What to know**
+
+- The option exists on **tag** sources only, and compares the group of the tagged host with the group of the host the rule is deployed on.
+- A host **without a group** (its name does not match the pattern and no group was set by hand) gets no addresses for such a rule: the rule allows nothing there. It never falls back to "every host with the tag".
+- The group comes from the hostname, so **renaming a host moves it to another project's rules at the next deployment**. Nothing changes on a firewall by itself: the affected hosts are listed as out of date. The same holds when an admin changes the pattern or a host's group; both are in the Audit Log.
+- Ticking or clearing the option changes the rule, so it needs a new approved version like any other rule change.
+- Preview, safety check, policy tests, the connection simulation and Active Rules all resolve the source for the host in question. **Search by IP** lists such rules for an address without checking the group, and says so.
+- Kubernetes generation skips these rules with a warning (a namespace has no project group).
+
+---
+
 ## 6. Using Policy Templates
 
 Templates let you create reusable policy blueprints for common server roles.

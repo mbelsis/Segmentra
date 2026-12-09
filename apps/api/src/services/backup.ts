@@ -39,6 +39,7 @@ import {
   validateRuleSemantics,
 } from '../lib/rule-validation.js';
 import { isPolicyVersionHighRisk } from './high-risk.js';
+import { DEFAULT_HOST_GROUP_PATTERN, HOST_GROUP_PATTERN_KEY, HOST_GROUP_PATTERN_MAX, getHostGroupPattern, hostGroupPatternProblem } from './host-groups.js';
 import { IOT_ADDRESS_TOO_BROAD_MESSAGE, isAllAddressesCidr, isIotAddressTooBroad, isUsableHostAddress, isValidCidr, normalizeIotAddress, parseCidr } from './ip-utils.js';
 import { TAG_RULE_FIELDS, TAG_RULE_OPERATORS, validateCriteria, type TagRuleCriteria } from './tag-rule-engine.js';
 
@@ -67,6 +68,8 @@ const ruleSchema = z.object({
   protocol: z.string().min(1),
   ports: z.string().nullable().optional(),
   source: selectorSchema,
+  // TAG sources: only the tagged hosts in the project group of the host the rule is deployed on
+  sourceSameGroup: z.boolean().default(false),
   destination: selectorSchema.nullable().optional(),
   logMode: z.enum(['NONE', 'LOG', 'LOG_RATE_LIMITED']).default('NONE'),
   comment: z.string().nullable().optional(),
@@ -140,6 +143,8 @@ const hostSchema = z.object({
     .nullable()
     .optional(),
   dockerPublishedPorts: z.boolean().default(false),
+  // Project group set by hand (null = derived from the hostname)
+  groupOverride: z.string().trim().toLowerCase().min(1).max(253).regex(/^[a-z0-9][a-z0-9._-]*$/, 'Project group: letters, digits, dots, hyphens and underscores').nullable().optional(),
   tags: z.array(z.string()).default([]),
   interfaces: z
     .array(
@@ -197,7 +202,9 @@ export const backupDocumentSchema = z.object({
     settings: z
       .object({
         managementVlanTag: z.number().int().nullable().optional(),
-        deploymentExecutor: z.string().nullable().optional()
+        deploymentExecutor: z.string().nullable().optional(),
+        // Pattern that reads a host's project group from its hostname (services/host-groups.ts)
+        hostGroupPattern: z.string().min(1).max(HOST_GROUP_PATTERN_MAX).nullable().optional()
       })
       .default({}),
     vlans: z.array(z.object({ vlanTag: z.number().int(), name: z.string().min(1), description: z.string().nullable().optional(), subnet: z.string().nullable().optional() })).default([]),
@@ -254,6 +261,7 @@ function validateRule(r: z.infer<typeof ruleSchema>, base: string, out: BackupPr
     ports: r.ports ?? null,
     sourceType: src.type === 'IOT_ASSET' ? null : src.type,
     sourceValue: src.value,
+    sourceSameGroup: r.sourceSameGroup === true,
     direction: r.direction,
     destinationType: dst.type,
     destinationValue: dst.value,
@@ -455,6 +463,7 @@ function ruleOut(r: any, maps: Maps, warnings: string[], where: string) {
     protocol: r.protocol,
     ports: r.ports ?? null,
     source: selectorOut(r.source_type, r.source_value, maps, warnings, where),
+    ...(r.source_same_group === true ? { sourceSameGroup: true } : {}),
     destination: r.destination_type ? selectorOut(r.destination_type, r.destination_value, maps, warnings, where) : null,
     logMode: r.log_mode ?? 'NONE',
     comment: r.comment ?? null,
@@ -469,7 +478,7 @@ export async function buildBackup(exportedBy: string | null, db: Db = pool): Pro
   const warnings: string[] = [];
   const maps = await nameMaps(db);
 
-  const settingsRes = await db.query(`SELECT key, value FROM system_settings WHERE key IN ('management_vlan_id', 'deployment_executor')`);
+  const settingsRes = await db.query(`SELECT key, value FROM system_settings WHERE key IN ('management_vlan_id', 'deployment_executor', 'host_group_pattern')`);
   const settings: Record<string, string> = Object.fromEntries(settingsRes.rows.map((r: any) => [r.key, r.value]));
   const mgmtVlanTag = settings.management_vlan_id ? (maps.vlan.get(settings.management_vlan_id) ?? null) : null;
 
@@ -502,6 +511,7 @@ export async function buildBackup(exportedBy: string | null, db: Db = pool): Pro
       ? { cluster: h.swarm_cluster, role: h.swarm_role ?? null, addr: h.swarm_addr ?? null, encryptedOverlay: Boolean(h.swarm_encrypted_overlay) }
       : null,
     dockerPublishedPorts: Boolean(h.docker_published_ports),
+    ...(h.group_override ? { groupOverride: h.group_override } : {}),
     tags: hostTags.filter((x: any) => x.host_id === h.id).map((x: any) => x.name),
     interfaces: ifaces
       .filter((i: any) => i.host_id === h.id)
@@ -638,7 +648,7 @@ export async function buildBackup(exportedBy: string | null, db: Db = pool): Pro
       policyRules: policySets.reduce((n, s) => n + s.versions.reduce((m, v) => m + v.rules.length, 0), 0)
     },
     data: {
-      settings: { managementVlanTag: mgmtVlanTag, deploymentExecutor: settings.deployment_executor ?? null },
+      settings: { managementVlanTag: mgmtVlanTag, deploymentExecutor: settings.deployment_executor ?? null, hostGroupPattern: settings.host_group_pattern ?? null },
       vlans,
       tags,
       hosts,
@@ -808,8 +818,9 @@ async function insertRules(
     await db.query(
       `INSERT INTO ${table}
          (${fkColumn}, order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value,
-          log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+          log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
+          source_same_group)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
       [
         ownerId,
         r.orderIndex,
@@ -826,7 +837,8 @@ async function insertRules(
         r.usePolicyInterfaceScope,
         scope?.type ?? null,
         scope?.roles ?? null,
-        scope?.names ?? null
+        scope?.names ?? null,
+        src.type === 'TAG' && r.sourceSameGroup === true
       ]
     );
     inserted += 1;
@@ -935,8 +947,9 @@ export async function importBackup(
       }
       const { rows } = await client.query(
         `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, environment, os_family, firewall_backend, vlan_id, enabled,
-                            swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, docker_published_ports)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
+                            swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, docker_published_ports,
+                            group_override)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
         [
           h.hostname,
           h.mgmtIp ?? null,
@@ -950,7 +963,8 @@ export async function importBackup(
           h.swarm?.role ?? null,
           h.swarm?.addr ?? null,
           h.swarm?.encryptedOverlay ?? false,
-          h.dockerPublishedPorts
+          h.dockerPublishedPorts,
+          h.groupOverride ?? null
         ]
       );
       const hostId = rows[0].id;
@@ -1232,6 +1246,33 @@ export async function importBackup(
           [settings.deploymentExecutor]
         );
         count(counts, 'settings', 'created');
+      }
+    }
+
+    // Project group pattern: applied only while this installation still has the default one (an existing choice is
+    // left alone, like every other row). It decides which hosts "same project group only" rules resolve to.
+    if (settings.hostGroupPattern) {
+      const current = await getHostGroupPattern(client);
+      if (current === settings.hostGroupPattern) {
+        count(counts, 'settings', 'skipped');
+      } else if (current !== DEFAULT_HOST_GROUP_PATTERN) {
+        warnings.push(`project group pattern already set here (${current}); the backup's pattern ${settings.hostGroupPattern} was not applied`);
+        count(counts, 'settings', 'skipped');
+      } else {
+        // A pattern PostgreSQL rejects fails its test query: keep that from aborting the import's transaction.
+        await client.query('SAVEPOINT host_group_pattern');
+        const problem = await hostGroupPatternProblem(client, settings.hostGroupPattern);
+        await client.query('ROLLBACK TO SAVEPOINT host_group_pattern');
+        if (problem) {
+          warnings.push(`project group pattern ${settings.hostGroupPattern} not applied: ${problem}`);
+        } else {
+          await client.query(
+            `INSERT INTO system_settings (key, value, description) VALUES ($1, $2, 'Project group pattern')
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+            [HOST_GROUP_PATTERN_KEY, settings.hostGroupPattern]
+          );
+          count(counts, 'settings', 'created');
+        }
       }
     }
 
