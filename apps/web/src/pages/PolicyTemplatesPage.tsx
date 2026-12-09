@@ -1,8 +1,19 @@
+import { Link } from 'react-router-dom';
+import { FlowSteps } from '../components/FlowSteps';
 import { useState, useEffect } from 'react';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
 
 const EMPTY_RULE_FORM = { direction: 'IN', action: 'ALLOW', protocol: 'tcp', ports: '', sourceType: 'CIDR', sourceValue: '0.0.0.0/0', sourceSameProject: false, logMode: 'NONE', comment: '', destinationType: 'CIDR', destinationValue: '' };
+
+/** The flow shown at the top of the page. */
+const HOW_IT_WORKS = [
+  { where: 'this page', title: 'Create the template', text: 'Give it a name and, if you want, the tag of the servers it is meant for.' },
+  { where: 'this page', title: 'Add its rules', text: 'The allow and deny rules this kind of server needs.' },
+  { where: 'this page', title: 'Generate policy', text: 'Segmentra turns the template into a policy set with a draft version that holds its rules.' },
+  { where: 'approver', title: 'Approve', text: 'A second person reviews and approves the policy, as for any policy.' },
+  { where: 'Deployments', title: 'Deploy', text: 'The rules are pushed to the firewalls of the servers you choose.' }
+];
 
 export function PolicyTemplatesPage() {
   const { roles } = useAuth();
@@ -119,13 +130,13 @@ export function PolicyTemplatesPage() {
     // Check if template has rules
     const template = templates.find(t => t.id === templateId);
     if (template && parseInt(template.rule_count) === 0) {
-      if (!confirm('This template has 0 rules. The instantiated policy will have no firewall rules (only baseline rules will apply at deploy time). Continue anyway?')) return;
+      if (!confirm('This template has 0 rules. The generated policy will have no firewall rules (only baseline rules will apply at deploy time). Continue anyway?')) return;
     }
     let body: { name?: string } | undefined;
     for (;;) {
       try {
         const result = await api.templates.instantiate(templateId, body);
-        alert(`Created policy set "${result.policySet.name}" with ${result.rulesCreated} rules (DRAFT). Go to Policy Sets to review and add more rules.`);
+        alert(`Generated the policy set "${result.policySet.name}" with ${result.rulesCreated} rules as a draft. Nothing is active until it is approved and deployed. Open Policy Sets to review it.`);
         load();
       } catch (e: any) {
         if (isApiError(e) && e.code === 'policy_set_name_taken') {
@@ -156,16 +167,25 @@ export function PolicyTemplatesPage() {
 
   return (
     <div>
-      <h2>Policy Templates</h2>
-      <p style={{ color: '#78644e', fontSize: '13.5px', marginTop: -4, marginBottom: 16, lineHeight: 1.6 }}>
-        Templates are reusable firewall rule blueprints for common server roles (e.g., a "Web Server" template with allow 80/443 inbound and allow 53 outbound).
-        Templates are <strong>not</strong> policies — they don't get deployed to hosts directly.
-        Click <strong>Instantiate</strong> to create a real policy set from a template. The generated policy starts in DRAFT status and must go through the normal approval workflow before it can be deployed.
-        <br /><br />
-        <strong>Auto-apply:</strong> When enabled on a template with a target tag, Segmentra will automatically create a DRAFT policy set from this template
-        whenever a host is assigned that tag (manually or via auto-tagging rules). For example, if a template targets the tag "web-server" with auto-apply enabled,
-        any host that gains the "web-server" tag will automatically get a DRAFT policy created from this template — still requiring approval before deployment.
-      </p>
+      <h2>Tag Templates</h2>
+      <div style={{ maxWidth: 1100, marginBottom: 16 }}>
+        <p style={{ fontSize: '14px', marginTop: 0 }}>
+          <strong>Why:</strong> the same kind of server usually needs the same rules (a web server: allow 80 and 443 in). A tag template keeps such a set of rules ready,
+          so you do not write it again for every policy.
+        </p>
+        <p style={{ fontSize: '14px' }}>
+          <strong>What it is:</strong> a reusable set of rules for <strong>one kind of server</strong>, usually the servers that carry one tag. A template is not a policy and is never deployed itself:
+          you create a policy set from it.
+        </p>
+        <FlowSteps steps={HOW_IT_WORKS} label="How a tag template works" />
+        <p style={{ fontSize: '13px', color: '#78644e', margin: 0 }}>
+          <strong>Auto-apply:</strong> with a target tag and auto-apply on, Segmentra does step 3 by itself whenever a server gets that tag. The policy is still a draft and still needs approval.
+        </p>
+        <p style={{ fontSize: '13px', color: '#78644e', margin: '6px 0 0' }}>
+          <strong>Tag template or project template?</strong> Use a tag template for a ready-made set of rules for one kind of server.
+          Use a <Link to="/project-blueprints">project template</Link> when several kinds of server in a project must talk to each other and the same layout repeats in many projects.
+        </p>
+      </div>
       {error && <div style={{ color: 'red', marginBottom: 8 }}>{error} <button onClick={() => setError('')}>dismiss</button></div>}
 
       <div style={{ display: 'flex', gap: 16, marginBottom: 16 }}>
@@ -242,7 +262,7 @@ export function PolicyTemplatesPage() {
                 <th>Target Tag</th>
                 <th style={{ textAlign: 'center' }}>Rules</th>
                 <th style={{ textAlign: 'center' }}>Auto-Apply</th>
-                <th style={{ textAlign: 'center' }}>Used</th>
+                <th style={{ textAlign: 'center' }} title="How many policies were generated from this template">Policies generated</th>
                 {canManage && <th>Actions</th>}
               </tr>
             </thead>
@@ -265,7 +285,7 @@ export function PolicyTemplatesPage() {
                   <td style={{ textAlign: 'center' }}>{t.instantiation_count}x</td>
                   {canManage && <td>
                     <div style={{ display: 'flex', gap: 4 }}>
-                      <button onClick={(e) => { e.stopPropagation(); instantiate(t.id); }} className="btn-small" style={{ background: '#8b6914', color: '#fdfcf9', border: 'none', borderRadius: 5, padding: '4px 10px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}>Instantiate</button>
+                      <button onClick={(e) => { e.stopPropagation(); instantiate(t.id); }} className="btn-small" style={{ background: '#8b6914', color: '#fdfcf9', border: 'none', borderRadius: 5, padding: '4px 10px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }} title="Creates a policy set with a draft version from this template. Nothing is active until it is approved and deployed.">Generate policy</button>
                       <button onClick={(e) => { e.stopPropagation(); deleteTemplate(t.id); }} className="btn-small btn-danger">Delete</button>
                     </div>
                   </td>}

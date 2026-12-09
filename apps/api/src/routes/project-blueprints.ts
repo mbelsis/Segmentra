@@ -58,7 +58,7 @@ function sendError(res: any, e: unknown): boolean {
     return true;
   }
   if ((e as any)?.code === '23505') {
-    res.status(409).json({ error: 'blueprint_name_taken', message: 'A blueprint with this name already exists (names are compared ignoring case).' });
+    res.status(409).json({ error: 'blueprint_name_taken', message: 'A project template with this name already exists (names are compared ignoring case).' });
     return true;
   }
   return false;

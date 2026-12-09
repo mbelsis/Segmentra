@@ -217,7 +217,7 @@ policySetsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, re
           status: 409,
           body: {
             error: 'policy_set_in_use_as_base',
-            message: `Cannot delete this policy set: it is the baseline of the project blueprint(s) ${blueprints.rows.map((r: any) => `"${r.name}"`).join(', ')}. Choose another baseline there first.`
+            message: `Cannot delete this policy set: it is the baseline of the project template(s) ${blueprints.rows.map((r: any) => `"${r.name}"`).join(', ')}. Choose another baseline there first.`
           }
         };
       } else if (dependents.rows.length > 0) {
