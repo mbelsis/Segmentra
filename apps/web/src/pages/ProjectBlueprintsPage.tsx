@@ -238,7 +238,7 @@ export function ProjectBlueprintsPage() {
       <div className="page-header">
         <h2>Project Templates</h2>
       </div>
-      <div style={{ maxWidth: 1100, marginBottom: 16 }}>
+      <div style={{ marginBottom: 16 }}>
         <p style={{ fontSize: '14px', marginTop: 0 }}>
           <strong>Why:</strong> many projects have the same servers with the same names (worker-1, pgsql01, ...). Instead of writing
           the firewall rules again for every project, you write them <strong>once</strong>, by server name, and use them for every project you tick.
@@ -267,13 +267,19 @@ export function ProjectBlueprintsPage() {
             {canEdit && <button className="btn-primary" onClick={startNew}>+ New</button>}
           </div>
           {list.length === 0 && <p style={{ color: '#78644e', fontSize: '13px' }}>No project templates yet.</p>}
+          {list.length > 0 && <p style={{ color: '#97846c', fontSize: '12px', margin: '0 0 8px' }}>Click a project template to open it.</p>}
           {list.map((b) => (
             <div key={b.id} onClick={() => open(b.id)} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter') open(b.id); }}
               style={{ padding: '8px 10px', borderRadius: 6, cursor: 'pointer', marginBottom: 4, background: selectedId === b.id ? '#f0e8d6' : 'transparent', border: '1px solid #e6dcc8' }}>
-              <strong>{b.name}</strong>
-              <div style={{ fontSize: '12px', color: '#78644e' }}>
-                {b.lineCount} line{b.lineCount === 1 ? '' : 's'}, {b.allProjects ? 'all projects' : `${b.projectCount} project${b.projectCount === 1 ? '' : 's'}`}
-                {b.policySetCount ? `, ${b.policySetCount} policy sets` : ', not generated'}{b.baseName ? `, builds on ${b.baseName}` : ''}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <strong>{b.name}</strong>
+                  <div style={{ fontSize: '12px', color: '#78644e' }}>
+                    {b.lineCount} line{b.lineCount === 1 ? '' : 's'}, {b.allProjects ? 'all projects' : `${b.projectCount} project${b.projectCount === 1 ? '' : 's'}`}
+                    {b.policySetCount ? `, ${b.policySetCount} policy sets` : ', not generated'}{b.baseName ? `, builds on ${b.baseName}` : ''}
+                  </div>
+                </div>
+                <span aria-hidden="true" title="Open this project template" style={{ color: '#8b6914', fontSize: '20px', lineHeight: 1, fontWeight: selectedId === b.id ? 700 : 400 }}>›</span>
               </div>
             </div>
           ))}
