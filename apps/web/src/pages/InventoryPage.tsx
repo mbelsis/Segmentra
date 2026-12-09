@@ -20,11 +20,11 @@ import { HostFirewallLogsPanel } from '../components/HostFirewallLogsPanel';
 import { RowActionsMenu } from '../components/RowActionsMenu';
 import { ReadinessSummary } from '../components/ReadinessSummary';
 import { DiscoveryTab } from '../components/DiscoveryTab';
-import { ProjectGroupsTab } from '../components/ProjectGroupsTab';
+import { ProjectsTab } from '../components/ProjectsTab';
 
-type Tab = 'hosts' | 'groups' | 'tags' | 'vlans' | 'tag-rules' | 'discovery';
-/** Filter value for "hosts without a project group". Not a valid group name (groups have no spaces). */
-const NO_GROUP = '(no group)';
+type Tab = 'hosts' | 'projects' | 'tags' | 'vlans' | 'tag-rules' | 'discovery';
+/** Filter value for "hosts without a project". Not a valid project name (project names have no spaces). */
+const NO_PROJECT = '(no project)';
 
 export function InventoryPage() {
   const { roles } = useAuth();
@@ -39,14 +39,14 @@ export function InventoryPage() {
   const [mgmtIp, setMgmtIp] = useState('');
   const [hostSshPort, setHostSshPort] = useState<string>('22');
   const [hostSshListenPort, setHostSshListenPort] = useState<string>('');
-  // Project group set by hand (admin); empty = derived from the hostname. hostDerivedGroup: what the server computed.
-  const [hostGroupOverride, setHostGroupOverride] = useState<string>('');
-  const [hostDerivedGroup, setHostDerivedGroup] = useState<string>('');
-  // Host form: "Add a new group..." was chosen, so the name is typed instead of picked
-  const [hostGroupNew, setHostGroupNew] = useState(false);
-  // Existing project group names (dropdown in the host form, filter on the Hosts list)
-  const [groupNames, setGroupNames] = useState<string[]>([]);
-  const [filterGroup, setFilterGroup] = useState<string>('');
+  // Project set by hand (admin); empty = derived from the hostname. hostDerivedProject: what the server computed.
+  const [hostProjectOverride, setHostProjectOverride] = useState<string>('');
+  const [hostDerivedProject, setHostDerivedProject] = useState<string>('');
+  // Host form: "Add a new project..." was chosen, so the name is typed instead of picked
+  const [hostProjectNew, setHostProjectNew] = useState(false);
+  // Existing project names (dropdown in the host form, filter on the Hosts list)
+  const [projectNames, setProjectNames] = useState<string[]>([]);
+  const [filterProject, setFilterProject] = useState<string>('');
   const [hostVlanId, setHostVlanId] = useState<string>('');
   const [hostTagIds, setHostTagIds] = useState<string[]>([]);
   const [hostFirewallBackend, setHostFirewallBackend] = useState<string>('auto');
@@ -155,17 +155,17 @@ export function InventoryPage() {
       loadHosts();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterGroup, filterEnabled]);
+  }, [activeTab, currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterProject, filterEnabled]);
 
   // A bulk selection only ever covers hosts on screen: changing the search, a filter, the page or the
   // page size clears it, so a bulk delete/disable/VLAN change never hits hosts the user can't see.
   useEffect(() => {
     setSelectedHostIds(new Set());
-  }, [currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterGroup, filterEnabled]);
+  }, [currentPage, hostPageSize, debouncedSearch, filterTag, filterVlan, filterProject, filterEnabled]);
 
-  // Group names change when hosts are added, renamed or regrouped: reload them with every host list load.
-  function loadGroupNames() {
-    api.projectGroups().then((r) => setGroupNames(r.groups.map((g) => g.name))).catch(() => {});
+  // Project names change when hosts are added, renamed or moved: reload them with every host list load.
+  function loadProjectNames() {
+    api.projects().then((r) => setProjectNames(r.projects.map((g) => g.name))).catch(() => {});
   }
 
   async function loadData() {
@@ -397,9 +397,9 @@ export function InventoryPage() {
       }
       if (filterTag) params.tag = filterTag;
       if (filterVlan) params.vlan = filterVlan;
-      if (filterGroup === NO_GROUP) params.nogroup = true;
-      else if (filterGroup) params.group = filterGroup;
-      loadGroupNames();
+      if (filterProject === NO_PROJECT) params.noproject = true;
+      else if (filterProject) params.project = filterProject;
+      loadProjectNames();
       if (filterEnabled !== 'all') params.enabled = filterEnabled === 'true';
       
       const hostsRes = await api.hosts(params);
@@ -426,9 +426,9 @@ export function InventoryPage() {
     setMgmtIp('');
     setHostSshPort('22');
     setHostSshListenPort('');
-    setHostGroupOverride('');
-    setHostDerivedGroup('');
-    setHostGroupNew(false);
+    setHostProjectOverride('');
+    setHostDerivedProject('');
+    setHostProjectNew(false);
     setHostVlanId('');
     setHostTagIds([]);
     setHostFirewallBackend('auto');
@@ -483,8 +483,8 @@ export function InventoryPage() {
         if (newIp !== (orig.mgmt_ip ?? '')) payload.mgmtIp = newIp === '' ? null : newIp;
         if (sshPortNum !== (orig.ssh_port ?? 22)) payload.sshPort = sshPortNum;
         if (isAdmin && listenPortNum !== (orig.ssh_listen_port ?? null)) payload.sshListenPort = listenPortNum;
-        const groupWanted = hostGroupOverride.trim().toLowerCase() || null;
-        if (isAdmin && groupWanted !== (orig.group_override ?? null)) payload.groupOverride = groupWanted;
+        const projectWanted = hostProjectOverride.trim().toLowerCase() || null;
+        if (isAdmin && projectWanted !== (orig.project_override ?? null)) payload.projectOverride = projectWanted;
         if ((hostVlanId || '') !== (orig.vlan_id ?? '')) payload.vlanId = hostVlanId ? hostVlanId : null;
         const newBackend = hostFirewallBackend || 'auto';
         if (newBackend !== (orig.firewall_backend ?? 'auto')) payload.firewallBackend = newBackend;
@@ -507,7 +507,7 @@ export function InventoryPage() {
           mgmtIp: mgmtIp.trim() || undefined,
           sshPort: sshPortNum,
           ...(isAdmin && listenPortNum !== null ? { sshListenPort: listenPortNum } : {}),
-          ...(isAdmin && hostGroupOverride.trim() ? { groupOverride: hostGroupOverride.trim().toLowerCase() } : {}),
+          ...(isAdmin && hostProjectOverride.trim() ? { projectOverride: hostProjectOverride.trim().toLowerCase() } : {}),
           vlanId: hostVlanId || undefined,
           tagIds: hostTagIds,
           firewallBackend: hostFirewallBackend || 'auto',
@@ -532,9 +532,9 @@ export function InventoryPage() {
     setMgmtIp(host.mgmt_ip || '');
     setHostSshPort(String(host.ssh_port || 22));
     setHostSshListenPort(host.ssh_listen_port ? String(host.ssh_listen_port) : '');
-    setHostGroupOverride(host.group_override || '');
-    setHostDerivedGroup(host.group_override ? '' : (host.project_group || ''));
-    setHostGroupNew(false);
+    setHostProjectOverride(host.project_override || '');
+    setHostDerivedProject(host.project_override ? '' : (host.project || ''));
+    setHostProjectNew(false);
     setHostVlanId(host.vlan_id || '');
     setHostTagIds((host.tags || []).map((t: any) => t.id));
     setHostFirewallBackend(host.firewall_backend || 'auto');
@@ -838,11 +838,11 @@ export function InventoryPage() {
           Hosts
         </button>
         <button
-          onClick={() => setActiveTab('groups')}
-          className={activeTab === 'groups' ? 'btn-primary' : 'btn-secondary'}
-          style={{ borderBottom: activeTab === 'groups' ? '2px solid #646cff' : 'none', borderRadius: 0, marginBottom: -2 }}
+          onClick={() => setActiveTab('projects')}
+          className={activeTab === 'projects' ? 'btn-primary' : 'btn-secondary'}
+          style={{ borderBottom: activeTab === 'projects' ? '2px solid #646cff' : 'none', borderRadius: 0, marginBottom: -2 }}
         >
-          Project Groups
+          Projects
         </button>
         <button
           onClick={() => setActiveTab('tags')}
@@ -909,30 +909,30 @@ export function InventoryPage() {
               )}
               {isAdmin && (
                 <div className="form-group">
-                  <label>Project group</label>
+                  <label>Project</label>
                   <select
-                    value={hostGroupNew ? '__new__' : hostGroupOverride}
+                    value={hostProjectNew ? '__new__' : hostProjectOverride}
                     onChange={(e) => {
-                      if (e.target.value === '__new__') { setHostGroupNew(true); setHostGroupOverride(''); }
-                      else { setHostGroupNew(false); setHostGroupOverride(e.target.value); }
+                      if (e.target.value === '__new__') { setHostProjectNew(true); setHostProjectOverride(''); }
+                      else { setHostProjectNew(false); setHostProjectOverride(e.target.value); }
                     }}
                   >
-                    <option value="">Automatic: read it from the hostname{hostDerivedGroup ? ` (${hostDerivedGroup})` : ''}</option>
-                    {[...new Set([...groupNames, ...(hostGroupOverride && !hostGroupNew ? [hostGroupOverride] : [])])].sort().map((g) => (
+                    <option value="">Automatic: read it from the hostname{hostDerivedProject ? ` (${hostDerivedProject})` : ''}</option>
+                    {[...new Set([...projectNames, ...(hostProjectOverride && !hostProjectNew ? [hostProjectOverride] : [])])].sort().map((g) => (
                       <option key={g} value={g}>{g}</option>
                     ))}
-                    <option value="__new__">Add a new group...</option>
+                    <option value="__new__">Add a new project...</option>
                   </select>
-                  {hostGroupNew && (
-                    <input type="text" value={hostGroupOverride} onChange={(e) => setHostGroupOverride(e.target.value.toLowerCase())} placeholder="new group name, e.g. customer.country.project" maxLength={253} style={{ marginTop: 6 }} autoFocus />
+                  {hostProjectNew && (
+                    <input type="text" value={hostProjectOverride} onChange={(e) => setHostProjectOverride(e.target.value.toLowerCase())} placeholder="new project name, e.g. customer.country.project" maxLength={253} style={{ marginTop: 6 }} autoFocus />
                   )}
-                  {hostGroupNew && hostGroupOverride.trim() !== '' && !/^[a-z0-9][a-z0-9._-]*$/.test(hostGroupOverride.trim()) && (
+                  {hostProjectNew && hostProjectOverride.trim() !== '' && !/^[a-z0-9][a-z0-9._-]*$/.test(hostProjectOverride.trim()) && (
                     <small style={{ color: '#a33', display: 'block' }}>Use lower-case letters, digits, dots, hyphens and underscores, starting with a letter or digit.</small>
                   )}
-                  {hostGroupNew && groupNames.includes(hostGroupOverride.trim()) && (
-                    <small style={{ display: 'block' }}>This group already exists; the host will join it.</small>
+                  {hostProjectNew && projectNames.includes(hostProjectOverride.trim()) && (
+                    <small style={{ display: 'block' }}>This project already exists; the host will join it.</small>
                   )}
-                  <small>Leave on Automatic unless the hostname does not show the project. Rules with "Same project group only" allow only hosts of the same group. Pick an existing group to avoid spelling differences; names are stored in lower case.</small>
+                  <small>Leave on Automatic unless the hostname does not show the project. Rules with "Same project only" allow only hosts of the same project. Pick an existing project to avoid spelling differences; names are stored in lower case.</small>
                 </div>
               )}
               <div className="form-group">
@@ -1177,17 +1177,17 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                   </select>
                 </div>
                 <div>
-                  <label style={{ display: 'block', marginBottom: 4, fontSize: '0.9em', fontWeight: 500 }}>Filter by Project Group</label>
+                  <label style={{ display: 'block', marginBottom: 4, fontSize: '0.9em', fontWeight: 500 }}>Filter by Project</label>
                   <select
-                    value={filterGroup}
-                    onChange={(e) => { setFilterGroup(e.target.value); setCurrentPage(1); }}
+                    value={filterProject}
+                    onChange={(e) => { setFilterProject(e.target.value); setCurrentPage(1); }}
                     style={{ width: '100%', padding: '6px 8px', border: '1px solid #ddd', borderRadius: 4 }}
                   >
-                    <option value="">All Groups</option>
-                    {groupNames.map((g) => (
+                    <option value="">All Projects</option>
+                    {projectNames.map((g) => (
                       <option key={g} value={g}>{g}</option>
                     ))}
-                    <option value={NO_GROUP}>Hosts without a group</option>
+                    <option value={NO_PROJECT}>Hosts without a project</option>
                   </select>
                 </div>
                 <div>
@@ -1283,7 +1283,7 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                     </td>
                     <td>
                       <strong>{h.hostname}</strong>
-                      {h.project_group && <div title={h.group_override ? 'Project group (set by hand)' : 'Project group (from the hostname)'} style={{ fontSize: '11px', color: '#78644e' }}>group: {h.project_group}</div>}
+                      {h.project && <div title={h.project_override ? 'Project (set by hand)' : 'Project (from the hostname)'} style={{ fontSize: '11px', color: '#78644e' }}>project: {h.project}</div>}
                     </td>
                     <td>{h.mgmt_ip || '-'}</td>
                     <td><code>{h.ssh_port || 22}</code></td>
@@ -1391,7 +1391,7 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
                 {hosts.length === 0 && (
                   <tr>
                     <td colSpan={11} className="empty-state">
-                      No hosts found. {searchQuery || filterTag || filterVlan || filterGroup || filterEnabled !== 'all' ? 'Try adjusting your filters.' : 'Add a host above.'}
+                      No hosts found. {searchQuery || filterTag || filterVlan || filterProject || filterEnabled !== 'all' ? 'Try adjusting your filters.' : 'Add a host above.'}
                     </td>
                   </tr>
                 )}
@@ -1809,8 +1809,8 @@ server2,10.0.0.2,2222,Production,db-server,auto,true`}
         </>
       )}
 
-      {activeTab === 'groups' && (
-        <ProjectGroupsTab onShowHosts={(g) => { setFilterGroup(g ?? NO_GROUP); setCurrentPage(1); setActiveTab('hosts'); }} />
+      {activeTab === 'projects' && (
+        <ProjectsTab onShowHosts={(g) => { setFilterProject(g ?? NO_PROJECT); setCurrentPage(1); setActiveTab('hosts'); }} />
       )}
 
       {activeTab === 'discovery' && (

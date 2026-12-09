@@ -20,7 +20,7 @@ import { SecretDecryptError } from '../../services/crypto.js';
 import { acquireRuleGuardLock, createSharedRuleMatcher, evaluateHostAgainstRules, ruleTagScopeGuard, TAG_RULE_EVALUATION_INCOMPLETE } from '../../services/tag-rule-engine.js';
 import { triggerTemplateAutoApply } from '../../services/template-engine.js';
 import { countRuleReferences } from '../../lib/rule-references.js';
-import { getHostGroupPattern } from '../../services/host-groups.js';
+import { getHostProjectPattern } from '../../services/host-projects.js';
 
 /** Re-run tag rules for a host after attributes changed; never fails the request. */
 function reevaluateHostTags(hostId: string) {
@@ -214,9 +214,9 @@ hostsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), asy
   const ip = String(req.query.ip ?? '');
   const env = String(req.query.env ?? '');
   const backend = String(req.query.backend ?? '');
-  // group: the hosts of one project group; nogroup=true: the hosts that have none
-  const group = String(req.query.group ?? '').trim().toLowerCase();
-  const noGroup = req.query.nogroup === 'true' || req.query.nogroup === '1';
+  // project: the hosts of one project; noproject=true: the hosts that have none
+  const project = String(req.query.project ?? '').trim().toLowerCase();
+  const noProject = req.query.noproject === 'true' || req.query.noproject === '1';
   const enabled = req.query.enabled !== undefined ? req.query.enabled === 'true' || req.query.enabled === '1' : undefined;
   const parsedPage = parseInt(String(req.query.page ?? '1'), 10);
   const parsedLimit = parseInt(String(req.query.limit ?? '50'), 10);
@@ -255,11 +255,11 @@ hostsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), asy
     params.push(enabled);
     where.push(`h.enabled = $${params.length}`);
   }
-  if (noGroup) {
-    where.push(`segmentra_host_group(h.hostname, h.group_override) IS NULL`);
-  } else if (group) {
-    params.push(group);
-    where.push(`segmentra_host_group(h.hostname, h.group_override) = $${params.length}`);
+  if (noProject) {
+    where.push(`segmentra_host_project(h.hostname, h.project_override) IS NULL`);
+  } else if (project) {
+    params.push(project);
+    where.push(`segmentra_host_project(h.hostname, h.project_override) = $${params.length}`);
   }
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
@@ -278,7 +278,7 @@ hostsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), asy
 
   // Get paginated hosts
   const sql = `
-    SELECT DISTINCT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_group(h.hostname, h.group_override) AS project_group
+    SELECT DISTINCT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_project(h.hostname, h.project_override) AS project
     FROM hosts h
     LEFT JOIN vlans v ON v.id = h.vlan_id
     LEFT JOIN host_tags ht ON ht.host_id = h.id
@@ -345,9 +345,9 @@ const createHostSchema = z.object({
    * Admin only, like the SSH target itself.
    */
   sshListenPort: z.number().int().min(1).max(65535).nullable().optional(),
-  // Project group set by hand; null/absent = derived from the hostname (services/host-groups.ts). Admin only.
-  groupOverride: z.string().trim().toLowerCase().min(1).max(253)
-    .regex(/^[a-z0-9][a-z0-9._-]*$/, 'Project group: letters, digits, dots, hyphens and underscores')
+  // Project set by hand; null/absent = derived from the hostname (services/host-projects.ts). Admin only.
+  projectOverride: z.string().trim().toLowerCase().min(1).max(253)
+    .regex(/^[a-z0-9][a-z0-9._-]*$/, 'Project: letters, digits, dots, hyphens and underscores')
     .nullable().optional(),
   environment: z.string().optional(),
   osFamily: z.string().optional(),
@@ -389,7 +389,7 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   if (credProblem) return res.status(credProblem.status).json(credProblem.body);
   if (createSshTargetForbidden(req, b)) return res.status(403).json(SSH_TARGET_FORBIDDEN);
   if (!isAdmin(req) && b.sshListenPort != null) return res.status(403).json({ error: 'forbidden', message: 'Only an admin can set the SSH listen port of a host' });
-  if (!isAdmin(req) && b.groupOverride != null) return res.status(403).json({ error: 'forbidden', message: 'Only an admin can set the project group of a host by hand' });
+  if (!isAdmin(req) && b.projectOverride != null) return res.status(403).json({ error: 'forbidden', message: 'Only an admin can set the project of a host by hand' });
 
   const swarmCols = swarmColumns(b);
   // Swarm membership opens the Swarm ports to the node's address on every other node: admin-only like mgmtIp.
@@ -448,9 +448,9 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
       await client.query(`UPDATE hosts SET ssh_listen_port = $2 WHERE id = $1`, [host.id, b.sshListenPort]);
       host.ssh_listen_port = b.sshListenPort;
     }
-    if (b.groupOverride != null) {
-      await client.query(`UPDATE hosts SET group_override = $2 WHERE id = $1`, [host.id, b.groupOverride]);
-      host.group_override = b.groupOverride;
+    if (b.projectOverride != null) {
+      await client.query(`UPDATE hosts SET project_override = $2 WHERE id = $1`, [host.id, b.projectOverride]);
+      host.project_override = b.projectOverride;
     }
 
     // Add tags
@@ -482,7 +482,7 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
 
     // Fetch host with tags and VLAN
     hostRow = (await client.query(
-      `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_group(h.hostname, h.group_override) AS project_group
+      `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_project(h.hostname, h.project_override) AS project
        FROM hosts h
        LEFT JOIN vlans v ON v.id = h.vlan_id
        WHERE h.id = $1`,
@@ -505,13 +505,13 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   res.status(201).json({ host: hostOut });
 });
 
-// Project groups overview: every group with its hosts, and the hosts without a group. Read live with the same SQL
-// function the compile sites use, so what is shown here is what a "Same project group only" rule resolves to.
+// Projects overview: every project with its hosts, and the hosts without one. Read live with the same SQL
+// function the compile sites use, so what is shown here is what a "Same project only" rule resolves to.
 // Must stay above '/:id'.
-hostsRouter.get('/project-groups/overview', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
+hostsRouter.get('/projects/overview', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
   const { rows } = await pool.query(
-    `SELECT h.id, h.hostname, host(h.mgmt_ip) AS mgmt_ip, h.enabled, h.firewall_backend, h.group_override,
-            segmentra_host_group(h.hostname, h.group_override) AS project_group,
+    `SELECT h.id, h.hostname, host(h.mgmt_ip) AS mgmt_ip, h.enabled, h.firewall_backend, h.project_override,
+            segmentra_host_project(h.hostname, h.project_override) AS project,
             COALESCE(array_agg(t.name ORDER BY t.name) FILTER (WHERE t.id IS NOT NULL), '{}') AS tags
        FROM hosts h
        LEFT JOIN host_tags ht ON ht.host_id = h.id
@@ -519,18 +519,18 @@ hostsRouter.get('/project-groups/overview', requireRole('viewer', 'operator', 'a
       GROUP BY h.id
       ORDER BY h.hostname`
   );
-  const groups = new Map<string, any[]>();
-  const ungrouped: any[] = [];
+  const projects = new Map<string, any[]>();
+  const noProject: any[] = [];
   for (const r of rows) {
     const host = { id: r.id, hostname: r.hostname, mgmtIp: r.mgmt_ip, enabled: r.enabled, firewallBackend: r.firewall_backend,
-      setByHand: r.group_override != null, tags: r.tags as string[] };
-    if (!r.project_group) { ungrouped.push(host); continue; }
-    if (!groups.has(r.project_group)) groups.set(r.project_group, []);
-    groups.get(r.project_group)!.push(host);
+      setByHand: r.project_override != null, tags: r.tags as string[] };
+    if (!r.project) { noProject.push(host); continue; }
+    if (!projects.has(r.project)) projects.set(r.project, []);
+    projects.get(r.project)!.push(host);
   }
   res.json({
-    pattern: await getHostGroupPattern(pool),
-    groups: [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, hosts]) => {
+    pattern: await getHostProjectPattern(pool),
+    projects: [...projects.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, hosts]) => {
       const tagCounts = new Map<string, number>();
       for (const h of hosts) for (const t of h.tags) tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
       return {
@@ -541,7 +541,7 @@ hostsRouter.get('/project-groups/overview', requireRole('viewer', 'operator', 'a
         hosts
       };
     }),
-    ungrouped
+    noProject
   });
 });
 
@@ -568,7 +568,7 @@ hostsRouter.get('/swarms/overview', requireRole('viewer', 'operator', 'approver'
 
 hostsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_group(h.hostname, h.group_override) AS project_group
+    `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_project(h.hostname, h.project_override) AS project
      FROM hosts h
      LEFT JOIN vlans v ON v.id = h.vlan_id
      WHERE h.id=$1`,
@@ -598,7 +598,7 @@ const updateHostSchema = updateSchema(createHostSchema).extend({
 
 /** Host columns whose old and new values are recorded in HOST_UPDATE (they change what the compiler emits). */
 const AUDITED_HOST_COLUMNS = [
-  'hostname', 'mgmt_ip', 'ssh_port', 'ssh_listen_port', 'group_override', 'vlan_id', 'enabled', 'firewall_backend', 'docker_published_ports',
+  'hostname', 'mgmt_ip', 'ssh_port', 'ssh_listen_port', 'project_override', 'vlan_id', 'enabled', 'firewall_backend', 'docker_published_ports',
   'swarm_cluster', 'swarm_role', 'swarm_addr', 'swarm_encrypted_overlay', 'ssh_credential_id', 'environment', 'os_family'
 ] as const;
 
@@ -698,7 +698,7 @@ async function updateHost(req: any, res: any) {
     // Current row (locked) for the admin-only checks below and the old/new values in the audit event.
     // A missing row is answered by the UPDATE (404).
     const before = (await client.query(
-      `SELECT id, hostname, host(mgmt_ip) AS mgmt_ip, ssh_port, ssh_listen_port, group_override, vlan_id, enabled, firewall_backend, docker_published_ports,
+      `SELECT id, hostname, host(mgmt_ip) AS mgmt_ip, ssh_port, ssh_listen_port, project_override, vlan_id, enabled, firewall_backend, docker_published_ports,
               swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, ssh_credential_id, environment, os_family
          FROM hosts WHERE id = $1 FOR UPDATE`,
       [req.params.id]
@@ -811,17 +811,17 @@ async function updateHost(req: any, res: any) {
         rows[0].ssh_listen_port = wanted;
       }
     }
-    // groupOverride: present (text or null) = set/clear. It decides which hosts "same project group only" rules
+    // projectOverride: present (text or null) = set/clear. It decides which hosts "same project only" rules
     // resolve to, so a change is admin only; operators may send the unchanged value.
-    if (Object.prototype.hasOwnProperty.call(req.body ?? {}, 'groupOverride')) {
-      const wanted = b.groupOverride ?? null;
-      if (wanted !== (before?.group_override ?? null)) {
+    if (Object.prototype.hasOwnProperty.call(req.body ?? {}, 'projectOverride')) {
+      const wanted = b.projectOverride ?? null;
+      if (wanted !== (before?.project_override ?? null)) {
         if (!isAdmin(req)) {
           await client.query('ROLLBACK');
-          return res.status(403).json({ error: 'forbidden', message: 'Only an admin can change the project group of a host by hand' });
+          return res.status(403).json({ error: 'forbidden', message: 'Only an admin can change the project of a host by hand' });
         }
-        await client.query(`UPDATE hosts SET group_override = $2 WHERE id = $1`, [req.params.id, wanted]);
-        rows[0].group_override = wanted;
+        await client.query(`UPDATE hosts SET project_override = $2 WHERE id = $1`, [req.params.id, wanted]);
+        rows[0].project_override = wanted;
       }
     }
 
@@ -859,7 +859,7 @@ async function updateHost(req: any, res: any) {
 
     // Fetch updated host with tags and VLAN
     hostRow = (await client.query(
-      `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_group(h.hostname, h.group_override) AS project_group
+      `SELECT h.*, v.vlan_tag, v.name as vlan_name, segmentra_host_project(h.hostname, h.project_override) AS project
        FROM hosts h
        LEFT JOIN vlans v ON v.id = h.vlan_id
        WHERE h.id = $1`,

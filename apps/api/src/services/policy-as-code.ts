@@ -65,7 +65,9 @@ const ruleDocSchema = z
     service: z.string().trim().min(1).optional(),
     ports: z.union([z.string(), z.number().int()]).nullable().optional(),
     source: refSchema,
-    // TAG sources: only the tagged hosts in the project group of the host the rule is deployed on
+    // TAG sources: only the tagged hosts in the project of the host the rule is deployed on
+    sameProject: z.boolean().optional(),
+    // Name used before the rename to "project"; still read so older files keep their meaning. Export writes sameProject.
     sameProjectGroup: z.boolean().optional(),
     destination: refSchema.nullable().optional(), // FORWARD rules only
     log: z.enum(['NONE', 'LOG', 'LOG_RATE_LIMITED']).default('NONE'),
@@ -163,7 +165,7 @@ export type NormalizedRule = {
   ports: string | null;
   source_type: string;
   source_value: string;
-  source_same_group: boolean;
+  source_same_project: boolean;
   destination_type: string | null;
   destination_value: string | null;
   log_mode: string;
@@ -342,7 +344,7 @@ export async function normalizeDocument(raw: unknown, db: Pick<PoolClient, 'quer
       seenOrders.add(orderIndex);
       if (source) {
         const issues = validateRuleSemantics({
-          protocol: variant.protocol, ports: variant.ports, sourceType: source.type, sourceValue: source.value, sourceSameGroup: r.sameProjectGroup === true, direction: r.direction,
+          protocol: variant.protocol, ports: variant.ports, sourceType: source.type, sourceValue: source.value, sourceSameProject: (r.sameProject ?? r.sameProjectGroup) === true, direction: r.direction,
           destinationType: destination?.type ?? null, destinationValue: destination?.value ?? null,
         });
         for (const m of issues) problems.push({ path: p, message: m });
@@ -350,7 +352,7 @@ export async function normalizeDocument(raw: unknown, db: Pick<PoolClient, 'quer
       rules.push({
         orderIndex, direction: r.direction, action: r.action, protocol: variant.protocol, ports: variant.ports,
         source_type: source?.type ?? 'CIDR', source_value: source?.value ?? '',
-        source_same_group: r.sameProjectGroup === true && source?.type === 'TAG',
+        source_same_project: (r.sameProject ?? r.sameProjectGroup) === true && source?.type === 'TAG',
         destination_type: destination?.type ?? null, destination_value: destination?.value ?? null,
         log_mode: r.log, comment: r.comment ? r.comment.trim() : null,
         use_policy_interface_scope: usePolicyScope,
@@ -385,7 +387,7 @@ export function ruleKey(r: RuleLike): string {
     r.use_policy_interface_scope === false ? r.interface_scope_type ?? null : null,
     r.use_policy_interface_scope === false ? arr(r.interface_scope_roles) : null,
     r.use_policy_interface_scope === false ? arr(r.interface_scope_names) : null,
-    r.source_same_group === true,
+    r.source_same_project === true,
   ]);
 }
 
@@ -687,7 +689,7 @@ export async function buildExportDocument(policySetId: string, version: { id: st
         protocol: r.protocol,
         ...(r.ports ? { ports: r.ports } : {}),
         source: nameOrId(r.source_type, r.source_value, refs),
-        ...(r.source_same_group === true ? { sameProjectGroup: true } : {}),
+        ...(r.source_same_project === true ? { sameProject: true } : {}),
         ...((r.direction ?? 'IN') === 'FORWARD' && r.destination_type ? { destination: nameOrId(r.destination_type, r.destination_value, refs) } : {}),
         ...(r.log_mode && r.log_mode !== 'NONE' ? { log: r.log_mode } : {}),
         ...(r.comment ? { comment: r.comment } : {}),

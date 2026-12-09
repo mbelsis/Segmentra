@@ -34,8 +34,8 @@ export function PolicyVersionPage() {
   const [formPorts, setFormPorts] = useState('');
   const [formSourceType, setFormSourceType] = useState<'CIDR' | 'TAG' | 'VLAN' | 'HOST'>('CIDR');
   const [formSourceValue, setFormSourceValue] = useState('');
-  // TAG sources: only the tagged hosts in the project group of the host the rule is deployed on.
-  const [formSourceSameGroup, setFormSourceSameGroup] = useState(false);
+  // TAG sources: only the tagged hosts in the project of the host the rule is deployed on.
+  const [formSourceSameProject, setFormSourceSameProject] = useState(false);
   const [formDestinationType, setFormDestinationType] = useState<'CIDR' | 'TAG' | 'VLAN' | 'HOST' | 'IOT_ASSET'>('IOT_ASSET');
   const [formDestinationValue, setFormDestinationValue] = useState('');
   const [formLogMode, setFormLogMode] = useState<'NONE' | 'LOG' | 'LOG_RATE_LIMITED'>('NONE');
@@ -102,7 +102,7 @@ export function PolicyVersionPage() {
     setFormPorts('');
     setFormSourceType('CIDR');
     setFormSourceValue('');
-    setFormSourceSameGroup(false);
+    setFormSourceSameProject(false);
     setFormDestinationType('IOT_ASSET');
     setFormDestinationValue('');
     setFormLogMode('NONE');
@@ -141,7 +141,7 @@ export function PolicyVersionPage() {
         ports: formPorts.trim() || null,
         sourceType: formSourceType,
         sourceValue: formSourceValue.trim(),
-        sourceSameGroup: formSourceType === 'TAG' && formSourceSameGroup,
+        sourceSameProject: formSourceType === 'TAG' && formSourceSameProject,
         // Only FORWARD rules carry a destination; explicit null clears it on update
         destinationType: formDirection === 'FORWARD' ? formDestinationType : null,
         destinationValue: formDirection === 'FORWARD' ? formDestinationValue.trim() : null,
@@ -201,7 +201,7 @@ export function PolicyVersionPage() {
     setFormPorts(rule.ports || '');
     setFormSourceType(rule.source_type);
     setFormSourceValue(rule.source_value);
-    setFormSourceSameGroup(rule.source_same_group === true);
+    setFormSourceSameProject(rule.source_same_project === true);
     setFormDestinationType(rule.destination_type || 'IOT_ASSET');
     setFormDestinationValue(rule.destination_value || '');
     setFormLogMode(rule.log_mode);
@@ -451,7 +451,7 @@ export function PolicyVersionPage() {
               </div>
               <div className="form-group">
                 <label>Source Type</label>
-                <select value={formSourceType} onChange={(e) => { if (e.target.value !== formSourceType) { setFormSourceValue(''); setFormSourceSameGroup(false); } setFormSourceType(e.target.value as any); }}>
+                <select value={formSourceType} onChange={(e) => { if (e.target.value !== formSourceType) { setFormSourceValue(''); setFormSourceSameProject(false); } setFormSourceType(e.target.value as any); }}>
                   <option value="CIDR">CIDR</option>
                   <option value="TAG">TAG</option>
                   <option value="VLAN">VLAN</option>
@@ -478,10 +478,10 @@ export function PolicyVersionPage() {
                     </select>
                     <label
                       style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, fontWeight: 'normal' }}
-                      title="On each host, the source is only the hosts with this tag that are in the same project group as that host (by default, the same hostname suffix after the first dot). Hosts of other projects are left out."
+                      title="On each host, the source is only the hosts with this tag that are in the same project as that host (by default, the same hostname suffix after the first dot). Hosts of other projects are left out."
                     >
-                      <input type="checkbox" checked={formSourceSameGroup} onChange={(e) => setFormSourceSameGroup(e.target.checked)} style={{ width: 'auto' }} />
-                      Same project group only
+                      <input type="checkbox" checked={formSourceSameProject} onChange={(e) => setFormSourceSameProject(e.target.checked)} style={{ width: 'auto' }} />
+                      Same project only
                     </label>
                   </>
                 )}
@@ -728,7 +728,7 @@ export function PolicyVersionPage() {
                 </td>
                 <td>
                   <code>{r.source_type}</code>: {describeEndpoint(r.source_type, r.source_value)}
-                  {r.source_same_group === true && <span title="Only the hosts with this tag in the same project group as the host the rule is deployed on" style={{ marginLeft: 6, padding: '0 6px', borderRadius: 4, fontSize: '11px', background: '#eef2f8', color: '#2f4a6d', border: '1px solid #cfd9e6' }}>same project group</span>}
+                  {r.source_same_project === true && <span title="Only the hosts with this tag in the same project as the host the rule is deployed on" style={{ marginLeft: 6, padding: '0 6px', borderRadius: 4, fontSize: '11px', background: '#eef2f8', color: '#2f4a6d', border: '1px solid #cfd9e6' }}>same project</span>}
                 </td>
                 <td>
                   {r.direction === 'FORWARD' && r.destination_type

@@ -17,7 +17,7 @@ import { getSshCredentialForHost, type MaterializedSshCredential } from '../serv
 import { managementSshSources } from '../services/safety-check.js';
 import { SESSION_TRAFFIC_RESTRICTED_MESSAGE, canSeeSessionTraffic, redactSessionLog, redactSessionRow, withoutHostPaths } from '../lib/session-data-access.js';
 import { createAuditEvent } from '../services/audit.js';
-import { isSameGroupRule, sameGroupTagAddresses } from '../services/host-groups.js';
+import { isSameProjectRule, sameProjectTagAddresses } from '../services/host-projects.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -97,7 +97,7 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
   const ipTagIdsLower = new Set(lower(ipTagIds));
   const ipVlanIdsLower = new Set(lower(ipVlanIds));
   const rulesRes = await pool.query(
-    `SELECT pr.id, pr.order_index, pr.action, pr.protocol, pr.ports, pr.source_type, pr.source_value, pr.source_same_group,
+    `SELECT pr.id, pr.order_index, pr.action, pr.protocol, pr.ports, pr.source_type, pr.source_value, pr.source_same_project,
             pr.destination_type, pr.destination_value, pr.direction, pr.comment,
             pv.id as version_id, pv.version_number, pv.status as version_status,
             ps.id as policy_set_id, ps.name as policy_set_name
@@ -150,7 +150,7 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
         ports: rule.ports,
         sourceType: rule.source_type,
         sourceValue: rule.source_value,
-        sourceSameGroup: rule.source_same_group === true,
+        sourceSameProject: rule.source_same_project === true,
         destinationType: rule.destination_type ?? null,
         destinationValue: rule.destination_value ?? null,
         direction: rule.direction,
@@ -311,7 +311,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
         ports: r.ports,
         sourceType: r.source_type,
         sourceValue: r.source_value,
-        sourceSameGroup: r.source_same_group === true,
+        sourceSameProject: r.source_same_project === true,
         destinationType: r.destination_type ?? null,
         destinationValue: r.destination_value ?? null,
         direction: r.direction,
@@ -404,7 +404,7 @@ type SimRule = {
   ports: string | null;
   source_type: string;
   source_value: string;
-  source_same_group?: boolean | null;
+  source_same_project?: boolean | null;
   destination_type?: string | null;
   destination_value?: string | null;
   comment: string | null;
@@ -500,7 +500,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   const resolve = createSourceResolver();
   const notes: string[] = [];
 
-  // `onHostId`: the host whose ruleset the rule is in (a "same project group only" source is resolved for it).
+  // `onHostId`: the host whose ruleset the rule is in (a "same project only" source is resolved for it).
   const ruleMatches = async (rule: SimRule, remoteIp: string, onHostId: string): Promise<boolean> => {
     if (rule.protocol !== 'any' && rule.protocol !== protocol) return false;
     if (rule.ports && String(rule.ports).trim()) {
@@ -511,8 +511,8 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
       }
       if (!portSpecIncludes(rule.ports, destPort)) return false;
     }
-    const addrs = isSameGroupRule(rule)
-      ? (await sameGroupTagAddresses(pool, String(rule.source_value), onHostId)).map((a) => hostIpOnly(a)).filter((a): a is string => !!a)
+    const addrs = isSameProjectRule(rule)
+      ? (await sameProjectTagAddresses(pool, String(rule.source_value), onHostId)).map((a) => hostIpOnly(a)).filter((a): a is string => !!a)
       : await resolve(rule.source_type, rule.source_value);
     return addrs.some((a) => cidrContains(a, remoteIp));
   };
@@ -526,7 +526,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
       ports: rule.ports,
       sourceType: rule.source_type,
       sourceValue: rule.source_value,
-      sourceSameGroup: rule.source_same_group === true,
+      sourceSameProject: rule.source_same_project === true,
       destinationType: rule.destination_type ?? null,
       destinationValue: rule.destination_value ?? null,
       direction: rule.direction,

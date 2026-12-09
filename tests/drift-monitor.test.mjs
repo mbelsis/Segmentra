@@ -155,9 +155,9 @@ test('staleness compute input mirrors the deployment bundle (same set queries, s
     'layeredRuleRows(pool, ', // both read the rules through the layering helper (base rules first, rule order)
     'WHERE ht.tag_id=$1 AND h.mgmt_ip IS NOT NULL AND h.enabled=true',
     'SELECT mgmt_ip FROM hosts WHERE vlan_id=$1 AND mgmt_ip IS NOT NULL AND enabled=true ORDER BY mgmt_ip',
-    'const setName = sourceSetName(rule);', // one set name for both (services/host-groups.ts)
-    "if (rule.source_type === 'CIDR' || isSameGroupRule(rule)) continue;",
-    'sameGroupSets(pool, ', // per-host "same project group only" sets, added after the shared ones in both
+    'const setName = sourceSetName(rule);', // one set name for both (services/host-projects.ts)
+    "if (rule.source_type === 'CIDR' || isSameProjectRule(rule)) continue;",
+    'sameProjectSets(pool, ', // per-host "same project only" sets, added after the shared ones in both
     'baseline: { mgmtSshCidrs }',
   ]) {
     assert.ok(src.includes(fragment), `staleness has: ${fragment}`);

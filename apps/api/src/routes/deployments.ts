@@ -13,7 +13,7 @@ import { DEFAULT_ANSIBLE_TIMEOUT_MS, SEGMENTRA_MANAGER_PY } from '@segmentra/exe
 import { parseAnsibleRecap, runAnsiblePlaybook, runSshDeployment, checkHostReadiness, checkHostPersistence, checkPrivateKey, persistenceSummary, readHostFirewallRules, type AnsibleAgentKey, type PersistenceResult, type SshHost, type SshHostInfo } from '@segmentra/executor';
 
 import { PolicyLayerError, baseVersionProblem, currentBaseVersionId, layeredRuleRows } from '../services/policy-layers.js';
-import { isSameGroupRule, sameGroupSets, sourceSetName } from '../services/host-groups.js';
+import { isSameProjectRule, sameProjectSets, sourceSetName } from '../services/host-projects.js';
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
 import { clampPagination, countHostStatuses, finalDeploymentStatus, hostDeploymentTimeoutMs, isSafeAnsibleUsername, type FinalDeploymentStatus, type HostStatusCounts } from '../lib/deployment-status.js';
@@ -1636,8 +1636,8 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
   // resolved sets shared across hosts
   const sets: Record<string, string[]> = {};
   for (const rule of rRes.rows as any[]) {
-    // Same-group TAG sources differ per host: resolved in the host loop (sameGroupSets).
-    if (rule.source_type === 'CIDR' || isSameGroupRule(rule)) continue;
+    // Same-project TAG sources differ per host: resolved in the host loop (sameProjectSets).
+    if (rule.source_type === 'CIDR' || isSameProjectRule(rule)) continue;
     const setName = sourceSetName(rule);
     if (sets[setName]) continue;
 
@@ -1782,7 +1782,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
           },
           policyInterfaceScope,
           rules,
-          sets: { ...sets, ...(await sameGroupSets(pool, rRes.rows, h.id)) },
+          sets: { ...sets, ...(await sameProjectSets(pool, rRes.rows, h.id)) },
           baseline: { mgmtSshCidrs },
           protectedDestinations,
           ...(await getDockerCompileInput(h.id))

@@ -64,7 +64,7 @@ A **policy set** is a named policy with a **scope**: the hosts it applies to, ch
 
 A policy set can **build on** another one (**Builds on**): rules every server needs, such as SSH from the bastion or monitoring, live in one baseline set, and each deployment of a set built on it puts the baseline's newest approved version on the hosts ahead of the set's own rules, as one ruleset. See [Layering](guide.md#layering-a-shared-baseline-under-several-policy-sets).
 
-When you run many copies of one layout (per customer or project, with names like `worker-1.customer.country.project`), tick **Same project group only** on a rule's tag source: each host then allows only the hosts with that tag in its own project, and one approved policy serves all of them. See [Project groups](guide.md#project-groups-one-policy-for-many-projects-with-the-same-layout).
+When you run many copies of one layout (per customer or project, with names like `worker-1.customer.country.project`), tick **Same project only** on a rule's tag source: each host then allows only the hosts with that tag in its own project, and one approved policy serves all of them. See [Projects](guide.md#projects-one-policy-for-many-projects-with-the-same-layout).
 
 ### 4. Versions and rules: describe the access (`operator` or `admin`)
 

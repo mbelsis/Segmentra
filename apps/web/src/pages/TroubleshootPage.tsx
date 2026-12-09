@@ -805,7 +805,7 @@ export function TroubleshootPage() {
                     <div style={{ marginTop: 12, padding: 12, background: 'white', borderRadius: 4 }}>
                       <div><strong>Protocol:</strong> {ruleInfo.rule.protocol}</div>
                       {ruleInfo.rule.ports && <div><strong>Ports:</strong> {ruleInfo.rule.ports}</div>}
-                      <div><strong>Source:</strong> {selectorText(ruleInfo.rule.sourceType, ruleInfo.rule.sourceValue, names)}{ruleInfo.rule.sourceSameGroup ? ' (same project group only)' : ''}</div>
+                      <div><strong>Source:</strong> {selectorText(ruleInfo.rule.sourceType, ruleInfo.rule.sourceValue, names)}{ruleInfo.rule.sourceSameProject ? ' (same project only)' : ''}</div>
                       {ruleInfo.rule.destinationType && <div><strong>Destination:</strong> {selectorText(ruleInfo.rule.destinationType, ruleInfo.rule.destinationValue, names)}</div>}
                       <div><strong>Direction:</strong> {ruleInfo.rule.direction}</div>
                       {ruleInfo.rule.comment && <div><strong>Comment:</strong> {ruleInfo.rule.comment}</div>}
@@ -901,7 +901,7 @@ export function TroubleshootPage() {
                     <div><strong>Action:</strong> {result.rule.action}</div>
                     <div><strong>Protocol:</strong> {result.rule.protocol}</div>
                     {result.rule.ports && <div><strong>Ports:</strong> {result.rule.ports}</div>}
-                    <div><strong>Source:</strong> {selectorText(result.rule.sourceType, result.rule.sourceValue, names)}{result.rule.sourceSameGroup ? ' (same project group only; this search does not check the group)' : ''}</div>
+                    <div><strong>Source:</strong> {selectorText(result.rule.sourceType, result.rule.sourceValue, names)}{result.rule.sourceSameProject ? ' (same project only; this search does not check the project)' : ''}</div>
                     {result.rule.destinationType && <div><strong>Destination:</strong> {selectorText(result.rule.destinationType, result.rule.destinationValue, names)}</div>}
                     <div><strong>Direction:</strong> {result.rule.direction}</div>
                     {result.rule.comment && <div><strong>Comment:</strong> {result.rule.comment}</div>}
@@ -992,7 +992,7 @@ export function TroubleshootPage() {
                           <td><code>{rule.protocol}</code></td>
                           <td>{rule.ports || '-'}</td>
                           <td>
-                            {selectorText(rule.sourceType, rule.sourceValue, names, ': ')}{rule.sourceSameGroup ? ' (same project group)' : ''}
+                            {selectorText(rule.sourceType, rule.sourceValue, names, ': ')}{rule.sourceSameProject ? ' (same project)' : ''}
                             {rule.destinationType && <div style={{ fontSize: '0.85em', color: '#666' }}>→ {selectorText(rule.destinationType, rule.destinationValue, names, ': ')}</div>}
                           </td>
                           <td>{rule.direction}</td>

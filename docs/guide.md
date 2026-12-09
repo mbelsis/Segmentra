@@ -330,7 +330,7 @@ From then on a deployment of the second set puts both on the hosts as one rulese
 
 ### Project blueprints: one list of who may talk to whom, for every project
 
-**Policies → Project Blueprints** is the simple way to use project groups. Instead of creating tags, auto-tagging rules and one policy set per role by hand, you write one list and Segmentra creates them.
+**Policies → Project Blueprints** is the simple way to use projects. Instead of creating tags, auto-tagging rules and one policy set per role by hand, you write one list and Segmentra creates them.
 
 A blueprint always means **inside the same project**. With the line "worker-1 to pgsql01, tcp 5432", the `pgsql01` of each project accepts only the `worker-1` of its own project.
 
@@ -347,7 +347,7 @@ A blueprint always means **inside the same project**. With the line "worker-1 to
 - **Outside address** is for something fixed outside the projects, for example a monitoring server or a SOC collector.
 - Everything inbound that is not listed is blocked on the servers named in the list. Segmentra's own management SSH always stays open. A server that appears only in the From column gets a policy that allows nothing in.
 
-**2. Which projects.** Tick the project groups the blueprint applies to, or choose "All projects, including ones added later". Hosts without a project group are not covered by blueprints.
+**2. Which projects.** Tick the projects the blueprint applies to, or choose "All projects, including ones added later". Hosts without a project are not covered by blueprints.
 
 **3. Policies.** After **Save**, click **Generate policies**. Segmentra creates, per server name, a tag `bp-<name>`, an auto-tagging rule that gives the tag to every server with that name, and a policy set `<blueprint>: <name>` with a draft version. Nothing is active yet. Then:
 
@@ -371,47 +371,47 @@ A blueprint always means **inside the same project**. With the line "worker-1 to
 - A version that is high-risk by the normal rules (for example a line without ports) makes its deployment need approval, as for any policy.
 - Blueprints are not included in the configuration backup or in policy as code. The policy sets they generated are.
 
-### Project groups: one policy for many projects with the same layout
+### Projects: one policy for many projects with the same layout
 
 Use this when you run several copies of one layout (one per customer, country or project) whose servers have look-alike names but different addresses: `worker-1.customer.country.project1`, `worker-2.customer.country.project1`, `pgsql01.customer.country.project1`, `barman.customer.country.project1`, and the same again for `customer.country2.project1` and `customer.country.project2`. The communication inside each copy is always the same, and copies must not reach each other.
 
-A rule that allows "from tag `worker`" normally means every host with that tag, in every project. With **Same project group only** ticked on the rule's tag source, each host gets only the workers of **its own project**. So the policy is written and approved once and serves every project.
+A rule that allows "from tag `worker`" normally means every host with that tag, in every project. With **Same project only** ticked on the rule's tag source, each host gets only the workers of **its own project**. So the policy is written and approved once and serves every project.
 
-**How a host gets its group.** By default it is everything after the first dot of the hostname: `worker-1.customer.country.project1` and `pgsql01.customer.country.project1` are both in group `customer.country.project1`; `worker1.customer.country.project2` is in `customer.country.project2`. The Inventory shows each host's group under its name. An admin can change the pattern under **Admin → Project groups** (with a preview of the result for the current hostnames).
+**How a host gets its project.** By default it is everything after the first dot of the hostname: `worker-1.customer.country.project1` and `pgsql01.customer.country.project1` are both in project `customer.country.project1`; `worker1.customer.country.project2` is in `customer.country.project2`. The Inventory shows each host's project under its name. An admin can change the pattern under **Admin → Projects** (with a preview of the result for the current hostnames).
 
-**Reviewing the groups before you deploy.** **Inventory → Project Groups** lists every group with the number of hosts and the roles (tags) found in it; click a group to see its hosts, their addresses, tags and whether the group came from the hostname or was set by hand. Hosts without a group are listed separately. A group with a single host is marked, because it is usually a misspelled name. **Show in Hosts list** opens the Hosts tab filtered to that group (the Hosts tab also has a **Filter by Project Group** box). Groups are not stored anywhere: the list is read from the hostnames each time, so it always shows exactly what a deployment will use.
+**Reviewing the projects before you deploy.** **Inventory → Projects** lists every project with the number of hosts and the roles (tags) found in it; click a project to see its hosts, their addresses, tags and whether the project came from the hostname or was set by hand. Hosts without a project are listed separately. A project with a single host is marked, because it is usually a misspelled name. **Show in Hosts list** opens the Hosts tab filtered to that project (the Hosts tab also has a **Filter by Project** box). Projects are not stored anywhere: the list is read from the hostnames each time, so it always shows exactly what a deployment will use.
 
-**A host whose name does not show its project.** In the host form, an admin picks the group in the **Project group** dropdown: *Automatic* (read it from the hostname, the normal choice), one of the existing groups, or *Add a new group...* to type a name. Picking from the list avoids spelling differences. Group names are stored in lower case, so `Project1` and `project1` are the same group; `project1` and `projekt1` are two different groups, which the Project Groups tab makes visible.
+**A host whose name does not show its project.** In the host form, an admin picks the project in the **Project** dropdown: *Automatic* (read it from the hostname, the normal choice), one of the existing projects, or *Add a new project...* to type a name. Picking from the list avoids spelling differences. Project names are stored in lower case, so `Project1` and `project1` are the same project; `project1` and `projekt1` are two different projects, which the Projects tab makes visible.
 
 **Setting it up**
 
 1. **Roles from names.** Create one tag per role (`worker`, `pgsql`, `barman`) and an auto-tagging rule for each (Inventory → Auto-Tagging), for example hostname matches `^worker-?[0-9]+\.` → `worker`, `^pgsql` → `pgsql`, `^barman\.` → `barman`.
-2. **One policy set per role**, scoped to the role tag. In each, add the rules with a tag source and tick **Same project group only**:
+2. **One policy set per role**, scoped to the role tag. In each, add the rules with a tag source and tick **Same project only**:
 
    | Policy set (scope) | Rule |
    |---|---|
-   | `workers` (tag `worker`) | ALLOW tcp/xxx from tag `worker`, same project group only |
-   | `postgres` (tag `pgsql`) | ALLOW tcp/5432 from tag `worker`, same project group only |
-   | `barman` (tag `barman`) | ALLOW tcp/xxx from tag `pgsql`, same project group only |
+   | `workers` (tag `worker`) | ALLOW tcp/xxx from tag `worker`, same project only |
+   | `postgres` (tag `pgsql`) | ALLOW tcp/5432 from tag `worker`, same project only |
+   | `barman` (tag `barman`) | ALLOW tcp/xxx from tag `pgsql`, same project only |
 
 3. Traffic from fixed places outside the project (monitoring, the SOC) goes in a baseline policy set that these sets **build on** (see Layering above), with ordinary CIDR sources.
-4. Check **Inventory → Project Groups**: every project should show the hosts and roles you expect.
+4. Check **Inventory → Projects**: every project should show the hosts and roles you expect.
 5. Submit, get each version approved, deploy.
 
 **Day to day**
 
-- **A new project:** add or discover its servers. They get their role tags and their group from their names. Create a deployment of the already approved versions for them; no new policy and no new rule approval. (A host that joined a tag after the version was approved needs the usual deployment approval.)
+- **A new project:** add or discover its servers. They get their role tags and their project from their names. Create a deployment of the already approved versions for them; no new policy and no new rule approval. (A host that joined a tag after the version was approved needs the usual deployment approval.)
 - **A server added to an existing project:** the other servers of that project are listed under **Out-of-date policies** on the Dashboard, because their rules do not contain the new address yet. **Redeploy…** brings them up to date. Servers of other projects are not affected.
 - **Changing the template:** edit the rule in a new version, get it approved once, deploy it to all projects.
 
 **What to know**
 
-- The option exists on **tag** sources only, and compares the group of the tagged host with the group of the host the rule is deployed on.
-- A host **without a group** (its name does not match the pattern and no group was set by hand) gets no addresses for such a rule: the rule allows nothing there. It never falls back to "every host with the tag".
-- The group comes from the hostname, so **renaming a host moves it to another project's rules at the next deployment**. Nothing changes on a firewall by itself: the affected hosts are listed as out of date. The same holds when an admin changes the pattern or a host's group; both are in the Audit Log.
+- The option exists on **tag** sources only, and compares the project of the tagged host with the project of the host the rule is deployed on.
+- A host **without a project** (its name does not match the pattern and no project was set by hand) gets no addresses for such a rule: the rule allows nothing there. It never falls back to "every host with the tag".
+- The project comes from the hostname, so **renaming a host moves it to another project's rules at the next deployment**. Nothing changes on a firewall by itself: the affected hosts are listed as out of date. The same holds when an admin changes the pattern or a host's project; both are in the Audit Log.
 - Ticking or clearing the option changes the rule, so it needs a new approved version like any other rule change.
-- Preview, safety check, policy tests, the connection simulation and Active Rules all resolve the source for the host in question. **Search by IP** lists such rules for an address without checking the group, and says so.
-- Kubernetes generation skips these rules with a warning (a namespace has no project group).
+- Preview, safety check, policy tests, the connection simulation and Active Rules all resolve the source for the host in question. **Search by IP** lists such rules for an address without checking the project, and says so.
+- Kubernetes generation skips these rules with a warning (a namespace has no project).
 
 ---
 

@@ -44,8 +44,8 @@ const ruleSchema = z.object({
   ports: portsSchema.or(z.literal('')).nullable().optional(),
   sourceType: sourceTypeSchema,
   sourceValue: z.string().trim().min(1),
-  // TAG sources: only the tagged hosts in the project group of the host the rule is deployed on (migration 063)
-  sourceSameGroup: z.boolean().default(false),
+  // TAG sources: only the tagged hosts in the project of the host the rule is deployed on (migration 063)
+  sourceSameProject: z.boolean().default(false),
   // FORWARD rules only (required there)
   destinationType: destinationTypeSchema.nullable().optional(),
   destinationValue: z.string().trim().min(1).nullable().optional(),
@@ -66,7 +66,7 @@ const ruleUpdateSchema = z.object({
   ports: portsSchema.or(z.literal('')).nullable(),
   sourceType: sourceTypeSchema,
   sourceValue: z.string().trim().min(1),
-  sourceSameGroup: z.boolean(),
+  sourceSameProject: z.boolean(),
   destinationType: destinationTypeSchema.nullable(),
   destinationValue: z.string().trim().min(1).nullable(),
   logMode: z.enum(['NONE', 'LOG', 'LOG_RATE_LIMITED']),
@@ -86,7 +86,7 @@ const UPDATE_COLUMNS: Record<string, { column: string; nullable: boolean }> = {
   ports: { column: 'ports', nullable: true },
   sourceType: { column: 'source_type', nullable: false },
   sourceValue: { column: 'source_value', nullable: false },
-  sourceSameGroup: { column: 'source_same_group', nullable: false },
+  sourceSameProject: { column: 'source_same_project', nullable: false },
   destinationType: { column: 'destination_type', nullable: true },
   destinationValue: { column: 'destination_value', nullable: true },
   logMode: { column: 'log_mode', nullable: false },
@@ -153,7 +153,7 @@ policyRulesRouter.post('/policy-versions/:versionId/rules', requireRole('operato
     ports: b.ports ?? null,
     sourceType: b.sourceType,
     sourceValue: b.sourceValue,
-    sourceSameGroup: b.sourceSameGroup,
+    sourceSameProject: b.sourceSameProject,
     direction: b.direction,
     destinationType: b.destinationType ?? null,
     destinationValue: b.destinationValue ?? null
@@ -178,7 +178,7 @@ policyRulesRouter.post('/policy-versions/:versionId/rules', requireRole('operato
         `INSERT INTO policy_rules
           (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, comment,
            use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-           destination_type, destination_value, source_same_group)
+           destination_type, destination_value, source_same_project)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          RETURNING *`,
         [
@@ -198,7 +198,7 @@ policyRulesRouter.post('/policy-versions/:versionId/rules', requireRole('operato
           b.interfaceScopeNames ?? null,
           isForward ? b.destinationType : null,
           isForward ? b.destinationValue : null,
-          b.sourceSameGroup
+          b.sourceSameProject
         ]
       );
       await recordPolicyVersionEditor(client, versionId, req.auth!.userId);
@@ -251,7 +251,7 @@ policyRulesRouter.put('/policy-rules/:ruleId', requireRole('operator', 'admin'),
         ports: (presentKeys.includes('ports') ? b.ports : cur.ports) as string | null,
         sourceType: (presentKeys.includes('sourceType') ? b.sourceType : cur.source_type) as string,
         sourceValue: (presentKeys.includes('sourceValue') ? b.sourceValue : cur.source_value) as string,
-        sourceSameGroup: (presentKeys.includes('sourceSameGroup') ? b.sourceSameGroup : cur.source_same_group) as boolean,
+        sourceSameProject: (presentKeys.includes('sourceSameProject') ? b.sourceSameProject : cur.source_same_project) as boolean,
         direction: (presentKeys.includes('direction') ? b.direction : cur.direction ?? 'IN') as string,
         destinationType: (presentKeys.includes('destinationType') ? b.destinationType : cur.destination_type) as string | null,
         destinationValue: (presentKeys.includes('destinationValue') ? b.destinationValue : cur.destination_value) as string | null

@@ -117,7 +117,7 @@ export async function versionContentHash(db: Queryable, versionId: string): Prom
   const rules = await db.query(
     `SELECT order_index, direction, action, protocol, ports, source_type, source_value, destination_type, destination_value,
             log_mode, comment, use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names,
-            source_same_group
+            source_same_project
        FROM policy_rules WHERE policy_version_id = $1 ORDER BY ${RULE_ORDER_SQL}`,
     [versionId]
   );
@@ -127,9 +127,9 @@ export async function versionContentHash(db: Queryable, versionId: string): Prom
       Number(r.order_index), r.direction ?? 'IN', r.action, r.protocol, r.ports ?? null, r.source_type, r.source_value,
       r.destination_type ?? null, r.destination_value ?? null, r.log_mode ?? 'NONE', r.comment ?? null,
       r.use_policy_interface_scope !== false, r.interface_scope_type ?? null, r.interface_scope_roles ?? null, r.interface_scope_names ?? null,
-      // "Same project group only" (migration 063) is part of what is approved. Added only when set, so the hashes
+      // "Same project only" (migration 063) is part of what is approved. Added only when set, so the hashes
       // of versions without such a rule are unchanged.
-      ...(r.source_same_group === true ? ['same_group'] : []),
+      ...(r.source_same_project === true ? ['same_group'] : []),
     ]),
     ...(baseSetId ? { basePolicySetId: baseSetId } : {}),
   });

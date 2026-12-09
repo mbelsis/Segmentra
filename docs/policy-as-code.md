@@ -99,7 +99,7 @@ spec:
       protocol: tcp
       ports: "5432"
       source: { type: TAG, name: app-servers }
-      sameProjectGroup: true   # optional, TAG sources only: only the tagged hosts in the host's own project group
+      sameProject: true   # optional, TAG sources only: only the tagged hosts in the host's own project
       log: LOG                 # NONE (default), LOG or LOG_RATE_LIMITED
     - order: 30
       direction: FORWARD       # gateways: needs a destination

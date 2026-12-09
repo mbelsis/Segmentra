@@ -25,7 +25,7 @@ type HostPolicy = {
     ports: string | null;
     sourceType: string;
     sourceValue: string;
-    sourceSameGroup?: boolean;
+    sourceSameProject?: boolean;
     destinationType: string | null;
     destinationValue: string | null;
     direction: string;
@@ -262,7 +262,7 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
               </td>
               <td><code>{r.protocol}</code></td>
               <td>{r.ports ? <code>{r.ports}</code> : <span className="active-rules-muted">any</span>}</td>
-              <td>{describeSelector(r.sourceType, r.sourceValue, maps)}{r.sourceSameGroup ? <span title="Only the hosts with this tag in this host's own project group" style={{ color: '#2f4a6d' }}> (same project group)</span> : null}</td>
+              <td>{describeSelector(r.sourceType, r.sourceValue, maps)}{r.sourceSameProject ? <span title="Only the hosts with this tag in this host's own project" style={{ color: '#2f4a6d' }}> (same project)</span> : null}</td>
               <td>{r.direction === 'FORWARD' ? describeSelector(r.destinationType, r.destinationValue, maps) : <span className="active-rules-muted">this host</span>}</td>
               <td>{r.comment || <span className="active-rules-muted">-</span>}</td>
             </tr>

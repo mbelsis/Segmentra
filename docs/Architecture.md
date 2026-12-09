@@ -562,7 +562,7 @@ The tables below list the main columns; migrations 033–050 added, among others
 - `hostname` (text, unique)
 - `mgmt_ip` (inet)
 - `ssh_port` (int, default 22) — SSH port for deployments
-- `group_override` (text, nullable; migration 063) — project group set by hand; NULL = derived from the hostname (see [Project Groups](#project-groups)). Admin only
+- `project_override` (text, nullable; migration 063) — project set by hand; NULL = derived from the hostname (see [Projects](#projects)). Admin only
 - `ssh_listen_port` (int, nullable; migration 061) — the port sshd listens on when Segmentra reaches the host through a port forward; NULL = `ssh_port`. The management SSH baseline opens this port. Admin only
 - `environment` (text)
 - `os_family` (text)
@@ -1244,31 +1244,31 @@ A policy set can build on one base set (`policy_sets.base_policy_set_id`; one le
 - **Expiry:** a REVERT copies the previous deployment's base version, and "same version" also compares it.
 - **Not layer-aware:** policy-as-code documents, the configuration backup, Kubernetes generation, IoT coverage, the excessive-rules audit and recommendation de-duplication.
 
-### Project Groups
+### Projects
 
-For fleets made of many copies of one layout (`worker-1.customer.country.project1`, `pgsql01.customer.country.project1`, `worker-1.customer.country2.project1`, ...): one approved policy serves every copy, and no copy is opened to another. `services/host-groups.ts`, migration 063.
+For fleets made of many copies of one layout (`worker-1.customer.country.project1`, `pgsql01.customer.country.project1`, `worker-1.customer.country2.project1`, ...): one approved policy serves every copy, and no copy is opened to another. `services/host-projects.ts`, migration 063.
 
-- **Group of a host:** `hosts.group_override` (admin only), else what the regular expression in `system_settings.host_group_pattern` captures from the lower-cased hostname (default `^[^.]+\.(.+)$`: everything after the first dot), else none. It is computed only by the SQL function `segmentra_host_group(hostname, group_override)`, never in application code, so every compile site agrees.
-- **The rule option:** `policy_rules.source_same_group` (API `sourceSameGroup`, TAG sources only; a CHECK constraint and `validateRuleSemantics` refuse it elsewhere). On the host a rule is compiled for, the source is the enabled hosts carrying the tag whose group equals that host's group. A host without a group gets an empty set: the rule matches nothing there.
-- **Compile:** address sets are shared by all hosts of a compile, except these. `sourceSetName` gives same-group sources their own set name (`src_tag_<id>_grp`), the shared loop skips them, and each host compiles with `{ ...sets, ...(await sameGroupSets(db, rules, hostId)) }`. `generateBundle`, the render preview and the out-of-date check build this identically (same hashes); the safety check, policy tests and their analysis, and the connection simulation resolve the source for the host in question. Search by IP reports such rules without checking the group. Kubernetes generation skips them with a warning.
+- **Project of a host:** `hosts.project_override` (admin only), else what the regular expression in `system_settings.host_project_pattern` captures from the lower-cased hostname (default `^[^.]+\.(.+)$`: everything after the first dot), else none. It is computed only by the SQL function `segmentra_host_project(hostname, project_override)`, never in application code, so every compile site agrees.
+- **The rule option:** `policy_rules.source_same_project` (API `sourceSameProject`, TAG sources only; a CHECK constraint and `validateRuleSemantics` refuse it elsewhere). On the host a rule is compiled for, the source is the enabled hosts carrying the tag whose project equals that host's project. A host without a project gets an empty set: the rule matches nothing there.
+- **Compile:** address sets are shared by all hosts of a compile, except these. `sourceSetName` gives same-project sources their own set name (`src_tag_<id>_grp`), the shared loop skips them, and each host compiles with `{ ...sets, ...(await sameProjectSets(db, rules, hostId)) }`. `generateBundle`, the render preview and the out-of-date check build this identically (same hashes); the safety check, policy tests and their analysis, and the connection simulation resolve the source for the host in question. Search by IP reports such rules without checking the project. Kubernetes generation skips them with a warning.
 - **Approvals:** the flag is part of `versionContentHash` (and of the policy-test `rules_hash`), added only when set, so hashes of versions without it are unchanged.
 - **Staleness:** a renamed host, a changed override or a changed pattern changes what the recompile produces, so the affected hosts are listed as out of date; nothing deploys automatically.
-- **Carried by:** version clone, template rules and instantiation, policy diff, policy as code (`sameProjectGroup`), backup (`sourceSameGroup`, `groupOverride`, `hostGroupPattern`).
-- **Admin:** `GET`/`PUT /admin/host-group-setting` and `POST /admin/host-group-setting/preview` (`{ pattern }`; `400 invalid_pattern` unless it is a valid PostgreSQL regular expression with a capture group; audit `HOST_GROUP_PATTERN_UPDATE`). Host list and detail return `project_group`.
-- **Not group-aware:** FORWARD destinations, VLAN and HOST sources, IoT coverage, the excessive-rules audit, recommendations.
+- **Carried by:** version clone, template rules and instantiation, policy diff, policy as code (`sameProject`), backup (`sourceSameProject`, `projectOverride`, `hostProjectPattern`).
+- **Admin:** `GET`/`PUT /admin/host-project-setting` and `POST /admin/host-project-setting/preview` (`{ pattern }`; `400 invalid_pattern` unless it is a valid PostgreSQL regular expression with a capture group; audit `HOST_PROJECT_PATTERN_UPDATE`). Host list and detail return `project_project`.
+- **Not project-aware:** FORWARD destinations, VLAN and HOST sources, IoT coverage, the excessive-rules audit, recommendations.
 
-- **Review:** `GET /hosts/project-groups/overview` returns every group with its hosts and tag counts and the hosts without a group, computed live with the same SQL function (there is no groups table); `GET /hosts?group=` / `?nogroup=true` filter the host list. UI: Inventory → Project Groups.
+- **Review:** `GET /hosts/projects/overview` returns every project with its hosts and tag counts and the hosts without a project, computed live with the same SQL function (there is no projects table); `GET /hosts?project=` / `?noproject=true` filter the host list. UI: Inventory → Projects.
 
 ### Project Blueprints
 
-A blueprint is a convenience layer over project groups; the compiler and the deployment path do not know about it. `services/project-blueprints.ts`, `routes/project-blueprints.ts`, migration 064.
+A blueprint is a convenience layer over projects; the compiler and the deployment path do not know about it. `services/project-blueprints.ts`, `routes/project-blueprints.ts`, migration 064.
 
-- **Data:** `project_blueprints` (name, `all_groups`, `generated_at`, `generated_hash`), `project_blueprint_lines` (position, from/to as `NAME` or `CIDR`, protocol, ports, comment), `project_blueprint_groups` (the selected project groups), and `policy_sets.blueprint_id` / `blueprint_role` marking the policy sets a blueprint generated.
+- **Data:** `project_blueprints` (name, `all_projects`, `generated_at`, `generated_hash`), `project_blueprint_lines` (position, from/to as `NAME` or `CIDR`, protocol, ports, comment), `project_blueprint_projects` (the selected projects), and `policy_sets.blueprint_id` / `blueprint_role` marking the policy sets a blueprint generated.
 - **Server name:** the hostname up to the first dot, lower case; a trailing `*` matches any ending. `lineProblems` refuses a blueprint in which one name covers another, because a host takes its rules from one policy set.
-- **Generate** (`POST /project-blueprints/:id/generate`, operator/admin, one transaction): per name a tag `bp-<name>` and a tag rule on the hostname; per name a policy-as-code document (inbound ALLOW on the destination; a server-name source is a TAG source with `sameProjectGroup: true`; outside addresses are CIDR; server → outside address is an OUT ALLOW) applied with `applyPolicy`, which creates the policy set or a DRAFT version and is idempotent. Tag rules are evaluated right after the commit. Non-admins pass the credential-scope guard.
+- **Generate** (`POST /project-blueprints/:id/generate`, operator/admin, one transaction): per name a tag `bp-<name>` and a tag rule on the hostname; per name a policy-as-code document (inbound ALLOW on the destination; a server-name source is a TAG source with `sameProject: true`; outside addresses are CIDR; server → outside address is an OUT ALLOW) applied with `applyPolicy`, which creates the policy set or a DRAFT version and is idempotent. Tag rules are evaluated right after the commit. Non-admins pass the credential-scope guard.
 - **Approval and deployment:** unchanged. The page calls `submit-approval`, `approve` and `POST /deployments` once per generated policy set; separation of duties, high-risk approval, scope approval for hosts that joined after approval, and the readiness check all apply.
-- **Overview** (`GET /project-blueprints/:id`): per name the policy set, its draft / pending / deployable versions and the hosts in the selected groups (with whether the tag is already assigned); per project the names without a server and the servers the list does not name.
-- **Not covered:** hosts without a project group; backup and policy as code (the generated policy sets are covered, the list is not); layering is set on the generated policy sets by hand.
+- **Overview** (`GET /project-blueprints/:id`): per name the policy set, its draft / pending / deployable versions and the hosts in the selected projects (with whether the tag is already assigned); per project the names without a server and the servers the list does not name.
+- **Not covered:** hosts without a project; backup and policy as code (the generated policy sets are covered, the list is not); layering is set on the generated policy sets by hand.
 
 ### Safety Guardrails
 

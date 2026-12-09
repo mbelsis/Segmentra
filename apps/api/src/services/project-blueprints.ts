@@ -1,13 +1,13 @@
 /**
  * Project blueprints (migration 064): one list of allowed communications between servers of the same project,
- * written by server name, applied to the project groups the user selects.
+ * written by server name, applied to the projects the user selects.
  *
  * A blueprint adds no enforcement logic. "Generate" turns the list into things Segmentra already has:
  *   - per server name: a tag `bp-<name>` and an auto-tagging rule (hostname starts with `<name>.`);
  *   - per server name: a policy set scoped to that tag, created or given a new DRAFT version through the
  *     policy-as-code import (`applyPolicy`), so it is idempotent and never approves anything;
- *   - a line "A -> B" becomes, on B's policy set, ALLOW from tag `bp-A` with "same project group only"
- *     (services/host-groups.ts), so each B only admits the A of its own project.
+ *   - a line "A -> B" becomes, on B's policy set, ALLOW from tag `bp-A` with "same project only"
+ *     (services/host-projects.ts), so each B only admits the A of its own project.
  * Approval and deployment stay the ordinary ones; the UI only loops over the generated versions.
  *
  * A "server name" is the hostname up to the first dot, lower case. A trailing `*` matches any ending
@@ -17,7 +17,7 @@ import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 
 import { pool } from '../db/pool.js';
-import { hostGroupSql } from './host-groups.js';
+import { hostProjectSql } from './host-projects.js';
 import { isValidCidr, isValidPortSpec } from './ip-utils.js';
 import { applyPolicy, ImportError, normalizeDocument, POLICY_API_VERSION, type ApplyResult } from './policy-as-code.js';
 import { credentialScopedIds } from './ssh-credentials.js';
@@ -146,7 +146,7 @@ export function policyDocumentFor(blueprintName: string, policySetName: string, 
     if (l.toType === 'NAME' && l.toValue === serverName) {
       // Inbound on the destination; a server-name source is narrowed to the destination's own project.
       push(l.fromType === 'NAME'
-        ? { ...base, direction: 'IN', source: { type: 'TAG', name: tagNameFor(l.fromValue) }, sameProjectGroup: true, comment: l.comment ?? `${l.fromValue} to ${l.toValue}` }
+        ? { ...base, direction: 'IN', source: { type: 'TAG', name: tagNameFor(l.fromValue) }, sameProject: true, comment: l.comment ?? `${l.fromValue} to ${l.toValue}` }
         : { ...base, direction: 'IN', source: { type: 'CIDR', value: l.fromValue }, comment: l.comment ?? `${l.fromValue} to ${l.toValue}` });
     }
     if (l.fromType === 'NAME' && l.fromValue === serverName && l.toType === 'CIDR') {
@@ -162,14 +162,14 @@ export function policyDocumentFor(blueprintName: string, policySetName: string, 
   };
 }
 
-export async function loadBlueprint(db: Queryable, id: string): Promise<{ blueprint: any; lines: BlueprintLine[]; groups: string[] } | null> {
+export async function loadBlueprint(db: Queryable, id: string): Promise<{ blueprint: any; lines: BlueprintLine[]; projects: string[] } | null> {
   const bp = (await db.query(`SELECT * FROM project_blueprints WHERE id::text = $1`, [id])).rows[0];
   if (!bp) return null;
   const lines = (await db.query(
     `SELECT from_type, from_value, to_type, to_value, protocol, ports, comment FROM project_blueprint_lines WHERE blueprint_id = $1 ORDER BY position, id`, [bp.id]
   )).rows.map((r) => ({ fromType: r.from_type, fromValue: r.from_value, toType: r.to_type, toValue: r.to_value, protocol: r.protocol, ports: r.ports, comment: r.comment }));
-  const groups = (await db.query(`SELECT group_name FROM project_blueprint_groups WHERE blueprint_id = $1 ORDER BY group_name`, [bp.id])).rows.map((r) => r.group_name);
-  return { blueprint: bp, lines, groups };
+  const projects = (await db.query(`SELECT project_name FROM project_blueprint_projects WHERE blueprint_id = $1 ORDER BY project_name`, [bp.id])).rows.map((r) => r.project_name);
+  return { blueprint: bp, lines, projects };
 }
 
 export async function replaceLines(db: Queryable, blueprintId: string, lines: BlueprintLine[]): Promise<void> {
@@ -184,10 +184,10 @@ export async function replaceLines(db: Queryable, blueprintId: string, lines: Bl
   }
 }
 
-export async function replaceGroups(db: Queryable, blueprintId: string, groups: string[]): Promise<void> {
-  await db.query(`DELETE FROM project_blueprint_groups WHERE blueprint_id = $1`, [blueprintId]);
-  for (const g of [...new Set(groups.map((x) => x.trim().toLowerCase()).filter(Boolean))]) {
-    await db.query(`INSERT INTO project_blueprint_groups (blueprint_id, group_name) VALUES ($1, $2)`, [blueprintId, g]);
+export async function replaceProjects(db: Queryable, blueprintId: string, projects: string[]): Promise<void> {
+  await db.query(`DELETE FROM project_blueprint_projects WHERE blueprint_id = $1`, [blueprintId]);
+  for (const g of [...new Set(projects.map((x) => x.trim().toLowerCase()).filter(Boolean))]) {
+    await db.query(`INSERT INTO project_blueprint_projects (blueprint_id, project_name) VALUES ($1, $2)`, [blueprintId, g]);
   }
 }
 
@@ -301,11 +301,11 @@ export async function generateFromBlueprint(client: PoolClient, blueprintId: str
 export async function blueprintOverview(db: Queryable, id: string) {
   const loaded = await loadBlueprint(db, id);
   if (!loaded) return null;
-  const { blueprint, lines, groups } = loaded;
+  const { blueprint, lines, projects } = loaded;
   const names = namesOf(lines);
 
   const hosts = (await db.query(
-    `SELECT h.id, h.hostname, host(h.mgmt_ip) AS mgmt_ip, h.enabled, ${hostGroupSql('h')} AS project_group,
+    `SELECT h.id, h.hostname, host(h.mgmt_ip) AS mgmt_ip, h.enabled, ${hostProjectSql('h')} AS project_project,
             COALESCE(array_agg(t.name) FILTER (WHERE t.id IS NOT NULL), '{}') AS tags
        FROM hosts h
        LEFT JOIN host_tags ht ON ht.host_id = h.id
@@ -313,9 +313,9 @@ export async function blueprintOverview(db: Queryable, id: string) {
       GROUP BY h.id
       ORDER BY h.hostname`
   )).rows;
-  const allGroups = new Map<string, number>();
-  for (const h of hosts) if (h.project_group) allGroups.set(h.project_group, (allGroups.get(h.project_group) ?? 0) + 1);
-  const selected = blueprint.all_groups ? [...allGroups.keys()].sort() : groups;
+  const allProjects = new Map<string, number>();
+  for (const h of hosts) if (h.project_project) allProjects.set(h.project_project, (allProjects.get(h.project_project) ?? 0) + 1);
+  const selected = blueprint.all_projects ? [...allProjects.keys()].sort() : projects;
   const selectedSet = new Set(selected);
 
   const nameOfHost = (hostname: string) => {
@@ -336,7 +336,7 @@ export async function blueprintOverview(db: Queryable, id: string) {
     const set = setByName.get(name);
     const versions: any[] = set?.versions ?? [];
     const pick = (...statuses: string[]) => versions.find((v) => statuses.includes(v.status)) ?? null;
-    const covered = hosts.filter((h) => h.project_group && selectedSet.has(h.project_group) && nameOfHost(h.hostname) === name);
+    const covered = hosts.filter((h) => h.project_project && selectedSet.has(h.project_project) && nameOfHost(h.hostname) === name);
     return {
       name,
       tag: tagNameFor(name),
@@ -348,47 +348,47 @@ export async function blueprintOverview(db: Queryable, id: string) {
       deployable: pick('APPROVED', 'DEPLOYED'),
       inbound: lines.filter((l) => l.toType === 'NAME' && l.toValue === name).length,
       hosts: covered.map((h) => ({
-        id: h.id, hostname: h.hostname, mgmtIp: h.mgmt_ip, enabled: h.enabled, group: h.project_group,
+        id: h.id, hostname: h.hostname, mgmtIp: h.mgmt_ip, enabled: h.enabled, project: h.project_project,
         // false until the auto-tagging rule has run for this host (a few minutes at most, or disabled hosts)
         tagged: (h.tags as string[]).includes(tagNameFor(name))
       }))
     };
   });
 
-  const projects = selected.map((group) => {
-    const inGroup = hosts.filter((h) => h.project_group === group);
+  const projectCheck = selected.map((project) => {
+    const inProject = hosts.filter((h) => h.project_project === project);
     return {
-      group,
-      hostCount: inGroup.length,
-      missingNames: names.filter((n) => !inGroup.some((h) => nameOfHost(h.hostname) === n)),
-      notCovered: inGroup.filter((h) => !nameOfHost(h.hostname)).map((h) => h.hostname)
+      project,
+      hostCount: inProject.length,
+      missingNames: names.filter((n) => !inProject.some((h) => nameOfHost(h.hostname) === n)),
+      notCovered: inProject.filter((h) => !nameOfHost(h.hostname)).map((h) => h.hostname)
     };
   });
 
   return {
     blueprint: {
-      id: blueprint.id, name: blueprint.name, description: blueprint.description, allGroups: blueprint.all_groups,
+      id: blueprint.id, name: blueprint.name, description: blueprint.description, allProjects: blueprint.all_projects,
       createdAt: blueprint.created_at, updatedAt: blueprint.updated_at, generatedAt: blueprint.generated_at,
       // the list was edited after the policies were generated from it
       generatedCurrent: !!blueprint.generated_hash && blueprint.generated_hash === linesHash(lines)
     },
     lines,
-    groups,
-    availableGroups: [...allGroups.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, hostCount]) => ({ name, hostCount })),
+    projects,
+    availableProjects: [...allProjects.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, hostCount]) => ({ name, hostCount })),
     // server names that exist in the inventory, to pick from
     knownServerNames: [...new Set(hosts.map((h) => serverNameOf(h.hostname)))].sort(),
     serverNames,
-    projects,
+    projectCheck,
     noLongerInList: sets.filter((s) => !names.includes(s.blueprint_role)).map((s) => ({ serverName: s.blueprint_role, policySetId: s.id, policySetName: s.name })),
-    hostsWithoutGroup: hosts.filter((h) => !h.project_group && nameOfHost(h.hostname)).map((h) => h.hostname)
+    hostsWithoutProject: hosts.filter((h) => !h.project_project && nameOfHost(h.hostname)).map((h) => h.hostname)
   };
 }
 
 export async function listBlueprints(db: Queryable = pool) {
   return (await db.query(
-    `SELECT b.id, b.name, b.description, b.all_groups AS "allGroups", b.updated_at AS "updatedAt", b.generated_at AS "generatedAt",
+    `SELECT b.id, b.name, b.description, b.all_projects AS "allProjects", b.updated_at AS "updatedAt", b.generated_at AS "generatedAt",
             (SELECT count(*)::int FROM project_blueprint_lines l WHERE l.blueprint_id = b.id) AS "lineCount",
-            (SELECT count(*)::int FROM project_blueprint_groups g WHERE g.blueprint_id = b.id) AS "groupCount",
+            (SELECT count(*)::int FROM project_blueprint_projects g WHERE g.blueprint_id = b.id) AS "projectCount",
             (SELECT count(*)::int FROM policy_sets ps WHERE ps.blueprint_id = b.id) AS "policySetCount"
        FROM project_blueprints b ORDER BY lower(b.name)`
   )).rows;

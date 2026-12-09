@@ -12,7 +12,7 @@ import {
   portSpecIncludes,
 } from './ip-utils.js';
 import { createSourceResolver } from './source-resolver.js';
-import { isSameGroupRule, sameGroupSets, sourceSetName } from './host-groups.js';
+import { isSameProjectRule, sameProjectSets, sourceSetName } from './host-projects.js';
 import { getManagementVlanCidrs, isManagementVlanError } from './management-vlan.js';
 import { addDestinationSets, compilerDestination, getProtectedDestinations } from './forward-rules.js';
 import { getDockerCompileInput } from './swarm.js';
@@ -147,11 +147,11 @@ export async function checkDeploymentSafety(params: {
   const forwardRows: any[] = [];
   const sets: Record<string, string[]> = {};
   for (const r of rulesRes.rows as any[]) {
-    // "Same project group only" sources differ per host: resolved in the host loop below.
-    const sameGroup = isSameGroupRule(r);
-    const addrs = sameGroup ? [] : await resolve(r.source_type, r.source_value);
+    // "Same project only" sources differ per host: resolved in the host loop below.
+    const sameProject = isSameProjectRule(r);
+    const addrs = sameProject ? [] : await resolve(r.source_type, r.source_value);
     const setName = sourceSetName(r);
-    if (r.source_type !== 'CIDR' && !sameGroup) sets[setName] = addrs;
+    if (r.source_type !== 'CIDR' && !sameProject) sets[setName] = addrs;
     if (r.direction === 'FORWARD') {
       forwardRows.push(r);
       continue;
@@ -167,7 +167,7 @@ export async function checkDeploymentSafety(params: {
       sourceValue: r.source_value,
       comment: r.comment,
       addrs,
-      sameGroup,
+      sameProject,
       usePolicyInterfaceScope: Boolean(r.use_policy_interface_scope),
       interfaceScope: scopeOf(r.interface_scope_type, r.interface_scope_roles, r.interface_scope_names),
     });
@@ -194,10 +194,10 @@ export async function checkDeploymentSafety(params: {
     // The port sshd listens on (hosts behind a port forward: ssh_listen_port), which is what the baseline rule opens.
     const sshPort = Number(host.ssh_listen_port) || Number(host.ssh_port) || 22;
 
-    // This host's "same project group only" sets, and the rules as they evaluate on this host.
-    const groupSets = await sameGroupSets(pool, rulesRes.rows as any[], host.id);
-    const hostRules: EvalRule[] = evalRules.map((r) => r.sameGroup
-      ? { ...r, addrs: (groupSets[sourceSetName({ source_type: r.sourceType, source_value: r.sourceValue, source_same_group: true })] ?? []).map((a) => hostIpOnly(a)).filter((a): a is string => !!a) }
+    // This host's "same project only" sets, and the rules as they evaluate on this host.
+    const projectSets = await sameProjectSets(pool, rulesRes.rows as any[], host.id);
+    const hostRules: EvalRule[] = evalRules.map((r) => r.sameProject
+      ? { ...r, addrs: (projectSets[sourceSetName({ source_type: r.sourceType, source_value: r.sourceValue, source_same_project: true })] ?? []).map((a) => hostIpOnly(a)).filter((a): a is string => !!a) }
       : r);
 
     // 1) The policy must compile for this host at all (incl. FORWARD rules and protected devices).
@@ -227,7 +227,7 @@ export async function checkDeploymentSafety(params: {
           // Same interface-scope resolution as the deployment compile (routes/deployments.ts).
           usePolicyInterfaceScope: r.usePolicyInterfaceScope,
           interfaceScope: r.interfaceScope,
-          remote: r.sourceType === 'CIDR' ? { kind: 'CIDR' as const } : { kind: 'SET' as const, setName: sourceSetName({ source_type: r.sourceType, source_value: r.sourceValue, source_same_group: r.sameGroup }) },
+          remote: r.sourceType === 'CIDR' ? { kind: 'CIDR' as const } : { kind: 'SET' as const, setName: sourceSetName({ source_type: r.sourceType, source_value: r.sourceValue, source_same_project: r.sameProject }) },
         })) as PolicyRule[]).concat(forwardRows.map((r: any) => ({
           id: r.id,
           orderIndex: Number(r.order_index),
@@ -244,7 +244,7 @@ export async function checkDeploymentSafety(params: {
           remote: r.source_type === 'CIDR' ? { kind: 'CIDR' as const } : { kind: 'SET' as const, setName: sourceSetName(r) },
           ...compilerDestination(r),
         }))),
-        sets: { ...sets, ...groupSets },
+        sets: { ...sets, ...projectSets },
         baseline: { mgmtSshCidrs },
         protectedDestinations,
         ...(await getDockerCompileInput(host.id)),
@@ -319,8 +319,8 @@ type EvalRule = {
   sourceValue: string;
   comment: string | null;
   addrs: string[];
-  /** TAG source limited to the host's own project group (addrs are filled per host). */
-  sameGroup: boolean;
+  /** TAG source limited to the host's own project (addrs are filled per host). */
+  sameProject: boolean;
   usePolicyInterfaceScope: boolean;
   interfaceScope?: InterfaceScope;
 };
@@ -331,7 +331,7 @@ function protoCoversTcp(protocol: string): boolean {
 
 function describe(r: EvalRule): string {
   const ports = r.ports ? `/${r.ports}` : '';
-  return `${r.sourceType}:${r.sourceValue}${r.sameGroup ? ' (same project group)' : ''} ${r.protocol}${ports}`;
+  return `${r.sourceType}:${r.sourceValue}${r.sameProject ? ' (same project)' : ''} ${r.protocol}${ports}`;
 }
 
 function firstMatch(rules: EvalRule[], pred: (r: EvalRule) => boolean): EvalRule | undefined {
