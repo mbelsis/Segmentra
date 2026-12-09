@@ -297,14 +297,8 @@ export function PolicySetsPage() {
             <div className="form-group">
               <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <input type="checkbox" checked={formIsAddon} onChange={(e) => setFormIsAddon(e.target.checked)} style={{ width: 'auto' }} />
-                Add-on policy: add these rules to the servers' other policies
+                Additive: add this policy along with any other rules the servers run
               </label>
-              <small style={{ color: '#666', fontSize: '0.85em' }}>
-                Use this for extra rules per tag, VLAN or list of servers (monitoring, backup) that must apply together
-                with the policy a server already has, for example the one a project template generated. An add-on
-                policy is approved like any policy but is never deployed by itself: its rules are included every time
-                the servers in its scope are deployed, after the rules of their own policy.
-              </small>
             </div>
             {!formIsAddon && <div className="form-group">
               <label>Builds on (optional)</label>

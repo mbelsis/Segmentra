@@ -334,7 +334,7 @@ A server gets its whole Segmentra ruleset from one policy. So when a server alre
 
 Example. The project template gives every `pgsql01` "tcp 5432 from the `worker-1` of the same project". Some servers, in any project, are monitored and carry the tag `monitored`. They also need "tcp 9100 from 10.99.0.5".
 
-1. **Policy Sets → + Create Policy Set**: name it "Monitoring", choose the scope (tag `monitored`) and tick **Add-on policy: add these rules to the servers' other policies**.
+1. **Policy Sets → + Create Policy Set**: name it "Monitoring", choose the scope (tag `monitored`) and tick **Additive: add this policy along with any other rules the servers run**.
 2. Add the rule in a version and have it approved, as for any policy.
 3. Nothing is deployed at that moment. Within about ten minutes the servers with the tag are listed as **out of date** (Dashboard, and "Keep the servers up to date" on a project template).
 4. Deploy those servers with their own policy as usual, or let the project template's automatic updates do it. The add-on rules are part of that deployment.
