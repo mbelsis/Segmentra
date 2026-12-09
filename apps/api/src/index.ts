@@ -300,6 +300,18 @@ function startPrimaryTasks(): void {
     await processExpiredAuditSessions();
   });
 
+  // Project template auto-update (services/blueprint-auto-update.ts): only templates an admin switched on.
+  void import('./services/blueprint-auto-update.js').then(({ autoUpdateIntervalMinutes, runBlueprintAutoUpdates }) => {
+    const minutes = autoUpdateIntervalMinutes();
+    if (minutes <= 0) return;
+    every(minutes * 60 * 1000, 'Project Template Auto-Update', async () => {
+      for (const r of await runBlueprintAutoUpdates()) {
+        // eslint-disable-next-line no-console
+        if (r.deployments.length > 0) console.log(`[Project Template Auto-Update] ${r.name}: ${r.result}`);
+      }
+    });
+  });
+
   // Tag rule evaluation (every 5 minutes)
   every(5 * 60 * 1000, 'Tag Rules', async () => {
     const { evaluateAllRules } = await import('./services/tag-rule-engine.js');

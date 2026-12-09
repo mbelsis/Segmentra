@@ -56,7 +56,7 @@ This is the typical path from an empty installation to enforced firewall rules. 
 - **Tags and VLANs:** group hosts (e.g. `web`, `db`) and network zones (VLANs with subnets). Rules can target whole groups instead of single IPs.
 - **Auto-Tagging:** tag hosts automatically by hostname, IP, OS and so on. Use **Preview Matches** before saving.
 - **Discovery:** instead of typing hosts in, create a discovery profile (admin): pick SSH credentials (or add one inline), the networks or VLANs to scan, a schedule (manual or every N minutes/hours) and a tag for new hosts (default `new-server`). **Run Now** (operator/admin) scans for open SSH ports, logs in read-only and imports hosts that are not yet in inventory; hosts that already exist are left untouched. Each run shows per-address results (imported, already present, login failed and why). Credentials added inline in a profile are stored as *not assigned* (unless you make them global), so they never change the credential of other hosts; each imported host is assigned the credential that logged in.
-- **Optional:** use **Topology** to draw flows between groups and generate draft policies from them, or **Templates** to start from a reusable rule set.
+- **Optional:** use **Topology** to draw flows between groups and generate draft policies from them, or **Templates**: a **Rule Set Template** is a ready-made list of rules you copy into a draft policy with "Add from templates"; a **Project Template** turns one list of who may talk to whom, by server name, into the policies for every project.
 
 ### 3. Policy Sets: decide where a policy applies (`operator` or `admin`)
 

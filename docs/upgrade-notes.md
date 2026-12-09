@@ -2,6 +2,13 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Release with migration 068: automatic updates per project template
+
+- Migration 068 adds `project_blueprints.auto_update` (off) with its limit and bookkeeping columns. Nothing changes until an admin turns the switch on for a project template.
+- With it on, Segmentra creates by itself the deployments for new servers and out-of-date address lists of that project template (never a newer policy version), through the same checks as `POST /deployments`. Deployments that need approval wait; the others are started by the scheduler within a minute. See the user guide, "Automatic updates".
+- New: `PUT /api/project-blueprints/:id/auto-update` (`{ enabled, maxHosts? }`) and `POST .../auto-update/run`, both admin only; audit actions `PROJECT_BLUEPRINT_AUTO_UPDATE_SETTING` and `PROJECT_BLUEPRINT_AUTO_UPDATE`; setting `SEGMENTRA_TEMPLATE_AUTO_UPDATE_INTERVAL_MINUTES` (default 5, 0 = never run).
+- This is the first place where Segmentra changes a firewall without a click. It is opt-in per project template.
+
 ## Project Templates: "Keep the servers up to date"
 
 - The Project Templates page has a new card that lists, for the selected projects, the servers a deployment would change: new servers without rules, servers whose address lists are out of date because another server joined or left, and servers still on an older approved version. **Deploy to these N servers** creates one deployment per policy for exactly those servers and starts it; a deployment that needs approval (new servers, high-risk policies) is only created.
