@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import { Pagination } from '../components/Pagination';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
+import { editableVersionId, editTargetHint, pickEditTarget, policyStatusLine } from '../lib/edit-policy';
 
 export function PolicySetsPage() {
   const navigate = useNavigate();
@@ -31,6 +32,36 @@ export function PolicySetsPage() {
   const [formHostIds, setFormHostIds] = useState<string[]>([]);
   const [formBaseId, setFormBaseId] = useState('');
   const [formIsAddon, setFormIsAddon] = useState(false);
+  // Rows opened with the arrow, and the versions loaded for them.
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [versionsBySet, setVersionsBySet] = useState<Record<string, any[] | 'loading' | 'error'>>({});
+
+  async function toggleExpanded(policySetId: string) {
+    const next = new Set(expanded);
+    if (next.has(policySetId)) {
+      next.delete(policySetId);
+      setExpanded(next);
+      return;
+    }
+    next.add(policySetId);
+    setExpanded(next);
+    setVersionsBySet((m) => ({ ...m, [policySetId]: 'loading' }));
+    try {
+      const { versions } = await api.versions(policySetId);
+      setVersionsBySet((m) => ({ ...m, [policySetId]: versions }));
+    } catch {
+      setVersionsBySet((m) => ({ ...m, [policySetId]: 'error' }));
+    }
+  }
+
+  const VERSION_STATUS: Record<string, { label: string; bg: string; color: string; next: string }> = {
+    DRAFT: { label: 'Draft', bg: '#f5f5f5', color: '#666', next: 'Edit the rules, then submit for approval' },
+    REJECTED: { label: 'Rejected', bg: '#faf0ee', color: '#a63d2f', next: 'Fix the rules, then resubmit' },
+    PENDING_APPROVAL: { label: 'Waiting for approval', bg: '#fff3e0', color: '#e65100', next: 'An approver must approve or reject it' },
+    APPROVED: { label: 'Approved', bg: '#f0ebe2', color: '#8b6914', next: 'Ready to deploy' },
+    DEPLOYED: { label: 'Deployed', bg: '#e8f5e9', color: '#2e7d32', next: 'Frozen: "Edit rules" makes a new version from it' },
+    ARCHIVED: { label: 'Archived', bg: '#f1eee8', color: '#97846c', next: 'Kept for reference' },
+  };
   
   // Host selection filtering state
   const [hostSearchQuery, setHostSearchQuery] = useState('');
@@ -163,12 +194,12 @@ export function PolicySetsPage() {
     }
   }
 
-  async function createVersion(policySetId: string) {
+  // "Edit rules": opens the draft, making it from the newest approved version when there is none (lib/edit-policy.ts).
+  async function editRules(policySetId: string) {
     try {
-      const v = await api.createVersion(policySetId, {
-        interfaceScopeType: 'ALL_INTERFACES'
-      });
-      navigate(`/policy-version/${v.version.id}`);
+      const loaded = versionsBySet[policySetId];
+      const { versionId } = await editableVersionId(policySetId, Array.isArray(loaded) ? loaded : undefined);
+      navigate(`/policy-version/${versionId}`);
     } catch (e: any) {
       setError(errorMessage(e));
     }
@@ -709,9 +740,16 @@ export function PolicySetsPage() {
             </thead>
             <tbody>
               {visible.map((ps) => (
-                <tr key={ps.id}>
+                <Fragment key={ps.id}>
+                <tr>
                   <td>
-                    <strong>{ps.name}</strong>
+                    <button
+                      onClick={() => toggleExpanded(ps.id)}
+                      aria-expanded={expanded.has(ps.id)}
+                      title={expanded.has(ps.id) ? 'Hide the versions' : 'Show the versions of this policy'}
+                      style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '0 6px 0 0', fontSize: '13px', color: '#8b6914' }}
+                    >{expanded.has(ps.id) ? '▼' : '▶'}</button>
+                    <strong style={{ cursor: 'pointer' }} onClick={() => toggleExpanded(ps.id)}>{ps.name}</strong>
                     {ps.blueprint_id && <div style={{ fontSize: '11px', color: '#8b6914' }} title="Generated from a Project Template">Project template: {ps.blueprint_name}</div>}
                     {ps.base_policy_set_name && <div style={{ fontSize: '11px', color: '#78644e' }}>Builds on: {ps.base_policy_set_name}</div>}
                     {ps.is_addon && <div style={{ fontSize: '11px', color: '#2c6e49' }} title="Add-on policy: these rules are added to the servers in its scope on top of the policy each server already has (for example the one from a project template). It is approved like any policy but never deployed by itself.">Add-on policy: added to the servers' other policies</div>}
@@ -754,11 +792,13 @@ export function PolicySetsPage() {
                     <div className="host-actions">
                       {canManage && (
                         <button
-                          onClick={() => createVersion(ps.id)}
+                          onClick={() => editRules(ps.id)}
                           className="btn-small btn-primary"
-                          title="Click to create a new policy version where you can add firewall rules"
+                          title={Array.isArray(versionsBySet[ps.id])
+                            ? editTargetHint(pickEditTarget(versionsBySet[ps.id] as any[]))
+                            : 'Opens the draft of this policy. When the newest version is approved or deployed, a new draft with the same rules is made for you'}
                         >
-                          New Version
+                          Edit rules
                         </button>
                       )}
                       <button onClick={() => navigate(`/policy-set/${ps.id}`)} className="btn-small btn-action">View</button>
@@ -768,6 +808,45 @@ export function PolicySetsPage() {
                     </div>
                   </td>
                 </tr>
+                {expanded.has(ps.id) && (
+                  <tr>
+                    <td colSpan={5} style={{ background: '#faf7f1', padding: '10px 16px 14px 34px' }}>
+                      {versionsBySet[ps.id] === 'loading' && <span style={{ color: '#97846c' }}>Loading versions…</span>}
+                      {versionsBySet[ps.id] === 'error' && <span style={{ color: '#a63d2f' }}>Could not load the versions.</span>}
+                      {Array.isArray(versionsBySet[ps.id]) && (() => {
+                        const versions = versionsBySet[ps.id] as any[];
+                        return (
+                          <>
+                            <div style={{ fontSize: '13px', marginBottom: 8 }}><strong>Where it stands:</strong> {policyStatusLine(versions)}</div>
+                            {versions.length > 0 && (
+                              <table className="data-table" style={{ margin: 0 }}>
+                                <thead>
+                                  <tr><th>Version</th><th>Status</th><th>Next step</th><th>Change summary</th><th>Created</th><th></th></tr>
+                                </thead>
+                                <tbody>
+                                  {versions.map((v) => {
+                                    const st = VERSION_STATUS[v.status] ?? { label: v.status, bg: '#f5f5f5', color: '#666', next: '' };
+                                    return (
+                                      <tr key={v.id}>
+                                        <td><strong>v{v.version_number}</strong></td>
+                                        <td><span style={{ padding: '2px 8px', borderRadius: 10, fontSize: '11px', fontWeight: 600, background: st.bg, color: st.color }}>{st.label}</span></td>
+                                        <td style={{ fontSize: '12px', color: '#78644e' }}>{st.next}</td>
+                                        <td style={{ fontSize: '12px' }}>{v.change_summary || '-'}</td>
+                                        <td style={{ fontSize: '12px' }}>{new Date(v.created_at).toLocaleString()}</td>
+                                        <td><button onClick={() => navigate(`/policy-version/${v.id}`)} className="btn-small btn-action">{v.status === 'DRAFT' || v.status === 'REJECTED' ? 'Edit ›' : 'Open ›'}</button></td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            )}
+                          </>
+                        );
+                      })()}
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
               {filtered.length === 0 && (
                 <tr>

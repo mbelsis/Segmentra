@@ -262,7 +262,7 @@ The scope is also checked at deployment: targets outside it need a deployment ap
 
 ### Step 2: Create a Policy Version
 
-Inside the policy set, click **+ New Version**. The new version starts as DRAFT. On the version page, set the **Interface Scope (Policy Level)** and click **Update Interface Scope**:
+Click **Edit rules** on the policy set, in the Policy Sets list or on its page. The first time this makes version 1 as a DRAFT. Later it opens the draft you are working on, or, when the newest version is already approved or deployed (and therefore frozen), makes a new DRAFT with the same rules so you can change them; the frozen version stays on the servers until the new one is approved and deployed. In the list, the arrow in front of a policy set shows all its versions with their status and next step. (**+ Empty version** starts a version without rules; **New draft from this** on an older version copies that one.) On the version page, set the **Interface Scope (Policy Level)** and click **Update Interface Scope**:
   - `INTERFACE_ROLE` (recommended) — e.g., apply only to `data` interfaces
   - `ALL_INTERFACES` — apply to every interface on the host
   - `INTERFACE_NAME` — apply to specific named interfaces (e.g., `eth0`)
@@ -1320,7 +1320,7 @@ These jobs run as `setInterval` callbacks in the API process — no external sch
 
 ```
                     ┌─────────┐
-                    │  DRAFT  │ ← Create / Clone / Add from templates
+                    │  DRAFT  │ ← Edit rules / Add from templates
                     └────┬────┘
                          │ Submit for Approval
                          ▼

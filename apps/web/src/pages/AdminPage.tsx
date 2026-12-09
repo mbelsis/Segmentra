@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 
 import { api, errorMessage, isApiError } from '../lib/api';
 import { K8sCredentialsPanel } from '../components/K8sCredentialsPanel';
@@ -78,7 +79,20 @@ function ScopePicker(props: {
   );
 }
 
+/** The Admin page's tabs. The open one is kept in the address (?tab=), so a reload or a shared link lands on it. */
+const ADMIN_TABS = [
+  { id: 'users', label: 'Users', hint: 'Local accounts, roles and password resets' },
+  { id: 'signin', label: 'LDAP / Active Directory', hint: 'Directory sign-in and which AD group gets which role' },
+  { id: 'credentials', label: 'Credentials', hint: 'SSH credentials for the servers and Kubernetes cluster credentials' },
+  { id: 'deployment', label: 'Deployment settings', hint: 'Executor, management VLAN and how a server\'s project is read from its name' },
+  { id: 'backup', label: 'Backup & Restore', hint: 'Export or import the configuration' },
+] as const;
+type AdminTab = typeof ADMIN_TABS[number]['id'];
+
 export function AdminPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requested = searchParams.get('tab');
+  const tab: AdminTab = ADMIN_TABS.some((t) => t.id === requested) ? (requested as AdminTab) : 'users';
   // Backup & Restore
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
@@ -599,6 +613,22 @@ export function AdminPage() {
         <h2>Administration</h2>
       </div>
 
+      {/* Tabs: same look as the Inventory page */}
+      <div role="tablist" aria-label="Administration sections" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, borderBottom: '2px solid #e0e0e0' }}>
+        {ADMIN_TABS.map((t) => (
+          <button
+            key={t.id}
+            role="tab"
+            aria-selected={tab === t.id}
+            title={t.hint}
+            onClick={() => { setError(''); setSuccess(''); setSearchParams(t.id === 'users' ? {} : { tab: t.id }, { replace: true }); }}
+            className={tab === t.id ? 'btn-primary' : 'btn-secondary'}
+            style={{ borderBottom: tab === t.id ? '2px solid #646cff' : 'none', borderRadius: 0, marginBottom: -2 }}
+          >{t.label}</button>
+        ))}
+      </div>
+      <p style={{ fontSize: '13px', color: '#78644e', margin: '0 0 16px' }}>{ADMIN_TABS.find((t) => t.id === tab)!.hint}.</p>
+
       {error && <div className="error-banner">{error}</div>}
       {success && (
         <div style={{
@@ -613,6 +643,7 @@ export function AdminPage() {
         </div>
       )}
 
+      {tab === 'users' && (<>
       {/* Local Users Management */}
       <div className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -726,7 +757,9 @@ export function AdminPage() {
         )}
       </div>
 
-      {/* Deployment Executor Setting */}
+      </>)}
+
+      {tab === 'backup' && (<>
       {/* Backup & Restore */}
       <div className="card">
         <h3>Backup &amp; Restore</h3>
@@ -805,6 +838,10 @@ export function AdminPage() {
         </div>
       </div>
 
+      </>)}
+
+      {tab === 'deployment' && (<>
+      {/* Deployment Executor Setting */}
       <div className="card">
         <h3>Deployment Executor</h3>
         <p style={{ marginBottom: 20, color: '#666', fontSize: '0.9em' }}>
@@ -895,6 +932,9 @@ export function AdminPage() {
 
       <HostProjectSettingCard />
 
+      </>)}
+
+      {tab === 'signin' && (<>
       {/* LDAP Settings */}
       <div className="card">
         <h3>LDAP / Active Directory Settings</h3>
@@ -1124,6 +1164,9 @@ export function AdminPage() {
         </div>
       </div>
 
+      </>)}
+
+      {tab === 'credentials' && (<>
       {/* SSH Credentials */}
       <div className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
@@ -1410,6 +1453,7 @@ export function AdminPage() {
 
       {/* Kubernetes Credentials */}
       <K8sCredentialsPanel />
+      </>)}
     </div>
   );
 }

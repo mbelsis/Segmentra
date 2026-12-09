@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 
 import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
+import { editableVersionId } from '../lib/edit-policy';
 import { servicesForRule, type CatalogProtocol } from '../lib/iot-services';
 
 export function PolicyVersionPage() {
@@ -327,9 +328,24 @@ export function PolicyVersionPage() {
           gap: 8
         }}>
           <span style={{ fontSize: '1.2em' }}>🔒</span>
-          <div>
-            <strong>This policy version is {version.status === 'DEPLOYED' ? 'deployed' : 'approved'} and cannot be edited.</strong> To make changes, clone this version from the Policy Set page.
+          <div style={{ flex: 1 }}>
+            <strong>This version is {version.status === 'DEPLOYED' ? 'deployed' : 'approved'}, so it is frozen:</strong> what was approved is exactly what runs.
+            To change the rules, click "Edit rules": you get a new draft with these rules, and this version stays in place until the new one is approved and deployed.
           </div>
+          {canEditRules && (
+            <button
+              className="btn-primary"
+              style={{ whiteSpace: 'nowrap' }}
+              onClick={async () => {
+                try {
+                  const { versionId: target } = await editableVersionId(version.policy_set_id);
+                  navigate(`/policy-version/${target}`);
+                } catch (e: any) {
+                  setError(errorMessage(e));
+                }
+              }}
+            >Edit rules</button>
+          )}
         </div>
       )}
       {version.policy_set_is_addon && (

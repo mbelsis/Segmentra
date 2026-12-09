@@ -4,6 +4,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { Modal } from '../components/Modal';
 import { useAuth, hasRole } from '../lib/auth-context';
+import { editableVersionId, editTargetHint, pickEditTarget, policyStatusLine } from '../lib/edit-policy';
 
 export function PolicySetDetailPage() {
   const { policySetId } = useParams();
@@ -172,8 +173,19 @@ export function PolicySetDetailPage() {
     }
   }
 
+  // "Edit rules": opens the draft, making it from the newest approved version when there is none (lib/edit-policy.ts).
+  async function editRules() {
+    if (!policySetId) return;
+    try {
+      const { versionId } = await editableVersionId(policySetId, versions);
+      navigate(`/policy-version/${versionId}`);
+    } catch (e: any) {
+      setError(errorMessage(e));
+    }
+  }
+
   async function cloneVersion(versionId: string) {
-    if (!confirm('Clone this policy version? This will create a new DRAFT version with all the same rules.')) return;
+    if (!confirm('Make a new draft with the rules of this version? Use this to go back to an older version; to change the current rules, "Edit rules" does it for you.')) return;
     try {
       const v = await api.cloneVersion(versionId);
       loadData();
@@ -216,7 +228,12 @@ export function PolicySetDetailPage() {
           <button onClick={() => navigate('/policies')} className="btn-secondary" style={{ marginBottom: 8 }}>← Back to Policy Sets</button>
           <h2>{policySet.name}</h2>
         </div>
-        {canManage && <button onClick={createVersion} className="btn-primary">+ New Version</button>}
+        {canManage && (
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <button onClick={createVersion} className="btn-secondary" title="Starts a new version with no rules. To change the current rules, use Edit rules instead">+ Empty version</button>
+            <button onClick={editRules} className="btn-primary" title={editTargetHint(pickEditTarget(versions))}>Edit rules</button>
+          </div>
+        )}
       </div>
 
       {error && <div className="error-banner">{error}</div>}
@@ -300,6 +317,10 @@ export function PolicySetDetailPage() {
 
       <div className="card">
         <h3>Policy Versions</h3>
+        <p style={{ fontSize: '13px', margin: '0 0 10px' }}>
+          <strong>Where it stands:</strong> {policyStatusLine(versions)}{' '}
+          <span style={{ color: '#78644e' }}>An approved or deployed version is frozen, so that what was approved is exactly what runs. To change the rules, click "Edit rules": it opens the draft, or makes one from the newest version.</span>
+        </p>
         <table className="data-table">
           <thead>
             <tr>
@@ -399,7 +420,7 @@ export function PolicySetDetailPage() {
                         <button onClick={() => submitForApproval(v.id)} className="btn-small btn-secondary">Resubmit for Approval</button>
                       )}
                       {canManage && (isApproved || isDeployed) && (
-                        <button onClick={() => cloneVersion(v.id)} className="btn-small btn-secondary">Clone</button>
+                        <button onClick={() => cloneVersion(v.id)} className="btn-small btn-secondary" title="Makes a new draft with the rules of this version">New draft from this</button>
                       )}
                       {canManage && (isApproved || isDeployed || v.status === 'PENDING_APPROVAL') && (
                         <button onClick={() => archiveVersion(v.id)} className="btn-small btn-secondary" style={{ color: '#78644e' }}>Archive</button>
