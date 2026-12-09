@@ -181,7 +181,7 @@ export function PolicyTemplatesPage() {
   return (
     <div>
       <h2>Rule Set Templates</h2>
-      <div style={{ maxWidth: 1100, marginBottom: 16 }}>
+      <div style={{ marginBottom: 16 }}>
         <p style={{ fontSize: '14px', marginTop: 0 }}>
           <strong>Why:</strong> some rules are needed in many policies (monitoring, backup, a standard web server). A rule set template keeps them ready,
           so nobody types them again or gets them slightly different each time.
@@ -266,7 +266,7 @@ export function PolicyTemplatesPage() {
         <div className="card" style={{ flex: 1, padding: 0, overflow: 'hidden' }}>
           <div style={{ padding: '14px 18px', borderBottom: '1px solid #e8e0d4', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <h3 style={{ margin: 0, fontSize: '15px', color: '#292018' }}>Templates</h3>
-            <span style={{ fontSize: '12px', color: '#97846c' }}>{templates.length} template{templates.length !== 1 ? 's' : ''} — click a row to view rules</span>
+            <span style={{ fontSize: '12px', color: '#97846c' }}>{templates.length} template{templates.length !== 1 ? 's' : ''} — click a template to open its rules</span>
           </div>
           <table className="data-table" style={{ margin: 0 }}>
             <thead>
@@ -291,14 +291,23 @@ export function PolicyTemplatesPage() {
                     borderLeft: selectedTemplate?.id === t.id ? '3px solid #8b6914' : '3px solid transparent',
                   }}
                 >
-                  <td><strong style={{ color: '#292018' }}>{t.name}</strong>{t.description && <div style={{ fontSize: '11px', color: '#97846c', marginTop: 2 }}>{t.description}</div>}</td>
+                  <td>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span aria-hidden="true" title="Open the rules of this template" style={{ color: '#8b6914', fontSize: '18px', lineHeight: 1, width: 12, display: 'inline-block', transition: 'transform 0.15s', transform: selectedTemplate?.id === t.id ? 'rotate(90deg)' : 'none' }}>›</span>
+                      <div>
+                        <strong style={{ color: '#292018' }}>{t.name}</strong>
+                        {t.description && <div style={{ fontSize: '11px', color: '#97846c', marginTop: 2 }}>{t.description}</div>}
+                      </div>
+                    </div>
+                  </td>
                   <td>{t.category ? <span style={{ padding: '2px 8px', background: '#f0ebe2', borderRadius: 10, fontSize: '11px', color: '#5c4633' }}>{t.category}</span> : <span style={{ color: '#b8a890' }}>—</span>}</td>
                   <td>{t.target_tag_name ? <span style={{ padding: '2px 8px', background: '#e8f5e9', borderRadius: 10, fontSize: '11px', color: '#2e7d32' }}>{t.target_tag_name}</span> : <span style={{ color: '#b8a890' }}>—</span>}</td>
                   <td style={{ textAlign: 'center', fontWeight: 600 }}>{parseInt(t.rule_count) === 0 ? <span style={{ color: '#a33', fontWeight: 500 }}>none yet{canManage ? ': click to add' : ''}</span> : t.rule_count}</td>
                   <td style={{ textAlign: 'center' }}>{t.auto_apply ? <span style={{ color: '#5a7a3a', fontWeight: 600 }}>Yes</span> : <span style={{ color: '#b8a890' }}>No</span>}</td>
                   <td style={{ textAlign: 'center' }}>{t.instantiation_count}x</td>
                   {canManage && <td>
-                    <div style={{ display: 'flex', gap: 4 }}>
+                    <div style={{ display: 'flex', gap: 4, whiteSpace: 'nowrap' }}>
+                      <button onClick={(e) => { e.stopPropagation(); selectTemplate(t); }} className="btn-small" title="Open this template to see, add or delete its rules">Edit rules ›</button>
                       <button onClick={(e) => { e.stopPropagation(); instantiate(t.id); }} disabled={parseInt(t.rule_count) === 0} className="btn-small" style={{ opacity: parseInt(t.rule_count) === 0 ? 0.45 : 1, background: '#8b6914', color: '#fdfcf9', border: 'none', borderRadius: 5, padding: '4px 10px', fontSize: '12px', fontWeight: 600, cursor: parseInt(t.rule_count) === 0 ? 'not-allowed' : 'pointer' }} title={parseInt(t.rule_count) === 0 ? 'Add at least one rule first: click the template to open it' : 'Shortcut: creates a new policy set with a draft version from this template. Nothing is active until it is approved and deployed.'}>Generate policy</button>
                       <button onClick={(e) => { e.stopPropagation(); deleteTemplate(t.id); }} className="btn-small btn-danger">Delete</button>
                     </div>
