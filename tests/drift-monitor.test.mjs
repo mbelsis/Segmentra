@@ -157,7 +157,7 @@ test('staleness compute input mirrors the deployment bundle (same set queries, s
     'SELECT mgmt_ip FROM hosts WHERE vlan_id=$1 AND mgmt_ip IS NOT NULL AND enabled=true ORDER BY mgmt_ip',
     'const setName = sourceSetName(rule);', // one set name for both (services/host-projects.ts)
     "if (rule.source_type === 'CIDR' || isSameProjectRule(rule)) continue;",
-    'sameProjectSets(pool, ', // per-host "same project only" sets, added after the shared ones in both
+    'withAddons(pool, ', // per-host add-on rules and "same project only" sets, added after the shared ones in both (services/policy-addons.ts)
     'baseline: { mgmtSshCidrs }',
   ]) {
     assert.ok(src.includes(fragment), `staleness has: ${fragment}`);

@@ -59,7 +59,7 @@ test('previous deployment per host: the same version counts, and nothing behind 
   const sql = norm(expiry.PREVIOUS_PER_HOST_SQL);
   assert.doesNotMatch(sql, /d\.policy_version_id <> de\.policy_version_id/, 'a same-version deployment is not skipped over (finding 1)');
   // The same version on the same base layer (policy layering).
-  assert.match(sql, /\(d\.policy_version_id = de\.policy_version_id AND d\.base_policy_version_id IS NOT DISTINCT FROM de\.base_policy_version_id\) AS same_version/);
+  assert.match(sql, /\(d\.policy_version_id = de\.policy_version_id AND d\.base_policy_version_id IS NOT DISTINCT FROM de\.base_policy_version_id AND d\.addon_policy_version_ids = de\.addon_policy_version_ids\) AS same_version/);
   // Finding 2: a row is no "previous" once any expiry REMOVE on the host ran at or after its rules were applied.
   assert.match(sql, /AND NOT \( EXISTS \(SELECT 1 FROM deployment_hosts rm WHERE rm\.host_id = dhp\.host_id AND rm\.expiry_status = 'REMOVED' AND rm\.expiry_processed_at >= COALESCE\(dhp\.applied_at, /);
   // Unchanged: latest applied before the expiring one, never an expired deployment.

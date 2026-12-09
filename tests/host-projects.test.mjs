@@ -149,17 +149,21 @@ test('wiring: every compile site resolves same-project sources per host, after t
   const bundle = src('routes/deployments.ts');
   const staleness = src('services/policy-staleness.ts');
   const render = src('routes/policies/render.ts');
-  assert.ok(bundle.includes('sets: { ...sets, ...(await sameProjectSets(pool, rRes.rows, h.id)) }'));
-  assert.ok(staleness.includes('sets: { ...input.sets, ...(await sameProjectSets(pool, input.ruleRows, r.host_id)) }'));
+  // All three go through withAddons (services/policy-addons.ts), which appends the project sets after the shared ones.
+  const addons = src('services/policy-addons.ts');
+  assert.ok(addons.includes('sets: { ...sharedSets, ...(await sameProjectSets(db, rows, hostId)) }'), 'no add-on: shared sets, then project sets');
+  assert.ok(addons.includes('sets: { ...sharedSets, ...addonSets, ...(await sameProjectSets(db, all, hostId)) }'), 'add-ons: shared, add-on, then project sets');
+  assert.ok(bundle.includes('const hostLayer = await withAddons(pool, addonCtx, String(h.id), rRes.rows as any[], sets);') && bundle.includes('sets: hostLayer.sets,'));
+  assert.ok(staleness.includes('withAddons(pool, addonContexts.get(versionKey)!, String(r.host_id), input.ruleRows, input.sets)') && staleness.includes('sets: hostLayer.sets,'));
   const dst = render.indexOf('await addDestinationSets(rRes.rows, sets);');
-  const grp = render.indexOf('Object.assign(sets, await sameProjectSets(pool, rRes.rows, hostId));');
-  assert.ok(dst > 0 && grp > dst, 'render adds the project sets after the destination sets, like the bundle');
+  const grp = render.indexOf('const hostLayer = await withAddons(pool, addonCtx, hostId, rRes.rows, sets);');
+  assert.ok(dst > 0 && grp > dst && render.includes('sets: hostLayer.sets,'), 'render adds the project sets after the destination sets, like the bundle');
   for (const [name, text] of [['bundle', bundle], ['staleness', staleness]]) {
     assert.ok(text.includes("if (rule.source_type === 'CIDR' || isSameProjectRule(rule)) continue;"), `${name}: not in the shared sets`);
   }
   // Log-only tests, the safety check, the analyzer and the simulation use the same resolver.
   assert.ok(src('routes/policy-testing.ts').includes('await sameProjectSets(pool, layeredRules, host.id)'));
-  assert.ok(src('services/safety-check.ts').includes('await sameProjectSets(pool, rulesRes.rows as any[], host.id)'));
+  assert.ok(src('services/safety-check.ts').includes('await withAddons(pool, addonCtx, String(host.id), rulesRes.rows as any[], sets)'));
   assert.ok(src('services/policy-test-analyzer.ts').includes('sameProjectTagAddresses(pool, String(rule.source_value ?? \'\'), hostId)'));
   assert.ok(src('routes/troubleshoot.ts').includes('sameProjectTagAddresses(pool, String(rule.source_value), onHostId)'));
   // Kubernetes has no project: the rule is skipped, never widened to the whole tag.

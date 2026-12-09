@@ -68,6 +68,7 @@ What changes for operators when upgrading. Read it before running `docker compos
 **New, and off until you use it:**
 
 - **Policy layering** (**Builds on** on a policy set). Choosing or changing a set's base makes that set's approved versions answer `409 version_changed_since_approval` until a version is approved again. Sets without a base are unaffected.
+- **Add-on policies** (**Add-on policy** on a policy set, migration 069). Extra rules per tag, VLAN or list of servers, added on top of the policy each server already has; never deployed by themselves. Existing policy sets are not add-ons and behave as before, and the rulesets and hashes of servers that no add-on covers are unchanged. Turning the switch on or off invalidates that set's approvals (`409 version_changed_since_approval`). `POST /api/deployments` of an add-on version answers `409 addon_policy_not_deployable`.
 - **Scheduled drift detection** (`SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES`).
 - **API tokens** (sidebar → API tokens). Tokens cannot reach `/api/admin`, SSH credentials, the password change or token management (`403 session_required`).
 - **Prometheus metrics** at `GET /api/metrics` (`SEGMENTRA_METRICS_TOKEN`).

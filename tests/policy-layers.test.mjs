@@ -85,7 +85,7 @@ test('the compiler puts base rules ahead of the set\'s rules, so a base DENY win
 
 test('the approval hash covers the base set, and is unchanged for a set without one', async () => {
   const mkDb = (baseSetId) => db((sql) => {
-    if (/base_policy_set_id FROM policy_versions pv JOIN policy_sets/.test(sql)) return [{ base_policy_set_id: baseSetId }];
+    if (/base_policy_set_id, ps\.is_addon FROM policy_versions pv JOIN policy_sets/.test(sql)) return [{ base_policy_set_id: baseSetId, is_addon: false }];
     if (/FROM policy_versions WHERE id/.test(sql)) return [{ interface_scope_type: 'ALL_INTERFACES', interface_scope_roles: null, interface_scope_names: null }];
     if (/FROM policy_rules/.test(sql)) return RULES.own;
     return [];
@@ -107,7 +107,7 @@ test('the approval hash covers the base set, and is unchanged for a set without 
 test('one level only: no self, no base that has a base, no base for a set others build on', async () => {
   const sets = { A: { id: 'A', name: 'A', base_policy_set_id: null }, B: { id: 'B', name: 'B', base_policy_set_id: 'A' } };
   const d = db((sql, p) => {
-    if (/SELECT id, name, base_policy_set_id FROM policy_sets/.test(sql)) return sets[p[0]] ? [sets[p[0]]] : [];
+    if (/SELECT id, name, base_policy_set_id, is_addon FROM policy_sets/.test(sql)) return sets[p[0]] ? [sets[p[0]]] : [];
     if (/WHERE base_policy_set_id = \$1/.test(sql)) return Object.values(sets).filter((s) => s.base_policy_set_id === p[0]);
     return [];
   });
@@ -154,12 +154,12 @@ test('wiring: creation records the base version, the run checks it, REVERT resto
   const read = (p) => fs.readFileSync(new URL(p, import.meta.url), 'utf8');
   const dep = read('../apps/api/src/routes/deployments.ts');
   assert.match(dep, /basePolicyVersionId = await currentBaseVersionId\(pool, b\.policyVersionId\)/);
-  assert.match(dep, /approval_reason, base_policy_version_id\)/);
+  assert.match(dep, /approval_reason, base_policy_version_id, addon_policy_version_ids\)/);
   assert.match(dep, /layeredRuleRows\(pool, String\(dep\.policy_version_id\), dep\.base_policy_version_id \?\? null\)/);
   assert.match(dep, /baseVersionProblem\(pool, baseRow\.rows\[0\]\?\.base_policy_version_id \?\? null/);
   const exp = read('../apps/api/src/services/deployment-expiry.ts');
   assert.match(exp, /SELECT p\.base_policy_version_id FROM deployments p WHERE p\.id = \$9/);
-  assert.match(exp, /d\.base_policy_version_id IS NOT DISTINCT FROM de\.base_policy_version_id\) AS same_version/);
+  assert.match(exp, /d\.base_policy_version_id IS NOT DISTINCT FROM de\.base_policy_version_id\s+AND d\.addon_policy_version_ids = de\.addon_policy_version_ids\) AS same_version/);
   for (const f of ['services/policy-staleness.ts', 'services/safety-check.ts', 'routes/policies/render.ts', 'routes/policy-testing.ts', 'services/policy-test-analyzer.ts', 'routes/troubleshoot.ts']) {
     assert.match(read(`../apps/api/src/${f}`), /layeredRuleRows\(/, `${f} compiles layered rules`);
   }
@@ -168,7 +168,7 @@ test('wiring: creation records the base version, the run checks it, REVERT resto
 test('the deployment insert has one placeholder per column (found by the Docker run)', async () => {
   const fs = await import('node:fs');
   const dep = fs.readFileSync(new URL('../apps/api/src/routes/deployments.ts', import.meta.url), 'utf8');
-  const m = dep.match(/INSERT INTO deployments \(([^)]*base_policy_version_id)\)\s+VALUES \(([^)]*)\)/);
+  const m = dep.match(/INSERT INTO deployments \(([^)]*base_policy_version_id, addon_policy_version_ids)\)\s+VALUES \(([^)]*)\)/);
   assert.ok(m);
   assert.equal(m[2].split(',').length, m[1].split(',').length);
 });

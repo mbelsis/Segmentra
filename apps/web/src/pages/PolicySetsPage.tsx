@@ -30,6 +30,7 @@ export function PolicySetsPage() {
   const [formScopeVlanId, setFormScopeVlanId] = useState('');
   const [formHostIds, setFormHostIds] = useState<string[]>([]);
   const [formBaseId, setFormBaseId] = useState('');
+  const [formIsAddon, setFormIsAddon] = useState(false);
   
   // Host selection filtering state
   const [hostSearchQuery, setHostSearchQuery] = useState('');
@@ -114,6 +115,7 @@ export function PolicySetsPage() {
     setFormScopeVlanId('');
     setFormHostIds([]);
     setFormBaseId('');
+    setFormIsAddon(false);
     setShowCreate(false);
     setError('');
   }
@@ -151,7 +153,8 @@ export function PolicySetsPage() {
         payload.hostIds = formHostIds;
       }
 
-      if (formBaseId) payload.basePolicySetId = formBaseId;
+      if (formIsAddon) payload.isAddon = true;
+      else if (formBaseId) payload.basePolicySetId = formBaseId;
       await api.createPolicySet(payload);
       resetForm();
       loadData();
@@ -292,10 +295,22 @@ export function PolicySetsPage() {
               />
             </div>
             <div className="form-group">
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="checkbox" checked={formIsAddon} onChange={(e) => setFormIsAddon(e.target.checked)} style={{ width: 'auto' }} />
+                Add-on policy: add these rules to the servers' other policies
+              </label>
+              <small style={{ color: '#666', fontSize: '0.85em' }}>
+                Use this for extra rules per tag, VLAN or list of servers (monitoring, backup) that must apply together
+                with the policy a server already has, for example the one a project template generated. An add-on
+                policy is approved like any policy but is never deployed by itself: its rules are included every time
+                the servers in its scope are deployed, after the rules of their own policy.
+              </small>
+            </div>
+            {!formIsAddon && <div className="form-group">
               <label>Builds on (optional)</label>
               <select value={formBaseId} onChange={(e) => setFormBaseId(e.target.value)}>
                 <option value="">Nothing — this policy set stands alone</option>
-                {policySets.filter((p) => !p.base_policy_set_id).map((p) => (
+                {policySets.filter((p) => !p.base_policy_set_id && !p.is_addon).map((p) => (
                   <option key={p.id} value={p.id}>{p.name}</option>
                 ))}
               </select>
@@ -303,7 +318,7 @@ export function PolicySetsPage() {
                 Layering: every deployment of this set also puts the newest approved version of the chosen set on the
                 hosts, ahead of this set's own rules. Use it for a shared baseline (SSH, monitoring) kept in one place.
               </small>
-            </div>
+            </div>}
             <div className="form-group">
               <label>Scope Type *</label>
               <select value={formScopeType} onChange={(e) => setFormScopeType(e.target.value as any)}>
@@ -705,6 +720,7 @@ export function PolicySetsPage() {
                     <strong>{ps.name}</strong>
                     {ps.blueprint_id && <div style={{ fontSize: '11px', color: '#8b6914' }} title="Generated from a Project Template">Project template: {ps.blueprint_name}</div>}
                     {ps.base_policy_set_name && <div style={{ fontSize: '11px', color: '#78644e' }}>Builds on: {ps.base_policy_set_name}</div>}
+                    {ps.is_addon && <div style={{ fontSize: '11px', color: '#2c6e49' }} title="Add-on policy: these rules are added to the servers in its scope on top of the policy each server already has (for example the one from a project template). It is approved like any policy but never deployed by itself.">Add-on policy: added to the servers' other policies</div>}
                   </td>
                   <td>{ps.description || '-'}</td>
                   <td>{getScopeDisplay(ps)}</td>

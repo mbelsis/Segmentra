@@ -12,7 +12,8 @@ import {
   portSpecIncludes,
 } from './ip-utils.js';
 import { createSourceResolver } from './source-resolver.js';
-import { isSameProjectRule, sameProjectSets, sourceSetName } from './host-projects.js';
+import { isSameProjectRule, sourceSetName } from './host-projects.js';
+import { loadAddonContext, withAddons } from './policy-addons.js';
 import { getManagementVlanCidrs, isManagementVlanError } from './management-vlan.js';
 import { addDestinationSets, compilerDestination, getProtectedDestinations } from './forward-rules.js';
 import { getDockerCompileInput } from './swarm.js';
@@ -146,6 +147,21 @@ export async function checkDeploymentSafety(params: {
   // itself, so they are only compiled (validated), not part of the lockout analysis.
   const forwardRows: any[] = [];
   const sets: Record<string, string[]> = {};
+  const toEval = (r: any, addrs: string[], sameProject: boolean): EvalRule => ({
+    id: r.id,
+    orderIndex: Number(r.order_index),
+    direction: (r.direction ?? 'IN') as 'IN' | 'OUT' | 'BOTH',
+    action: r.action,
+    protocol: r.protocol,
+    ports: r.ports,
+    sourceType: r.source_type,
+    sourceValue: r.source_value,
+    comment: r.comment,
+    addrs,
+    sameProject,
+    usePolicyInterfaceScope: Boolean(r.use_policy_interface_scope),
+    interfaceScope: scopeOf(r.interface_scope_type, r.interface_scope_roles, r.interface_scope_names),
+  });
   for (const r of rulesRes.rows as any[]) {
     // "Same project only" sources differ per host: resolved in the host loop below.
     const sameProject = isSameProjectRule(r);
@@ -156,23 +172,11 @@ export async function checkDeploymentSafety(params: {
       forwardRows.push(r);
       continue;
     }
-    evalRules.push({
-      id: r.id,
-      orderIndex: Number(r.order_index),
-      direction: (r.direction ?? 'IN') as 'IN' | 'OUT' | 'BOTH',
-      action: r.action,
-      protocol: r.protocol,
-      ports: r.ports,
-      sourceType: r.source_type,
-      sourceValue: r.source_value,
-      comment: r.comment,
-      addrs,
-      sameProject,
-      usePolicyInterfaceScope: Boolean(r.use_policy_interface_scope),
-      interfaceScope: scopeOf(r.interface_scope_type, r.interface_scope_roles, r.interface_scope_names),
-    });
+    evalRules.push(toEval(r, addrs, sameProject));
   }
   await addDestinationSets(forwardRows, sets);
+  // Add-on policies the checked hosts are in scope of (services/policy-addons.ts), as a deployment would add them.
+  const addonCtx = await loadAddonContext(pool, params.policyVersionId, params.hostIds, 'current');
 
   const userIp = params.userIp ? hostIpOnly(params.userIp.replace(/^::ffff:(?=\d+\.)/i, '')) : null;
   let allHostsPreserved = params.hostIds.length > 0;
@@ -195,8 +199,16 @@ export async function checkDeploymentSafety(params: {
     const sshPort = Number(host.ssh_listen_port) || Number(host.ssh_port) || 22;
 
     // This host's "same project only" sets, and the rules as they evaluate on this host.
-    const projectSets = await sameProjectSets(pool, rulesRes.rows as any[], host.id);
-    const hostRules: EvalRule[] = evalRules.map((r) => r.sameProject
+    const hostLayer = await withAddons(pool, addonCtx, String(host.id), rulesRes.rows as any[], sets);
+    const projectSets = hostLayer.sets;
+    const hostForwardRows = [...forwardRows, ...hostLayer.addonRows.filter((r: any) => r.direction === 'FORWARD')];
+    const addonEval: EvalRule[] = [];
+    for (const r of hostLayer.addonRows) {
+      if (r.direction === 'FORWARD') continue;
+      const sameProject = isSameProjectRule(r);
+      addonEval.push(toEval(r, sameProject ? [] : await resolve(r.source_type, r.source_value), sameProject));
+    }
+    const hostRules: EvalRule[] = [...evalRules, ...addonEval].map((r) => r.sameProject
       ? { ...r, addrs: (projectSets[sourceSetName({ source_type: r.sourceType, source_value: r.sourceValue, source_same_project: true })] ?? []).map((a) => hostIpOnly(a)).filter((a): a is string => !!a) }
       : r);
 
@@ -213,7 +225,7 @@ export async function checkDeploymentSafety(params: {
           sshPort,
         },
         policyInterfaceScope,
-        rules: (evalRules.map((r) => ({
+        rules: (hostRules.map((r) => ({
           id: r.id, // compiler tie-break key (same order as ORDER BY order_index, id)
           orderIndex: r.orderIndex,
           direction: r.direction,
@@ -228,7 +240,7 @@ export async function checkDeploymentSafety(params: {
           usePolicyInterfaceScope: r.usePolicyInterfaceScope,
           interfaceScope: r.interfaceScope,
           remote: r.sourceType === 'CIDR' ? { kind: 'CIDR' as const } : { kind: 'SET' as const, setName: sourceSetName({ source_type: r.sourceType, source_value: r.sourceValue, source_same_project: r.sameProject }) },
-        })) as PolicyRule[]).concat(forwardRows.map((r: any) => ({
+        })) as PolicyRule[]).concat(hostForwardRows.map((r: any) => ({
           id: r.id,
           orderIndex: Number(r.order_index),
           direction: 'FORWARD' as const,
@@ -244,7 +256,7 @@ export async function checkDeploymentSafety(params: {
           remote: r.source_type === 'CIDR' ? { kind: 'CIDR' as const } : { kind: 'SET' as const, setName: sourceSetName(r) },
           ...compilerDestination(r),
         }))),
-        sets: { ...sets, ...projectSets },
+        sets: hostLayer.sets,
         baseline: { mgmtSshCidrs },
         protectedDestinations,
         ...(await getDockerCompileInput(host.id)),

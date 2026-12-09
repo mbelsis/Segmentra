@@ -330,6 +330,10 @@ export function ProjectBlueprintsPage() {
           <strong>Project template or rule set template?</strong> A project template builds whole policies for the servers of a project from their hostnames.
           A <Link to="/policy-templates">rule set template</Link> is only a ready-made list of rules that you copy into a policy you write yourself.
         </p>
+        <p style={{ fontSize: '13px', color: '#78644e', margin: '6px 0 0' }}>
+          <strong>Extra rules for some servers?</strong> Rules that depend on a tag, a VLAN or a list of servers (monitoring, backup) do not go here.
+          Create an <Link to="/policies">add-on policy</Link> for them: its rules are added on top of the policies this project template generates.
+        </p>
       </div>
       {error && <div className="error-banner" style={{ marginBottom: 12 }}>{error}</div>}
       {notice && <div style={{ background: '#eef5ea', padding: '8px 12px', borderRadius: 6, marginBottom: 12 }}>{notice}</div>}

@@ -332,6 +332,12 @@ export function PolicyVersionPage() {
           </div>
         </div>
       )}
+      {version.policy_set_is_addon && (
+        <div style={{ padding: 12, marginBottom: 16, background: '#e8f3ec', borderRadius: 4, border: '1px solid #b7d7c2', fontSize: '13px' }}>
+          <strong>Add-on policy.</strong> These rules are added to the servers in the policy set's scope, after the rules of each server's own policy.
+          This version is not deployed by itself: once it is approved, the servers show as out of date and get the rules with their next deployment.
+        </div>
+      )}
 
       {error && <div className="error-banner">{error}</div>}
 

@@ -231,7 +231,7 @@ function scopeHandler(dep, extra = () => undefined) {
     if (/^SELECT pv\.status FROM deployments d JOIN policy_versions pv/.test(sql)) return [{ status: 'APPROVED' }];
     if (/^SELECT d\.policy_version_id FROM deployments d WHERE d\.id=\$1 AND d\.status = ANY/.test(sql)) return [{ policy_version_id: 'v1' }];
     if (/SELECT approved_rules_hash FROM policy_versions/.test(sql)) return [];
-    if (/^SELECT policy_version_id, requires_approval, approved_by, approved_out_of_scope_host_ids, revert_of_deployment_id FROM deployments/.test(sql)) return [dep];
+    if (/^SELECT policy_version_id, requires_approval, approved_by, approved_out_of_scope_host_ids, revert_of_deployment_id, addon_policy_version_ids FROM deployments/.test(sql)) return [dep];
     if (/^SELECT host_id FROM deployment_hosts WHERE deployment_id=\$1 AND status='PENDING'/.test(sql)) return [{ host_id: 'a' }, { host_id: 'b' }];
     if (/FROM policy_versions pv JOIN policy_sets ps/.test(sql)) {
       return [{ id: 'ps1', name: 'Web', scope_type: 'TAG', scope_tag_id: 't1', scope_vlan_id: null, scope_changed_after_approval: false }];
@@ -285,7 +285,7 @@ test('start: an approval that covered every out-of-scope host still holds; legac
 test('approve records the hosts outside the scope at approval time', async () => {
   const approve = routeHandler(deployments.deploymentsRouter, 'post', '/deployments/:deploymentId/approve');
   await withPool((sql) => {
-    if (/^SELECT status, created_by, requires_approval, approved_by, policy_version_id FROM deployments/.test(sql)) {
+    if (/^SELECT status, created_by, requires_approval, approved_by, policy_version_id, addon_policy_version_ids FROM deployments/.test(sql)) {
       return [{ status: 'QUEUED', created_by: 'creator', requires_approval: true, approved_by: null, policy_version_id: 'v1' }];
     }
     if (/^SELECT host_id FROM deployment_hosts WHERE deployment_id=\$1$/.test(sql.trim())) return [{ host_id: 'a' }, { host_id: 'b' }];

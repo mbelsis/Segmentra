@@ -98,7 +98,8 @@ export function DeploymentsPage() {
     (async () => {
       try {
         const { policySets } = await api.policySets();
-        const lists = await Promise.all(policySets.map(async (ps: any) => {
+        // Add-on policies are never deployed by themselves (their rules ride along with the servers' own policies).
+        const lists = await Promise.all(policySets.filter((ps: any) => !ps.is_addon).map(async (ps: any) => {
           const { versions } = await api.versions(ps.id);
           return versions
             .filter((v: any) => v.status === 'APPROVED' || v.status === 'DEPLOYED')

@@ -1,4 +1,5 @@
 import { currentBaseVersionIdOrNull, layeredRuleRows } from './policy-layers.js';
+import { addonRowsForHost, loadAddonContext } from './policy-addons.js';
 import { createHash } from 'node:crypto';
 
 import { parseRuleAddresses } from '@segmentra/compiler';
@@ -223,6 +224,8 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
   );
   // Verdicts are judged against what a deployment would enforce: the base set's rules first (policy layering).
   const rules = await layeredRuleRows(pool, String(session.policy_version_id), await currentBaseVersionIdOrNull(pool, String(session.policy_version_id)));
+  // ...and the add-on policies the tested host is in scope of.
+  rules.push(...addonRowsForHost(await loadAddonContext(pool, String(session.policy_version_id), [String(session.host_id)], 'current'), String(session.host_id)));
   const { rows: versionRows } = await pool.query(
     `SELECT interface_scope_type, interface_scope_roles, interface_scope_names FROM policy_versions WHERE id = $1`,
     [session.policy_version_id]

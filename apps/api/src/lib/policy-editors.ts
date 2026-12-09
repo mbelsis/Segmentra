@@ -110,7 +110,7 @@ export async function versionContentHash(db: Queryable, versionId: string): Prom
   // The base policy set the version is layered on (services/policy-layers.ts) is part of what is approved. It is
   // added to the hash only when there is one, so the hashes of versions without a base are unchanged.
   const baseRes = await db.query(
-    `SELECT ps.base_policy_set_id FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id = $1`,
+    `SELECT ps.base_policy_set_id, ps.is_addon FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id = $1`,
     [versionId]
   );
   const baseSetId: string | null = baseRes.rows[0]?.base_policy_set_id ? String(baseRes.rows[0].base_policy_set_id) : null;
@@ -132,6 +132,9 @@ export async function versionContentHash(db: Queryable, versionId: string): Prom
       ...(r.source_same_project === true ? ['same_group'] : []),
     ]),
     ...(baseSetId ? { basePolicySetId: baseSetId } : {}),
+    // Add-on policy (services/policy-addons.ts): approving rules to be ADDED to other policies is not approving them
+    // as a policy of their own. Added only when set, so every other hash is unchanged.
+    ...(baseRes.rows[0]?.is_addon === true ? { addon: true } : {}),
   });
   return createHash('sha256').update(canonical).digest('hex');
 }

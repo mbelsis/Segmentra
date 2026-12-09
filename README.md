@@ -12,6 +12,7 @@ The platform enables:
 - **Inventory creation and auto-tagging**
 - **Policy versioning**
 - **Policy layering**: a shared baseline policy under several policy sets, deployed as one ruleset per host
+- **Add-on policies**: extra rules per tag, VLAN or list of servers, added on top of the policy each server already has
 - **Project templates**: write one list of who may talk to whom between the servers of a project, tick the projects, and Segmentra generates the policies for all of them. When servers join or leave a project it lists the firewalls to redeploy, with one click or, opt-in per project template and admin only, automatically (approvals always apply)
 - **Projects**: one approved policy for many look-alike deployments (per customer or project); each host only allows the tagged hosts of its own project
 - **Policy impact analysis**

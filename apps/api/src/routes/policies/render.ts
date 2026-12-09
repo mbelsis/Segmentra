@@ -9,22 +9,25 @@ import { addDestinationSets, compilerDestination, getProtectedDestinations } fro
 import { getDockerCompileInput } from '../../services/swarm.js';
 import { getManagementVlanCidrs, isManagementVlanError } from '../../services/management-vlan.js';
 import { RULE_ORDER_SQL } from '../../lib/policy-editors.js';
-import { isSameProjectRule, sameProjectSets, sourceSetName } from '../../services/host-projects.js';
+import { isSameProjectRule, sourceSetName } from '../../services/host-projects.js';
+import { loadAddonContext, normalizeAddonIds, withAddons } from '../../services/policy-addons.js';
 
 export const policyRenderRouter = Router();
 policyRenderRouter.use(requireAuth);
 
-async function baseForRender(versionId: string, deploymentId: string | null): Promise<string | null> {
+/** The base version and the add-on versions a preview uses: those of `deploymentId` when given, else today's. */
+async function layersForRender(versionId: string, deploymentId: string | null): Promise<{ baseId: string | null; addonIds: string[] | 'current' }> {
   if (deploymentId && /^[0-9a-f-]{36}$/i.test(deploymentId)) {
-    const d = await pool.query(`SELECT base_policy_version_id FROM deployments WHERE id = $1 AND policy_version_id = $2`, [deploymentId, versionId]);
-    if (d.rows[0]) return d.rows[0].base_policy_version_id ?? null;
+    const d = await pool.query(`SELECT base_policy_version_id, addon_policy_version_ids FROM deployments WHERE id = $1 AND policy_version_id = $2`, [deploymentId, versionId]);
+    if (d.rows[0]) return { baseId: d.rows[0].base_policy_version_id ?? null, addonIds: normalizeAddonIds(d.rows[0].addon_policy_version_ids) };
   }
-  return currentBaseVersionIdOrNull(pool, versionId);
+  return { baseId: await currentBaseVersionIdOrNull(pool, versionId), addonIds: 'current' };
 }
 
 policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requireRole('operator', 'approver', 'admin'), async (req, res) => {
   const { versionId, hostId } = req.params;
 
+  const layers = await layersForRender(versionId, typeof req.query.deploymentId === 'string' ? req.query.deploymentId : null);
   const [hostRes, ifRes, vRes, rRes] = await Promise.all([
     pool.query(`SELECT id, hostname, mgmt_ip, ssh_port, ssh_listen_port, firewall_backend FROM hosts WHERE id=$1`, [hostId]),
     pool.query(`SELECT name, role, enabled FROM host_interfaces WHERE host_id=$1`, [hostId]),
@@ -35,7 +38,7 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
     ),
     // With the base set's newest approved version underneath (policy layering), as a deployment created now would.
     // ?deploymentId= (Active Rules): the base version that deployment of this version recorded instead.
-    baseForRender(versionId, typeof req.query.deploymentId === 'string' ? req.query.deploymentId : null).then(async (baseId) => ({ rows: await layeredRuleRows(pool, versionId, baseId) }))
+    layeredRuleRows(pool, versionId, layers.baseId).then((rows) => ({ rows })),
   ]);
 
   if (!hostRes.rows[0] || !vRes.rows[0]) return res.status(404).json({ error: 'not_found' });
@@ -93,8 +96,13 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
   const remotes = new Map<string, Awaited<ReturnType<typeof resolveRemote>>>();
   for (const r of rRes.rows) remotes.set(r.id, await resolveRemote(r));
 
+  await addDestinationSets(rRes.rows, sets);
+  // Plus the add-on policies this host is in scope of, exactly as generateBundle adds them.
+  const addonCtx = await loadAddonContext(pool, versionId, [hostId], layers.addonIds);
+  const hostLayer = await withAddons(pool, addonCtx, hostId, rRes.rows, sets);
+
   const rules = await Promise.all(
-    rRes.rows.map(async (r) => {
+    hostLayer.rows.map(async (r) => {
     const ruleScope =
       r.interface_scope_type === 'ALL_INTERFACES'
         ? { type: 'ALL_INTERFACES' as const }
@@ -104,7 +112,7 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
             ? { type: 'INTERFACE_ROLE' as const, roles: (r.interface_scope_roles ?? []) as string[] }
             : undefined;
 
-    const remote = remotes.get(r.id)!;
+    const remote = remotes.get(r.id) ?? (r.source_type === 'CIDR' ? { kind: 'CIDR' as const } : { kind: 'SET' as const, setName: sourceSetName(r) });
     return {
       id: r.id, // compiler tie-break key (same order as ORDER BY order_index, id)
       orderIndex: Number(r.order_index),
@@ -123,8 +131,6 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
     };
   })
   );
-  await addDestinationSets(rRes.rows, sets);
-  Object.assign(sets, await sameProjectSets(pool, rRes.rows, hostId));
   const protectedDestinations = await getProtectedDestinations(hostId);
 
   // Management VLAN (SSH baseline): same helper as the deployment bundle, so a dangling setting fails the preview
@@ -151,7 +157,7 @@ policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requir
     },
     policyInterfaceScope,
     rules,
-    sets,
+    sets: hostLayer.sets,
     baseline: { mgmtSshCidrs },
     protectedDestinations,
     ...(await getDockerCompileInput(hostId))
