@@ -470,7 +470,7 @@ Go to **Templates → Rule Set Templates** in the sidebar:
 2. **Name:** e.g., "Web Server Standard"
 3. **Category:** (optional) e.g., "Application Servers"
 
-The new template opens at once so you can add its rules. Target tag and auto-apply are only needed for the Generate policy shortcut below.
+The new template opens at once so you can add its rules. A template has no tag and no servers: the policy you add its rules to decides where they apply.
 
 ### Step 2: Add Template Rules
 
@@ -491,13 +491,9 @@ Open a DRAFT (or REJECTED) version of any policy set and click **+ Add from temp
 
 The version is then submitted, approved and deployed like any other.
 
-### Shortcut: Generate policy
+### Templates made with an older release
 
-**Generate policy** (called Instantiate before) creates a new policy set with a DRAFT version straight from one template. It needs to know which servers the new policy covers: the template's target tag, or a host list (`400 host_ids_required` without either). It is disabled while the template has no rules.
-
-### Auto-Apply
-
-If auto-apply is enabled and a host gains the template's target tag (manual tagging, CSV import, auto-tagging rules or discovery), Segmentra automatically creates a policy set scoped to that tag with a DRAFT version from the template (once per template and tag). The version is attributed to the user whose change assigned the tag, or to the system when an auto-tagging rule or discovery assigned it, and the template's author and last editor are recorded as editors of the version (so they cannot approve it). This connects the auto-tagging pipeline to policy creation; the version still needs approval before it can be deployed.
+Earlier releases let a template carry a target tag, an "auto-apply" switch and a "Generate policy" (Instantiate) button that created a policy set straight from the template. These are no longer on the screen: a template is only a list of rules. A template that still has auto-apply on keeps creating a DRAFT policy set when a server gets its tag, and the list shows it in red with a **Turn off** button. The API calls (`POST /policy-templates/:id/instantiate`, `targetTagId`, `autoApply`) still exist for scripts.
 
 ---
 
@@ -1300,7 +1296,7 @@ These jobs run as `setInterval` callbacks in the API process — no external sch
 
 ```
                     ┌─────────┐
-                    │  DRAFT  │ ← Create / Clone / Template: Generate policy
+                    │  DRAFT  │ ← Create / Clone / Add from templates
                     └────┬────┘
                          │ Submit for Approval
                          ▼

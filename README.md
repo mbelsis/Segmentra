@@ -17,7 +17,7 @@ The platform enables:
 - **Policy impact analysis**
 - **Policy troubleshooting**
 - **Policy canary testing**
-- **Rule set templates**: named lists of rules copied into any draft policy with "Add from templates" (and auto-assignment by tag)
+- **Rule set templates**: named lists of rules copied into any draft policy with "Add from templates"
 - **Segregation of duties**
 - **Approval tracking**
 - **Audit trails**
