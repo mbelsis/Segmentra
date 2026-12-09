@@ -681,6 +681,7 @@ The tables below list the main columns; migrations 033–050 added, among others
 - `requires_approval` (boolean, default false) — set for high-risk deployments and for targets outside the policy set scope; a second person must approve
 - `approval_reason` (text, nullable) — why approval is required (migration 048)
 - `base_policy_version_id` (uuid, FK → policy_versions.id, nullable; migration 062) — the base set's version this deployment puts under its own rules, fixed at create
+- `addon_policy_version_ids` (uuid[], default `{}`; migration 069) — the add-on policy versions this deployment adds after its own rules, fixed at create (sorted; per host only those whose scope contains the host apply; see [Add-on Policies](#add-on-policies))
 - `approved_by` (uuid, FK → users.id, nullable)
 - `approved_at` (timestamptz, nullable)
 - `canary_size` (int, nullable)
