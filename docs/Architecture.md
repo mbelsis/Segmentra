@@ -176,6 +176,7 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 - `POST /auth/login` — Body: `{ "username": "...", "password": "..." }`. Tries a local user (`users.password_hash`) first, then LDAP. Attempts are counted per client IP and per username before the password check (see [Login Security](#login-security)). Directory (LDAP) users get tokens valid for `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` (default 60), local users 12 h.
 - `POST /auth/logout` — with a valid token, bumps the user's `token_version`, which ends all of that user's sessions; audited as `LOGOUT`. Without a valid token it is a no-op
 - `GET /auth/me` — current user + roles
+- `GET /auth/tokens`, `POST /auth/tokens`, `DELETE /auth/tokens/:id` — personal API tokens (session login required, local users only). Body of create: `{ name, scope?: 'full'|'read_only', expiresInDays? }` (1–365 days, default 90; the UI offers 7 days to 1 year); the response carries the token (`sgm_…`) once. A bearer starting with `sgm_` authenticates as its user with live roles (`read_only`: viewer, GET only); `/admin`, `/ssh-credentials`, `/auth/tokens` and `/auth/change-password` answer `403 session_required` to any token (`services/api-tokens.ts`)
 - `POST /auth/change-password` — change the current local user's password (password policy below; `400 password_unchanged` when the new password equals the current one; 5 wrong current passwords per user per 15 minutes, then `429`). Revokes all other sessions and returns a fresh token
 
 ### Admin (`admin`)
@@ -335,6 +336,12 @@ Host deployments that stay `RUNNING` (counted from when the host lock was acquir
 
 - `GET /compliance/hosts/:hostId` — `{ hostId, hostname, status: 'compliant'|'drifted'|'unknown'|'error', currentHash, expectedHash, backend, lastDeployment, message?, error? }`. Compares the hash of Segmentra's live rules with `deployment_hosts.applied_live_hash` (see [Drift Detection](#drift-detection--configuration-compliance)). Also returns `persistence: { status, state, method, warnings, error }`: whether the distribution's boot configuration holds the same Segmentra state (`state: in_sync|differs|missing|none|learning`); a compliant host whose boot configuration differs or is missing keeps status `compliant` with a message. On iptables hosts the status is `drifted` with `reason: 'bypass_possible'` and `bypassRules` listed when an ACCEPT ahead of Segmentra's jump in `INPUT`/`FORWARD` can let traffic past the policy (the message names the jump's position). While a learning or policy-test session runs on the host, the response carries `activeSession` and a message
 - `POST /compliance/hosts/bulk` — Body: `{ hostIds: string[] }`
+- `GET /compliance/drift`, `POST /compliance/drift/run` — stored result of the scheduled drift detection (`host_drift_status`), and run it now
+- `GET /compliance/outdated`, `POST /compliance/outdated/run` — hosts whose deployed rules are out of date against today's inventory (`host_policy_staleness`), and recompute now. Neither deploys anything
+
+### Metrics
+
+- `GET /metrics` — Prometheus text format, counts only (hosts, deployments and policy versions per status, active log-only sessions, drifted and out-of-date hosts). Exists only when `SEGMENTRA_METRICS_TOKEN` is set and needs that value as bearer token; `404` otherwise (`routes/metrics.ts`)
 
 ### Host Readiness (`operator`, `admin`)
 
@@ -555,6 +562,7 @@ The tables below list the main columns; migrations 033–050 added, among others
 - `hostname` (text, unique)
 - `mgmt_ip` (inet)
 - `ssh_port` (int, default 22) — SSH port for deployments
+- `ssh_listen_port` (int, nullable; migration 061) — the port sshd listens on when Segmentra reaches the host through a port forward; NULL = `ssh_port`. The management SSH baseline opens this port. Admin only
 - `environment` (text)
 - `os_family` (text)
 - `firewall_backend` (text) — `auto|nftables|iptables|firewalld|ufw`
@@ -599,6 +607,7 @@ The tables below list the main columns; migrations 033–050 added, among others
 - `created_by` (uuid, FK → users.id)
 - `created_at` (timestamptz)
 - `source_template_id` (uuid, FK → policy_templates.id, nullable)
+- `base_policy_set_id` (uuid, FK → policy_sets.id, nullable; migration 062) — the set this one builds on (one level; see [Policy Layering](#policy-layering))
 - `last_version_number` (int, default 0) — highest version number ever used, kept by trigger `trg_policy_versions_last_number`, so numbers of deleted versions are not reused (migration 046)
 
 #### `policy_set_hosts`
@@ -667,6 +676,7 @@ The tables below list the main columns; migrations 033–050 added, among others
 - `status` (text) — `SCHEDULED|QUEUED|RUNNING|PAUSED|SUCCEEDED|FAILED|PARTIAL|CANCELLED|EXPIRED`
 - `requires_approval` (boolean, default false) — set for high-risk deployments and for targets outside the policy set scope; a second person must approve
 - `approval_reason` (text, nullable) — why approval is required (migration 048)
+- `base_policy_version_id` (uuid, FK → policy_versions.id, nullable; migration 062) — the base set's version this deployment puts under its own rules, fixed at create
 - `approved_by` (uuid, FK → users.id, nullable)
 - `approved_at` (timestamptz, nullable)
 - `canary_size` (int, nullable)
@@ -717,6 +727,15 @@ The tables below list the main columns; migrations 033–050 added, among others
 - `status` (text, default `RUNNING`) — e.g. `RUNNING|DONE`
 
 ### Auditing
+
+#### `host_drift_status` (migration 058)
+- `host_id` (uuid, PK, FK → hosts.id), `status` (`compliant|drifted`), `reason`, `message`, `checked_at`, `drifted_since`, `last_error` — last result of the scheduled drift detection per host
+
+#### `host_policy_staleness` (migration 059)
+- `host_id` (uuid, PK, FK → hosts.id), `deployment_id` (FK → deployments.id), `status` (`current|outdated|error`), `applied_hash`, `expected_hash`, `message`, `checked_at`, `outdated_since` — last result of the out-of-date policy check per host
+
+#### `api_tokens` (migration 060)
+- `id` (uuid, PK), `user_id` (FK → users.id, cascade), `name`, `token_hash` (SHA-256, unique), `token_prefix`, `scope` (`full|read_only`), `created_at`, `expires_at`, `last_used_at`, `revoked_at`
 
 #### `audit_events`
 - `id` (uuid, PK)
@@ -1205,6 +1224,24 @@ Segmentra provides **agentless drift detection** by comparing current firewall r
 - **Real-time Detection**: Check compliance on-demand
 - **Bulk Operations**: Check hundreds of hosts at once
 - **Visual Indicators**: Color-coded status in UI
+
+#### Scheduled drift detection
+
+`services/drift-monitor.ts`, off unless `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` is set (5–10080): runs the same check for every host with a deployed policy, two at a time, under `tryAcquireHostLock` (busy hosts are skipped for that run). Results go to `host_drift_status`; a host that becomes drifted is audited as `COMPLIANCE_DRIFT_DETECTED` (`COMPLIANCE_DRIFT_RESOLVED` when compliant again) and one `COMPLIANCE_DRIFT` notification is sent per run. Nothing is repaired.
+
+#### Out-of-date policies
+
+`services/policy-staleness.ts`, every `SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES` (default 10, `0` = off): for each host's current deployment it compiles the same version with today's inventory, exactly as `generateBundle` does (including the base layer), and compares the hash with `deployment_hosts.applied_hash`. No host is contacted. Results go to `host_policy_staleness`; newly outdated hosts are audited (`POLICY_OUT_OF_DATE`) with one notification per run. The Dashboard's **Redeploy…** creates an ordinary deployment of the same version; starting it is a person's action.
+
+### Policy Layering
+
+A policy set can build on one base set (`policy_sets.base_policy_set_id`; one level, a base cannot itself have a base, and a set that others build on cannot be deleted: `409 policy_set_in_use_as_base`). A host still receives one ruleset per deployment.
+
+- **Compile input:** `layeredRuleRows(db, versionId, baseVersionId)` in `services/policy-layers.ts` returns the base version's rules first (order indexes -N..-1, marked `layer: 'base'`; the base version's interface scope is written onto rules that used the policy's scope), then the version's own. Because the first matching rule wins, a base DENY cannot be overridden.
+- **Which base version:** the base set's newest `APPROVED`/`DEPLOYED` version, fixed on the deployment at create (`deployments.base_policy_version_id`; `409 base_policy_not_approved` when there is none) and checked again at run start. Render, safety check, policy tests and the out-of-date check use the current one, so a newer approved base version lists the dependent hosts as out of date.
+- **Approvals:** the base set id is part of `versionContentHash` only when there is one. Changing a set's base therefore invalidates its approvals (`409 version_changed_since_approval`), while hashes of sets without a base are unchanged.
+- **Expiry:** a REVERT copies the previous deployment's base version, and "same version" also compares it.
+- **Not layer-aware:** policy-as-code documents, the configuration backup, Kubernetes generation, IoT coverage, the excessive-rules audit and recommendation de-duplication.
 
 ### Safety Guardrails
 
@@ -1722,7 +1759,7 @@ Multi-channel alerting for security events and operational changes.
 |-------------|---------------|---------|
 | **Slack** | `{ "webhookUrl": "https://hooks.slack.com/services/..." }` | Posts formatted messages with color-coded severity |
 | **Webhook** | `{ "url": "https://...", "authHeader": "Bearer ..." }` | POSTs JSON payload to any HTTP endpoint |
-| **Email** | `{ "to": "admin@company.com" }` | Not implemented: delivery fails with an error and is logged as `FAILED` (no SMTP client) |
+| **Email** | `{ "to": "admin@company.com" }` (or a list) | Plain-text mail through the SMTP server of `SEGMENTRA_SMTP_URL` / `SEGMENTRA_SMTP_FROM` (`services/email.ts`); STARTTLS is required for `smtp://` unless `SEGMENTRA_SMTP_ALLOW_PLAINTEXT=true`. Without SMTP configured, sends are logged as `FAILED` with that reason |
 
 #### Event Types
 
@@ -1741,7 +1778,7 @@ Multi-channel alerting for security events and operational changes.
 | `AUDIT_RESTORE_FAILED` | A Firewall Learning session or policy test could not restore the host's rules (`body.kind`: `learning` or `policy_test`; sent at the 3rd failed attempt and every 10th after) |
 | `FIREWALL_SESSION_STARTED` | A Firewall Learning session or policy test put hosts into log-only mode (with the host count) |
 
-`COMPLIANCE_DRIFT` can be subscribed to, but no code currently emits it (compliance checks are on demand and do not notify).
+`COMPLIANCE_DRIFT` is sent by the scheduled drift detection (one per run, for hosts that became drifted; on-demand checks do not notify), and `POLICY_OUT_OF_DATE` by the out-of-date policy check (one per run, for hosts that became outdated).
 
 #### Design
 
@@ -2354,6 +2391,11 @@ The API validates these in `apps/api/src/lib/env.ts`:
 - `CORS_ORIGIN` (optional) — Comma-separated HTTP(S) browser origins without paths or wildcards. Empty grants no cross-origin access in production (same-origin nginx access works); development allows all origins.
 - `TRUST_PROXY` (optional; `1` in docker-compose) — Express `trust proxy` value when running behind a reverse proxy: the number of proxy hops or the proxies' addresses; `true` trusts any `X-Forwarded-For` and is warned about at startup
 - `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` (default `60`, 5–720) — lifetime of directory (LDAP) users' tokens; local users keep 12 h
+- `SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES` (default `10`, `0` = off) — out-of-date policy check
+- `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` (off by default, 5–10080) — scheduled drift detection
+- `SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY` (default off) — `true`: only admins create deployments with expiry action `REMOVE` (`403 expiry_remove_requires_admin`)
+- `SEGMENTRA_METRICS_TOKEN` (optional, at least 16 characters) — turns on `GET /api/metrics`
+- `SEGMENTRA_SMTP_URL`, `SEGMENTRA_SMTP_FROM`, `SEGMENTRA_SMTP_ALLOW_PLAINTEXT` — SMTP for email notification channels
 
 Read elsewhere:
 
@@ -2393,6 +2435,8 @@ Started in `apps/api/src/index.ts` (all in-process `setInterval` timers), only i
 | Inventory discovery | 1 min | Starts runs of due discovery profiles (claimed with `SKIP LOCKED`); at startup, runs left `RUNNING` by a previous process are marked `FAILED` (`services/discovery.ts`) |
 | Policy test sessions | 1 min (and at start) | Restores hosts and collects logs of expired policy test sessions; failed restores are retried with backoff; tests interrupted while `DEPLOYING` are restored |
 | Operational log retention | daily (and at start) | Deletes `notification_log`, `integration_events` and `security_audit_results` rows older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (`pruneOperationalLogs` in `services/notifications.ts`) |
+| Out-of-date policies | `SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES` (default 10 min, `0` = off) | Recompiles the version each host runs with today's inventory and records hosts whose rules would change (`services/policy-staleness.ts`); never deploys |
+| Scheduled drift detection | `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` (off by default) | Read-only drift check of every host with a deployed policy (`services/drift-monitor.ts`) |
 
 A single API instance is the supported topology. A second process on the same database does not take the primary lock: it serves requests, logs a warning and retries every `SEGMENTRA_INSTANCE_LOCK_RETRY_MS` (default 30 s); when the primary dies it takes over, runs the recovery and starts the jobs. Per-deployment owner locks keep a process from recovering runs another live process is executing.
 

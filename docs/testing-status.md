@@ -2,7 +2,7 @@
 
 Segmentra changes firewall rules on real hosts, clusters and gateways, and it is a work in progress. This page lists the known limitations, what has actually been exercised, what has not, and what is not implemented yet. Segmentra has been tested mainly in lab environments: Docker containers (Alpine, Debian 12, Ubuntu 24.04 and Rocky Linux 9.3), kind clusters, and automated runs through the web UI. The feature guides (for example [Kubernetes](kubernetes.md) and [Policy as Code](policy-as-code.md)) each carry a short **Tested** / **Not tested yet** note; this page has the details.
 
-Last updated: 2026-12-08.
+Last updated: 2026-12-09.
 
 ## Known limitations
 
