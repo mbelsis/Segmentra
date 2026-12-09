@@ -40,6 +40,11 @@ const HOW_IT_WORKS = [
   { where: 'Deployments', title: 'Deploy', text: 'The rules are pushed to the firewalls of the servers in the ticked projects.' }
 ];
 
+/** A down arrow between two numbered cards: the page is read from top to bottom, one step after the other. */
+function FlowArrow() {
+  return <div aria-hidden="true" style={{ textAlign: 'center', color: '#8b6914', fontSize: '22px', lineHeight: 1, margin: '-8px 0 8px' }}>↓</div>;
+}
+
 export function ProjectBlueprintsPage() {
   const { roles } = useAuth();
   const canEdit = hasRole(roles, 'operator', 'admin');
@@ -424,6 +429,7 @@ export function ProjectBlueprintsPage() {
               {canEdit && <button className="btn-secondary" style={{ marginTop: 8 }} onClick={() => setLines((prev) => [...prev, emptyLine()])}>+ Add line</button>}
             </div>
 
+            <FlowArrow />
             <div className="card" style={{ marginBottom: 16 }}>
               <h3 style={{ marginTop: 0 }}>2. Which projects</h3>
               <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -474,15 +480,19 @@ export function ProjectBlueprintsPage() {
             </div>
 
             {canEdit && (
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 16 }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 16, flexWrap: 'wrap' }}>
                 <button className="btn-primary" disabled={busy || !dirty} onClick={save}>{creating ? 'Create project template' : 'Save changes'}</button>
                 {!creating && dirty && <span style={{ color: '#a33', fontSize: '13px' }}>Unsaved changes</span>}
+                <span style={{ fontSize: '12.5px', color: '#78644e' }}>
+                  Saves everything above: the name, description and baseline, the list (1) and the projects (2). Saving changes no policy and no firewall; that starts with "Generate policies" in step 3.
+                </span>
                 {!creating && <button className="btn-secondary" style={{ marginLeft: 'auto' }} disabled={busy} onClick={remove}>Delete project template</button>}
               </div>
             )}
 
             {data && !creating && (
               <>
+                <FlowArrow />
                 <div className="card" style={{ marginBottom: 16 }}>
                   <h3 style={{ marginTop: 0 }}>3. Policies</h3>
                   <p style={{ fontSize: '13px', color: '#78644e', marginTop: 0 }}>
@@ -597,6 +607,7 @@ export function ProjectBlueprintsPage() {
                   )}
                 </div>
 
+                <FlowArrow />
                 <div className="card" id="up-to-date-card" style={{ marginBottom: 16 }}>
                   <h3 style={{ marginTop: 0 }}>4. Keep the servers up to date</h3>
                   <p style={{ fontSize: '13px', color: '#78644e', marginTop: 0 }}>
@@ -689,6 +700,7 @@ export function ProjectBlueprintsPage() {
                   </div>
                 </div>
 
+                <FlowArrow />
                 <div className="card">
                   <h3 style={{ marginTop: 0 }}>5. Check the projects</h3>
                   {data.projectCheck.length === 0 && <p style={{ color: '#a33', fontSize: '13px' }}>No project is selected, so "Create deployments" has no servers to target.</p>}

@@ -1,6 +1,6 @@
 import { FlowSteps } from '../components/FlowSteps';
 import { useState, useEffect } from 'react';
-import { api, errorMessage, isApiError } from '../lib/api';
+import { api, errorMessage } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
 
 const EMPTY_RULE_FORM = { direction: 'IN', action: 'ALLOW', protocol: 'tcp', ports: '', sourceType: 'CIDR', sourceValue: '0.0.0.0/0', sourceSameProject: false, logMode: 'NONE', comment: '', destinationType: 'CIDR', destinationValue: '' };
@@ -26,7 +26,7 @@ export function PolicyTemplatesPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<any>(null);
   const [templateRules, setTemplateRules] = useState<any[]>([]);
-  const [form, setForm] = useState({ name: '', description: '', category: '', targetTagId: '', autoApply: false, interfaceScopeType: 'ALL_INTERFACES' as string });
+  const [form, setForm] = useState({ name: '', description: '', category: '', interfaceScopeType: 'ALL_INTERFACES' as string });
   const [ruleForm, setRuleForm] = useState(EMPTY_RULE_FORM);
   // Pickers for FORWARD rule destinations (loaded on first use)
   const [destOptions, setDestOptions] = useState<{ vlans: any[]; hosts: any[]; iotAssets: any[] } | null>(null);
@@ -67,12 +67,10 @@ export function PolicyTemplatesPage() {
         name: form.name,
         description: form.description || undefined,
         category: form.category || undefined,
-        targetTagId: form.targetTagId || undefined,
-        autoApply: form.autoApply,
         interfaceScopeType: form.interfaceScopeType,
       });
       setShowCreate(false);
-      setForm({ name: '', description: '', category: '', targetTagId: '', autoApply: false, interfaceScopeType: 'ALL_INTERFACES' });
+      setForm({ name: '', description: '', category: '', interfaceScopeType: 'ALL_INTERFACES' });
       await load();
       // A template without rules is of no use: open it at once, with the rule form in view.
       if (created?.template?.id) {
@@ -126,7 +124,7 @@ export function PolicyTemplatesPage() {
       setTemplateRules(res.rules);
       setRuleForm(EMPTY_RULE_FORM);
       setJustCreated(null);
-      // keep the Rules count in the list (and the Generate policy button) in step
+      // keep the Rules count in the list in step
       setTemplates(prev => prev.map(t => (t.id === selectedTemplate.id ? { ...t, rule_count: res.rules.length } : t)));
     } catch (e: any) { setError(errorMessage(e)); }
   };
@@ -139,32 +137,13 @@ export function PolicyTemplatesPage() {
     } catch (e: any) { setError(errorMessage(e)); }
   };
 
-  const instantiate = async (templateId: string) => {
-    // Check if template has rules
-    const template = templates.find(t => t.id === templateId);
-    if (template && parseInt(template.rule_count) === 0) {
-      if (!confirm('This template has 0 rules. The generated policy will have no firewall rules (only baseline rules will apply at deploy time). Continue anyway?')) return;
-    }
-    let body: { name?: string } | undefined;
-    for (;;) {
-      try {
-        const result = await api.templates.instantiate(templateId, body);
-        alert(`Generated the policy set "${result.policySet.name}" with ${result.rulesCreated} rules as a draft. Nothing is active until it is approved and deployed. Open Policy Sets to review it.`);
-        load();
-      } catch (e: any) {
-        if (isApiError(e) && e.code === 'policy_set_name_taken') {
-          // Policy set names are unique (case-insensitively): ask for another one and try again.
-          const name = prompt(`${e.message}\n\nName for the new policy set:`, `${body?.name ?? template?.name ?? 'Policy'} (copy)`);
-          if (name && name.trim()) { body = { name: name.trim() }; continue; }
-          setError(e.message);
-        } else if (isApiError(e) && e.code === 'host_ids_required') {
-          setError(`${e.message} This template has no target tag, so the new policy set would cover no host: give the template a target tag, or create the policy set under Policy Sets and pick its hosts there.`);
-        } else {
-          setError(errorMessage(e));
-        }
-      }
-      return;
-    }
+  /** A template made before templates were rule lists only may still create draft policies for a tag: turn that off. */
+  const stopAutoApply = async (t: any) => {
+    if (!confirm(`Stop "${t.name}" from creating a draft policy when a server gets the tag "${t.target_tag_name}"?\n\nThe template and its rules stay. Policies it already created are not changed.`)) return;
+    try {
+      await api.templates.update(t.id, { autoApply: false, targetTagId: null });
+      load();
+    } catch (e: any) { setError(errorMessage(e)); }
   };
 
   const deleteTemplate = async (id: string) => {
@@ -187,17 +166,13 @@ export function PolicyTemplatesPage() {
           so nobody types them again or gets them slightly different each time.
         </p>
         <p style={{ fontSize: '14px' }}>
-          <strong>What it is:</strong> a named list of firewall rules, nothing more. It is not tied to servers or tags and is never deployed itself.
+          <strong>What it is:</strong> a named list of firewall rules, nothing more. It is not tied to servers or tags and is never deployed itself: the policy you add the rules to decides which servers they apply to.
           When you write a policy, you choose <strong>Add from templates</strong> and tick one or more: their rules are copied into the policy.
         </p>
         <FlowSteps steps={HOW_IT_WORKS} label="How a rule set template works" />
         <p style={{ fontSize: '13px', color: '#78644e', margin: 0 }}>
           The rules are <strong>copied</strong>: changing a template later does not change policies that already used it. For rules that must stay the same everywhere and follow every change,
           use a baseline policy set instead (Policy Sets → "Builds on").
-        </p>
-        <p style={{ fontSize: '13px', color: '#78644e', margin: '6px 0 0' }}>
-          <strong>Shortcut:</strong> "Generate policy" creates a new policy set straight from one template. It needs the template's target tag to know which servers the new policy covers;
-          with auto-apply on, Segmentra does this by itself when a server gets that tag. The policy is always a draft and still needs approval.
         </p>
       </div>
       {error && <div style={{ color: 'red', marginBottom: 8 }}>{error} <button onClick={() => setError('')}>dismiss</button></div>}
@@ -217,13 +192,6 @@ export function PolicyTemplatesPage() {
             <input placeholder="Name" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} />
             <input placeholder="Category" value={form.category} onChange={e => setForm(f => ({ ...f, category: e.target.value }))} />
             <input placeholder="Description" value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} />
-            <select value={form.targetTagId} onChange={e => setForm(f => ({ ...f, targetTagId: e.target.value }))}>
-              <option value="">No target tag (only needed for Generate policy)</option>
-              {tags.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-            </select>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '13px', color: '#5c4633' }}>
-              <input type="checkbox" checked={form.autoApply} onChange={e => setForm(f => ({ ...f, autoApply: e.target.checked }))} /> Auto-apply when tag assigned
-            </label>
           </div>
           <div style={{ marginTop: 16, display: 'flex', gap: 8 }}>
             <button
@@ -273,10 +241,7 @@ export function PolicyTemplatesPage() {
               <tr>
                 <th>Name</th>
                 <th>Category</th>
-                <th>Target Tag</th>
                 <th style={{ textAlign: 'center' }}>Rules</th>
-                <th style={{ textAlign: 'center' }}>Auto-Apply</th>
-                <th style={{ textAlign: 'center' }} title="How many policies were generated from this template">Policies generated</th>
                 {canManage && <th>Actions</th>}
               </tr>
             </thead>
@@ -297,18 +262,20 @@ export function PolicyTemplatesPage() {
                       <div>
                         <strong style={{ color: '#292018' }}>{t.name}</strong>
                         {t.description && <div style={{ fontSize: '11px', color: '#97846c', marginTop: 2 }}>{t.description}</div>}
+                        {t.auto_apply && t.target_tag_name && (
+                          <div style={{ fontSize: '11px', color: '#a33', marginTop: 2 }}>
+                            Older setting: creates a draft policy when a server gets the tag "{t.target_tag_name}".
+                            {canManage && <> <button className="btn-small" onClick={(e) => { e.stopPropagation(); stopAutoApply(t); }}>Turn off</button></>}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </td>
                   <td>{t.category ? <span style={{ padding: '2px 8px', background: '#f0ebe2', borderRadius: 10, fontSize: '11px', color: '#5c4633' }}>{t.category}</span> : <span style={{ color: '#b8a890' }}>—</span>}</td>
-                  <td>{t.target_tag_name ? <span style={{ padding: '2px 8px', background: '#e8f5e9', borderRadius: 10, fontSize: '11px', color: '#2e7d32' }}>{t.target_tag_name}</span> : <span style={{ color: '#b8a890' }}>—</span>}</td>
                   <td style={{ textAlign: 'center', fontWeight: 600 }}>{parseInt(t.rule_count) === 0 ? <span style={{ color: '#a33', fontWeight: 500 }}>none yet{canManage ? ': click to add' : ''}</span> : t.rule_count}</td>
-                  <td style={{ textAlign: 'center' }}>{t.auto_apply ? <span style={{ color: '#5a7a3a', fontWeight: 600 }}>Yes</span> : <span style={{ color: '#b8a890' }}>No</span>}</td>
-                  <td style={{ textAlign: 'center' }}>{t.instantiation_count}x</td>
                   {canManage && <td>
                     <div style={{ display: 'flex', gap: 4, whiteSpace: 'nowrap' }}>
                       <button onClick={(e) => { e.stopPropagation(); selectTemplate(t); }} className="btn-small" title="Open this template to see, add or delete its rules">Edit rules ›</button>
-                      <button onClick={(e) => { e.stopPropagation(); instantiate(t.id); }} disabled={parseInt(t.rule_count) === 0} className="btn-small" style={{ opacity: parseInt(t.rule_count) === 0 ? 0.45 : 1, background: '#8b6914', color: '#fdfcf9', border: 'none', borderRadius: 5, padding: '4px 10px', fontSize: '12px', fontWeight: 600, cursor: parseInt(t.rule_count) === 0 ? 'not-allowed' : 'pointer' }} title={parseInt(t.rule_count) === 0 ? 'Add at least one rule first: click the template to open it' : 'Shortcut: creates a new policy set with a draft version from this template. Nothing is active until it is approved and deployed.'}>Generate policy</button>
                       <button onClick={(e) => { e.stopPropagation(); deleteTemplate(t.id); }} className="btn-small btn-danger">Delete</button>
                     </div>
                   </td>}
@@ -316,7 +283,7 @@ export function PolicyTemplatesPage() {
               ))}
               {templates.length === 0 && (
                 <tr>
-                  <td colSpan={canManage ? 7 : 6} className="empty-state" style={{ textAlign: 'center', padding: 30 }}>
+                  <td colSpan={canManage ? 4 : 3} className="empty-state" style={{ textAlign: 'center', padding: 30 }}>
                     No templates found.{canManage && ' Click "+ New Template" to create one.'}
                   </td>
                 </tr>
@@ -333,7 +300,7 @@ export function PolicyTemplatesPage() {
             <div style={{ padding: 16 }}>
             {justCreated === selectedTemplate.id && (
               <div style={{ padding: '8px 12px', background: '#eef5ea', borderRadius: 6, marginBottom: 12, fontSize: '13px' }}>
-                Template created. <strong>Now add its rules below.</strong> After that it can be chosen with "Add from templates" in any draft policy.
+                Template created. <strong>Now add its rules below.</strong> After that, open a draft policy under Policy Sets and choose "Add from templates".
               </div>
             )}
             <div style={{ padding: '8px 12px', background: '#f7f4ef', borderRadius: 6, marginBottom: 12, fontSize: '12.5px', color: '#78644e', borderLeft: '3px solid #d4c9b8' }}>
