@@ -20,7 +20,7 @@ import { updateSchema } from '../lib/zod-update.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import {
   BlueprintError, blueprintOverview, generateFromBlueprint, lineProblems, listBlueprints, loadBlueprint,
-  MAX_BLUEPRINT_LINES, normalizeLines, replaceProjects, replaceLines
+  MAX_BLUEPRINT_LINES, normalizeLines, replaceProjects, replaceLines, blueprintBaseProblem
 } from '../services/project-blueprints.js';
 import { evaluateAllRules } from '../services/tag-rule-engine.js';
 
@@ -47,7 +47,9 @@ const blueprintSchema = z.object({
   description: z.string().max(1000).nullable().optional(),
   allProjects: z.boolean().optional(),
   projects: z.array(z.string().trim().min(1).max(253)).max(2000).optional(),
-  lines: z.array(lineSchema).max(MAX_BLUEPRINT_LINES).optional()
+  lines: z.array(lineSchema).max(MAX_BLUEPRINT_LINES).optional(),
+  // Baseline: the policy set every generated policy set builds on (null = none)
+  basePolicySetId: z.string().guid().nullable().optional()
 });
 
 function sendError(res: any, e: unknown): boolean {
@@ -81,9 +83,13 @@ projectBlueprintsRouter.post('/', WRITE, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (b.basePolicySetId) {
+      const problem = await blueprintBaseProblem(client, null, b.basePolicySetId);
+      if (problem) throw new BlueprintError(400, 'base_policy_set_invalid', problem);
+    }
     const row = (await client.query(
-      `INSERT INTO project_blueprints (name, description, all_projects, created_by) VALUES ($1, $2, $3, $4) RETURNING id`,
-      [b.name, b.description ?? null, b.allProjects ?? false, req.auth!.userId ?? null]
+      `INSERT INTO project_blueprints (name, description, all_projects, created_by, base_policy_set_id) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+      [b.name, b.description ?? null, b.allProjects ?? false, req.auth!.userId ?? null, b.basePolicySetId ?? null]
     )).rows[0];
     await replaceLines(client, row.id, lines);
     await replaceProjects(client, row.id, b.projects ?? []);
@@ -125,14 +131,20 @@ projectBlueprintsRouter.put('/:id', WRITE, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
     }
+    if (b.basePolicySetId) {
+      const problem = await blueprintBaseProblem(client, existing.id, b.basePolicySetId);
+      if (problem) throw new BlueprintError(400, 'base_policy_set_invalid', problem);
+    }
     await client.query(
       `UPDATE project_blueprints
           SET name = COALESCE($2, name),
               description = CASE WHEN $3 THEN $4 ELSE description END,
               all_projects = COALESCE($5, all_projects),
+              base_policy_set_id = CASE WHEN $6 THEN $7::uuid ELSE base_policy_set_id END,
               updated_at = now()
         WHERE id = $1`,
-      [existing.id, b.name ?? null, Object.prototype.hasOwnProperty.call(req.body ?? {}, 'description'), b.description ?? null, b.allProjects ?? null]
+      [existing.id, b.name ?? null, Object.prototype.hasOwnProperty.call(req.body ?? {}, 'description'), b.description ?? null, b.allProjects ?? null,
+       b.basePolicySetId !== undefined, b.basePolicySetId ?? null]
     );
     if (lines) await replaceLines(client, existing.id, lines);
     if (b.projects) await replaceProjects(client, existing.id, b.projects);

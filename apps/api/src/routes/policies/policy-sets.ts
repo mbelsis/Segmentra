@@ -13,9 +13,13 @@ export const policySetsRouter = Router();
 policySetsRouter.use(requireAuth);
 
 // GET endpoints are read-only and accessible to viewers
-policySetsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
+// ?project=<name>: only the policy sets whose scope (tag, VLAN or host list) contains a host of that project.
+policySetsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
+  const project = String(req.query.project ?? '').trim().toLowerCase();
   const { rows } = await pool.query(
-    `SELECT ps.*,
+    `${project ? `WITH ph AS MATERIALIZED (SELECT h.id, h.vlan_id FROM hosts h WHERE segmentra_host_project(h.hostname, h.project_override) = $1)` : ''}
+     SELECT ps.*,
+       (SELECT bp.name FROM project_blueprints bp WHERE bp.id = ps.blueprint_id) as blueprint_name,
        (SELECT b.name FROM policy_sets b WHERE b.id = ps.base_policy_set_id) as base_policy_set_name,
        (SELECT COUNT(*)::int FROM policy_sets d WHERE d.base_policy_set_id = ps.id) as dependent_set_count,
        (SELECT COUNT(*)::int FROM policy_versions pv WHERE pv.policy_set_id = ps.id) as version_count,
@@ -24,7 +28,12 @@ policySetsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin')
        (SELECT COUNT(*)::int FROM policy_versions pv WHERE pv.policy_set_id = ps.id AND pv.status = 'PENDING_APPROVAL') as pending_count,
        (SELECT COUNT(*)::int FROM policy_versions pv WHERE pv.policy_set_id = ps.id AND pv.status = 'DRAFT') as draft_count,
        (SELECT COUNT(*)::int FROM policy_versions pv WHERE pv.policy_set_id = ps.id AND pv.status = 'REJECTED') as rejected_count
-     FROM policy_sets ps ORDER BY ps.created_at DESC`
+     FROM policy_sets ps
+     ${project ? `WHERE (ps.scope_type = 'TAG' AND EXISTS (SELECT 1 FROM ph JOIN host_tags ht ON ht.host_id = ph.id WHERE ht.tag_id = ps.scope_tag_id))
+                     OR (ps.scope_type = 'VLAN' AND EXISTS (SELECT 1 FROM ph WHERE ph.vlan_id = ps.scope_vlan_id))
+                     OR (ps.scope_type = 'HOST_LIST' AND EXISTS (SELECT 1 FROM ph JOIN policy_set_hosts psh ON psh.host_id = ph.id WHERE psh.policy_set_id = ps.id))` : ''}
+     ORDER BY ps.created_at DESC`,
+    project ? [project] : []
   );
   res.json({ policySets: rows });
 });
@@ -202,7 +211,16 @@ policySetsRouter.delete('/:id', requireRole('operator', 'admin'), async (req, re
         [req.params.id]
       );
       const dependents = await client.query(`SELECT name FROM policy_sets WHERE base_policy_set_id = $1 ORDER BY name LIMIT 5`, [req.params.id]);
-      if (dependents.rows.length > 0) {
+      const blueprints = await client.query(`SELECT name FROM project_blueprints WHERE base_policy_set_id = $1 ORDER BY name LIMIT 5`, [req.params.id]);
+      if (blueprints.rows.length > 0) {
+        refusal = {
+          status: 409,
+          body: {
+            error: 'policy_set_in_use_as_base',
+            message: `Cannot delete this policy set: it is the baseline of the project blueprint(s) ${blueprints.rows.map((r: any) => `"${r.name}"`).join(', ')}. Choose another baseline there first.`
+          }
+        };
+      } else if (dependents.rows.length > 0) {
         refusal = {
           status: 409,
           body: {

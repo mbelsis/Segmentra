@@ -361,6 +361,10 @@ A blueprint always means **inside the same project**. With the line "worker-1 to
 
 **Adding a project.** Add its servers to the inventory with the usual names. They get their tags automatically. Tick the new project in the blueprint (not needed with "All projects") and click **Create deployments**. Because the servers joined after the versions were approved, these deployments need the usual deployment approval.
 
+**Baseline policy.** If every server should also get some common rules (monitoring, backup, jump host), put those rules in an ordinary policy set, have it approved, and choose it in the blueprint's **Baseline policy** field. Every policy the blueprint generates then builds on it: a server gets the baseline's rules first and the blueprint's rules after them, in one deployment. The baseline must have an approved version before deployments can be created. If you choose another baseline later (or none), click **Generate policies** again: approvals given before the change no longer count, so the page creates new drafts with the same rules to submit and approve. A policy set that a blueprint uses as its baseline cannot be deleted.
+
+**Large inventories.** A blueprint makes one policy per server name, not per server or per project: 3000 servers in 300 projects with the same 7 names are 7 policies. Use `worker-*` instead of listing `worker-1`, `worker-2`, ... The project list has a search box with "Tick the N found"; the Policies table shows a count per server name with a **Show** button; the check card lists only the projects with something to look at. On **Policy Sets**, filter by **Project** (the policy sets whose scope contains a server of that project), by **Made by** (by hand, or a blueprint) and by **Versions** (deployed, approved, waiting for approval, draft, rejected, nothing approved yet).
+
 **What to know**
 
 - The generated policy sets are ordinary policy sets, marked "Generated from a Project Blueprint". Do not edit their rules by hand: the next Generate adds a new draft with the blueprint's rules.
