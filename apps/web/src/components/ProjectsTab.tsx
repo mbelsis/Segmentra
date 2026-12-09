@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { api, errorMessage, type ProjectHost, type ProjectsOverview } from '../lib/api';
 
@@ -41,6 +42,7 @@ export function ProjectsTab({ onShowHosts }: { onShowHosts: (project: string | n
           <th style={{ textAlign: 'left' }}>Hostname</th>
           <th style={{ textAlign: 'left' }}>Management IP</th>
           <th style={{ textAlign: 'left' }}>Tags</th>
+          <th style={{ textAlign: 'left' }} title="The policy whose rules are on this server's firewall now: the last one deployed to it">Current policy</th>
           <th style={{ textAlign: 'left' }}>Backend</th>
           <th style={{ textAlign: 'left' }}>Status</th>
           <th style={{ textAlign: 'left' }}>Project comes from</th>
@@ -52,6 +54,11 @@ export function ProjectsTab({ onShowHosts }: { onShowHosts: (project: string | n
             <td><strong>{h.hostname}</strong></td>
             <td>{h.mgmtIp}</td>
             <td>{h.tags.length ? h.tags.join(', ') : <span style={{ color: '#a33' }}>no tags</span>}</td>
+            <td>
+              {h.currentPolicy
+                ? <><Link to={`/policy-set/${h.currentPolicy.policySetId}`}>{h.currentPolicy.name}</Link> v{h.currentPolicy.version}{h.currentPolicy.baseName ? <span style={{ color: '#78644e' }}> + baseline {h.currentPolicy.baseName}</span> : null}</>
+                : <span style={{ color: '#78644e' }}>none deployed</span>}
+            </td>
             <td>{h.firewallBackend}</td>
             <td>{h.enabled ? 'Enabled' : <span style={{ color: '#a33' }} title="A disabled host is not counted in any rule">Disabled (not counted in rules)</span>}</td>
             <td>{h.setByHand ? 'set by hand' : 'hostname'}</td>
@@ -66,6 +73,7 @@ export function ProjectsTab({ onShowHosts }: { onShowHosts: (project: string | n
       <h3 style={{ marginTop: 0 }}>Projects</h3>
       <p style={{ fontSize: '13px', color: '#78644e', marginTop: 0 }}>
         A rule with <strong>Same project only</strong> allows, on each host, only the hosts of that host's own project.
+        A project and a tag are only labels: they put no rules on a server. A server has the rules of one policy, the last one deployed to it (the <strong>Current policy</strong> column), plus that policy's baseline.
         Projects are read from the hostnames (pattern <code>{data.pattern}</code>, changed in Admin) or set by hand on a host;
         nothing is stored separately, so this list always matches what a deployment will use. Review it before deploying:
         a project with one host, or a host under "No project", is usually a naming mistake.

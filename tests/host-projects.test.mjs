@@ -179,6 +179,10 @@ test('projects overview: one live query with the project function, registered ab
   assert.match(body, /segmentra_host_project\(h\.hostname, h\.project_override\) AS project/, 'same function as the compile sites');
   assert.match(body, /requireRole\('viewer', 'operator', 'approver', 'admin'\)/);
   assert.ok(!/project_override:/.test(body.replace(/setByHand: r\.project_override != null/, '')), 'no raw override leaked beyond setByHand');
+  // each host carries the policy it runs now, decided like Active Rules (latest success, not removed on expiry)
+  assert.match(body, /DISTINCT ON \(dh\.host_id\)/);
+  assert.match(body, /cur\.expiry_status IS DISTINCT FROM 'REMOVED'/);
+  assert.match(body, /currentPolicy:/);
   // list filter: exact project (lower-cased input) or hosts without one
   assert.match(src, /segmentra_host_project\(h\.hostname, h\.project_override\) IS NULL/);
   assert.match(src, /segmentra_host_project\(h\.hostname, h\.project_override\) = \$\$\{params\.length\}/);
