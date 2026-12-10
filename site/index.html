@@ -93,8 +93,6 @@ nav{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-
 .fig svg text{font-family:Inter,sans-serif;font-size:14px;paint-order:stroke;stroke:var(--hero);stroke-width:4px}
 .legend{display:flex;gap:22px;flex-wrap:wrap;margin-top:14px;font-size:14px;color:var(--hero-mute)}
 .legend i{display:inline-block;width:22px;height:0;border-top:3px solid;vertical-align:middle;margin-right:8px}
-.wip{margin:0 0 18px;padding:10px 14px;border:1px solid #6b5a45;border-left:4px solid var(--hero-gold);border-radius:8px;background:#352a1f;color:var(--hero-mute);font-size:14px}
-.wip b{color:var(--hero-ink)}
 .oss{background:var(--card);border-bottom:1px solid var(--line)}
 .split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(24px,5vw,72px);align-items:start}
 .checks{list-style:none;padding:0;margin:0;display:grid;gap:12px}
@@ -148,7 +146,6 @@ footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <body>
 <header class="hero band">
   <div class="wrap">
-    <p class="wip" role="note"><b>Work in progress.</b> Segmentra is under active development: features, documentation and this page are still changing. Try it in a lab or a staged pilot first.</p>
     <nav>
       <a class="brand" href="#top" aria-label="Segmentra home">
         <svg viewBox="0 0 1020 1020" aria-hidden="true"><rect width="1020" height="1020" rx="184" fill="#fdfcf9"/><g fill="#2b2218"><rect x="285" y="70" width="150" height="150" rx="25"/><rect x="465" y="70" width="150" height="150" rx="25"/><rect x="645" y="70" width="150" height="150" rx="25"/><rect x="285" y="250" width="150" height="150" rx="25"/><rect x="285" y="430" width="150" height="150" rx="25"/><rect x="645" y="430" width="150" height="150" rx="25"/><rect x="645" y="610" width="150" height="150" rx="25"/><rect x="285" y="790" width="150" height="150" rx="25"/><rect x="465" y="790" width="150" height="150" rx="25"/><rect x="645" y="790" width="150" height="150" rx="25"/></g><rect x="465" y="430" width="150" height="150" rx="25" fill="#a08c5f"/></svg>
@@ -250,7 +247,7 @@ footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <section class="prod band" id="production">
   <div class="wrap">
     <h2>Test it in production</h2>
-    <p class="lead">Segmentra 1.0 is tested end to end against real firewalls, real traffic and real reboots, but it is still a work in progress. Bring it to production as a staged pilot: start small, keep a way back, and widen in waves.</p>
+    <p class="lead">Segmentra 1.0 is tested end to end against real firewalls, real traffic and real reboots. Bring it to production as a staged pilot: start small, keep a way back, and widen in waves.</p>
     <ol>
       <li><div><h3>Install the hardened setup</h3><p>Production mode generates the secrets into <code>.env</code>. Back that file up: it holds the key that encrypts your credentials.</p>
 <pre>git clone https://github.com/mbelsis/Segmentra.git
