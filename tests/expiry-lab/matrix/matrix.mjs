@@ -198,6 +198,9 @@ async function main() {
     return { id: deployment.id, final: await finished(deployment.id) };
   };
   const inSeconds = (s) => new Date(Date.now() + s * 1000).toISOString();
+  // A run stops starting hosts once its own expiry time has passed (they become SKIPPED), and the SSH executor takes the
+  // hosts one after the other: about 4 s each, firewalld about 14 s. The expiry must therefore leave room for all of them.
+  const expiryWindow = (hosts) => inSeconds(Math.max(25, hosts.length * 10));
   const waitExpired = async (id, seconds = 300) => {
     for (let i = 0; i < seconds / 2; i += 1) {
       const d = await getDep(id);
@@ -227,7 +230,7 @@ async function main() {
     }
 
     await sleep(1100);
-    const dep = await deploy(v2, hosts, { expiresAt: inSeconds(25), expiryAction: 'REVERT' });
+    const dep = await deploy(v2, hosts, { expiresAt: expiryWindow(hosts), expiryAction: 'REVERT' });
     check(`${tag} v2 deploys with a REVERT expiry`, ['SUCCEEDED', 'EXPIRED'].includes(dep.final.status), `${dep.final.status} ${await why(dep.id, hosts)}`);
     t = sweep(hosts);
     for (const h of hosts) check(`${tag} ${h}: v2 enforced`, t[h] === onlyP2, t[h]);
@@ -261,7 +264,7 @@ async function main() {
     }
 
     await sleep(1100);
-    const rem = await deploy(v2, hosts, { expiresAt: inSeconds(25), expiryAction: 'REMOVE' });
+    const rem = await deploy(v2, hosts, { expiresAt: expiryWindow(hosts), expiryAction: 'REMOVE' });
     check(`${tag} v2 deploys with a REMOVE expiry`, ['SUCCEEDED', 'EXPIRED'].includes(rem.final.status), `${rem.final.status} ${await why(rem.id, hosts)}`);
     const dr = await waitExpired(rem.id);
     check(`${tag} the job removes it from all hosts`, outcomeOf(dr).result === 'REMOVED', JSON.stringify(outcomeOf(dr)));
