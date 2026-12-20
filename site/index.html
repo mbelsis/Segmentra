@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Segmentra is a free, open-source (Apache-2.0), self-hosted microsegmentation and host firewall management tool for Linux. Define zero-trust allow/deny policies once and deploy them to nftables, iptables, firewalld and UFW with approvals, versioning and audit trails.">
+<meta name="description" content="Segmentra is a free, open-source (Apache-2.0), self-hosted, agentless microsegmentation and host firewall management tool for Linux. Define zero-trust allow/deny policies once and deploy them to nftables, iptables, firewalld and UFW with approvals, versioning and audit trails.">
 <meta name="google-site-verification" content="sL1RMcd4UrejcrX6hLwi9cpLrPED_gfEwm2tQHsUc88" />
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <title>Segmentra: Open-Source Microsegmentation for Linux (nftables, iptables, firewalld, UFW)</title>
@@ -29,7 +29,7 @@
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Segmentra",
-  "description": "Segmentra is a free, open-source (Apache-2.0), self-hosted microsegmentation and host firewall management tool for Linux. Define zero-trust allow/deny policies once and deploy them to nftables, iptables, firewalld and UFW with approvals, versioning and audit trails.",
+  "description": "Segmentra is a free, open-source (Apache-2.0), self-hosted, agentless microsegmentation and host firewall management tool for Linux. Define zero-trust allow/deny policies once and deploy them to nftables, iptables, firewalld and UFW with approvals, versioning and audit trails.",
   "url": "https://mbelsis.github.io/Segmentra/",
   "image": "https://mbelsis.github.io/Segmentra/og-image.png",
   "applicationCategory": "SecurityApplication",
@@ -156,7 +156,7 @@ footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <div class="top" id="top">
       <div>
         <h1>Microsegmentation for your Linux fleet</h1>
-        <p class="lead">Control east-west traffic and stop lateral movement. Write who may talk to whom once, and Segmentra turns it into host firewall rules on every server, with approvals, versions and a full audit trail. Free and open source.</p>
+        <p class="lead">Control east-west traffic and stop lateral movement. Write who may talk to whom once, and Segmentra turns it into host firewall rules on every server, with approvals, versions and a full audit trail. Agentless: nothing to install on your servers. Free and open source.</p>
         <div class="cta">
           <a class="btn primary" href="https://github.com/mbelsis/Segmentra"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.6 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 0z"/></svg>View on GitHub</a>
           <a class="btn ghost" href="#production">Test it in production</a>
@@ -234,6 +234,7 @@ footer .row{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
         <li><b>Encrypted secrets.</b> SSH keys, passwords, LDAP and cluster credentials are stored with AES-256-GCM under your own key.</li>
         <li><b>Separation of duties.</b> Nobody approves their own changes; scope changes after approval need a new approval.</li>
         <li><b>Complete audit trail.</b> Every change is logged with who, what and when, and forwarded to your SIEM.</li>
+        <li><b>No agents.</b> Segmentra installs no agent on your servers. It connects over SSH or Ansible when it deploys or checks, and each server's own firewall does the enforcing.</li>
       </ul>
       <ul class="checks">
         <li><b>Tamper-evident reports.</b> Each stored report carries an HMAC and can't be edited or deleted.</li>
