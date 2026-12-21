@@ -19,7 +19,7 @@ The platform enables:
 - **Policy troubleshooting**
 - **Policy canary testing**
 - **Rule set templates**: named lists of rules copied into any draft policy with "Add from templates"
-- **Segregation of duties**
+- **Segregation of duties**: a second person approves every change by default; a small team can let one person create, approve and deploy with one admin setting, with each self-approval marked in the audit log
 - **Approval tracking**
 - **Audit trails**
 - **Backup and restore** of the whole configuration, into a fresh installation if needed

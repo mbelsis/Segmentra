@@ -15,6 +15,7 @@ export function IotDiscoveryTab({ canEdit, isAdmin }: { canEdit: boolean; isAdmi
   const [result, setResult] = useState<any>(null);
   const [picked, setPicked] = useState<Record<string, { on: boolean; name: string; assetType: string; criticality: string; zone: string }>>({});
   const [imported, setImported] = useState<any>(null);
+  const [refreshNote, setRefreshNote] = useState('');
   const [oui, setOui] = useState<number | null>(null);
   const [ouiMsg, setOuiMsg] = useState('');
   // Opt-in active probe of a subnet behind the gateway
@@ -28,26 +29,46 @@ export function IotDiscoveryTab({ canEdit, isAdmin }: { canEdit: boolean; isAdmi
     api.iot.ouiStatus().then((r) => setOui(r.entries)).catch(() => {});
   }, []);
 
+  // One device can have several addresses (dual stack): a row is one MAC + IP pair.
+  const rowKey = (d: Row) => `${d.mac}|${d.ip}`;
+
+  const showDevices = (r: { devices: Row[] }) => {
+    setResult(r);
+    const init: typeof picked = {};
+    for (const d of r.devices) init[rowKey(d)] = { on: false, name: '', assetType: d.suggestedType, criticality: 'medium', zone: '' };
+    setPicked(init);
+  };
+
   const discover = async () => {
-    setBusy(true); setError(''); setResult(null); setImported(null);
+    setBusy(true); setError(''); setResult(null); setImported(null); setRefreshNote('');
     try {
-      const r = await api.iot.discover(gatewayId, probeOn ? { sweepCidr: probeCidr.trim() } : undefined);
-      setResult(r);
-      const init: typeof picked = {};
-      for (const d of r.devices as Row[]) init[d.mac] = { on: false, name: '', assetType: d.suggestedType, criticality: 'medium', zone: '' };
-      setPicked(init);
+      showDevices(await api.iot.discover(gatewayId, probeOn ? { sweepCidr: probeCidr.trim() } : undefined));
     } catch (e: any) { setError(errorMessage(e)); }
     setBusy(false);
   };
 
   const addSelected = async () => {
-    const devices = (result.devices as Row[]).filter((d) => picked[d.mac]?.on).map((d) => ({
-      ip: d.ip, mac: d.mac, iface: d.iface, name: picked[d.mac].name.trim() || undefined, assetType: picked[d.mac].assetType,
-      criticality: picked[d.mac].criticality, zone: picked[d.mac].zone.trim() || undefined,
-    }));
+    const devices = (result.devices as Row[]).filter((d) => picked[rowKey(d)]?.on).map((d) => {
+      const p = picked[rowKey(d)];
+      return {
+        ip: d.ip, mac: d.mac, iface: d.iface, name: p.name.trim() || undefined, assetType: p.assetType,
+        criticality: p.criticality, zone: p.zone.trim() || undefined,
+      };
+    });
     if (devices.length === 0) return;
-    setBusy(true); setError('');
-    try { setImported(await api.iot.discoverImport({ gatewayId, devices })); await discover().catch(() => {}); } catch (e: any) { setError(errorMessage(e)); }
+    const probed = !!result.probe;
+    setBusy(true); setError(''); setRefreshNote('');
+    try {
+      setImported(await api.iot.discoverImport({ gatewayId, devices }));
+      // Refresh the statuses from the neighbour table only: the import must not send the active probe again,
+      // and its result stays on screen.
+      try {
+        showDevices(await api.iot.discover(gatewayId));
+        if (probed) setRefreshNote('The list below was read again from the neighbour table without probing, so it can be shorter than before.');
+      } catch (e) {
+        setRefreshNote(`The list below could not be refreshed (${errorMessage(e)}). Run Discover again to see the new statuses.`);
+      }
+    } catch (e: any) { setError(errorMessage(e)); }
     setBusy(false);
   };
 
@@ -116,7 +137,7 @@ export function IotDiscoveryTab({ canEdit, isAdmin }: { canEdit: boolean; isAdmi
 
       {imported && (
         <div role="status" style={{ background: '#eef4e8', border: '1px solid #c9dcb8', borderRadius: 6, padding: '8px 12px', marginBottom: 12, fontSize: '13px' }}>
-          Added {imported.created.length} asset(s){imported.skipped.length ? `, skipped ${imported.skipped.length}: ${imported.skipped.map((s: any) => `${s.ip} (${s.reason})`).join('; ')}` : ''}. {imported.note}
+          Added {imported.created.length} asset(s){imported.skipped.length ? `, skipped ${imported.skipped.length}: ${imported.skipped.map((s: any) => `${s.ip} (${s.reason})`).join('; ')}` : ''}. {imported.note}{refreshNote ? ` ${refreshNote}` : ''}
         </div>
       )}
 
@@ -128,18 +149,18 @@ export function IotDiscoveryTab({ canEdit, isAdmin }: { canEdit: boolean; isAdmi
             <thead><tr><th style={th}></th><th style={th}>IP</th><th style={th}>MAC</th><th style={th}>Vendor</th><th style={th}>Status</th><th style={th}>Name</th><th style={th}>Type</th><th style={th}>Criticality</th><th style={th}>Zone</th></tr></thead>
             <tbody>
               {(result.devices as Row[]).map((d) => {
-                const p = picked[d.mac]; const cand = d.status === 'candidate';
+                const k = rowKey(d); const p = picked[k]; const cand = d.status === 'candidate';
                 return (
-                  <tr key={d.mac} style={{ opacity: cand ? 1 : 0.6 }}>
-                    <td style={td}>{cand && <input type="checkbox" style={{ width: 'auto' }} checked={!!p?.on} onChange={(e) => setPicked({ ...picked, [d.mac]: { ...p, on: e.target.checked } })} />}</td>
+                  <tr key={k} style={{ opacity: cand ? 1 : 0.6 }}>
+                    <td style={td}>{cand && <input type="checkbox" style={{ width: 'auto' }} checked={!!p?.on} onChange={(e) => setPicked({ ...picked, [k]: { ...p, on: e.target.checked } })} />}</td>
                     <td style={td}><code>{d.ip}</code></td>
                     <td style={td}><code>{d.mac}</code></td>
                     <td style={td}>{d.vendor ?? <span style={{ color: '#97846c' }} title={d.vendorNote ?? ''}>unknown</span>}</td>
                     <td style={td}>{d.status === 'candidate' ? 'new' : d.status === 'known' ? `asset: ${d.assetName}` : `host: ${d.hostname}`}</td>
-                    <td style={td}>{cand && <input value={p?.name ?? ''} placeholder="auto" onChange={(e) => setPicked({ ...picked, [d.mac]: { ...p, name: e.target.value } })} style={{ width: 130 }} />}</td>
-                    <td style={td}>{cand && <select value={p?.assetType} onChange={(e) => setPicked({ ...picked, [d.mac]: { ...p, assetType: e.target.value } })}>{TYPES.map((t) => <option key={t} value={t}>{t}</option>)}</select>}</td>
-                    <td style={td}>{cand && <select value={p?.criticality} onChange={(e) => setPicked({ ...picked, [d.mac]: { ...p, criticality: e.target.value } })}>{['critical', 'high', 'medium', 'low'].map((t) => <option key={t} value={t}>{t}</option>)}</select>}</td>
-                    <td style={td}>{cand && <input value={p?.zone ?? ''} placeholder="optional" onChange={(e) => setPicked({ ...picked, [d.mac]: { ...p, zone: e.target.value } })} style={{ width: 100 }} />}</td>
+                    <td style={td}>{cand && <input value={p?.name ?? ''} placeholder="auto" onChange={(e) => setPicked({ ...picked, [k]: { ...p, name: e.target.value } })} style={{ width: 130 }} />}</td>
+                    <td style={td}>{cand && <select value={p?.assetType} onChange={(e) => setPicked({ ...picked, [k]: { ...p, assetType: e.target.value } })}>{TYPES.map((t) => <option key={t} value={t}>{t}</option>)}</select>}</td>
+                    <td style={td}>{cand && <select value={p?.criticality} onChange={(e) => setPicked({ ...picked, [k]: { ...p, criticality: e.target.value } })}>{['critical', 'high', 'medium', 'low'].map((t) => <option key={t} value={t}>{t}</option>)}</select>}</td>
+                    <td style={td}>{cand && <input value={p?.zone ?? ''} placeholder="optional" onChange={(e) => setPicked({ ...picked, [k]: { ...p, zone: e.target.value } })} style={{ width: 100 }} />}</td>
                   </tr>
                 );
               })}

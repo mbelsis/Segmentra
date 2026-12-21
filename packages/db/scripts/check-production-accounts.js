@@ -124,10 +124,21 @@ export async function checkProductionAccounts(client, { env = process.env, enfor
       a.password_hash
     ]);
   }
+  // API tokens minted while the password was the published default would outlive the rotation (they are not bound to
+  // token_version). The table exists from migration 060 on.
+  const hasTokens = await client.query("SELECT to_regclass('public.api_tokens') IS NOT NULL AS present");
+  if (hasTokens.rows[0] && hasTokens.rows[0].present) {
+    const revoked = await client.query(
+      'UPDATE api_tokens SET revoked_at = now() WHERE user_id = ANY($1::uuid[]) AND revoked_at IS NULL',
+      [onDefault.map((a) => a.id)]
+    );
+    result.apiTokensRevoked = revoked.rowCount || 0;
+  }
   result.adminsRotated = names;
   banner(log, [
     `SECURITY: admin user(s) ${names.join(', ')} still used the default password "${DEV_ADMIN_PASSWORD}".`,
-    'The password was replaced with SEGMENTRA_ADMIN_PASSWORD (from .env); existing sessions were ended.',
+    'The password was replaced with SEGMENTRA_ADMIN_PASSWORD (from .env); existing sessions were ended' +
+      (result.apiTokensRevoked ? ` and ${result.apiTokensRevoked} API token(s) of these users revoked.` : '.'),
     'Log in with it and change it under your own account.'
   ]);
   return result;

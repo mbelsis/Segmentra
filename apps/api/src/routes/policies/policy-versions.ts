@@ -12,10 +12,12 @@ import {
   inheritVersionEditors,
   lockPolicySetNextVersionNumber,
   recordPolicyVersionEditor,
-  versionContentHash
+  versionContentHash,
+  versionReviewToken
 } from '../../lib/policy-editors.js';
 import { unresolvedRuleReferences } from '../../lib/rule-references.js';
 import { auditRequest } from '../../services/audit.js';
+import { selfApprovalAllowed } from '../../services/approval-setting.js';
 import { pendingRevertsToVersion } from '../../services/deployment-expiry.js';
 import { notifyPolicyVersionEvent } from '../../services/notifications.js';
 import {
@@ -168,10 +170,28 @@ policyVersionsRouter.post('/policy-sets/:id/versions', requireRole('operator', '
 });
 
 /**
+ * What else an approval of a version covers besides its own rules (lib/policy-editors.ts versionContentHash): whether
+ * the set is an add-on, and the base set it builds on with the base version a deployment created now would use.
+ * Columns for a query that has policy_sets as `ps`.
+ */
+const LAYER_COLUMNS_SQL = `
+            ps.is_addon AS policy_set_is_addon,
+            ps.base_policy_set_id,
+            (SELECT b.name FROM policy_sets b WHERE b.id = ps.base_policy_set_id) AS base_policy_set_name,
+            bv.id AS base_version_id, bv.version_number AS base_version_number,
+            (SELECT COUNT(*)::int FROM policy_rules br WHERE br.policy_version_id = bv.id) AS base_rule_count`;
+const LAYER_JOIN_SQL = `
+     LEFT JOIN LATERAL (
+       SELECT x.id, x.version_number FROM policy_versions x
+        WHERE x.policy_set_id = ps.base_policy_set_id AND x.status IN ('APPROVED', 'DEPLOYED')
+        ORDER BY x.version_number DESC LIMIT 1
+     ) bv ON true`;
+
+/**
  * List all policy versions pending approval, with policy set and creator info.
  * Must be defined BEFORE the :versionId param route to avoid shadowing.
  */
-policyVersionsRouter.get('/policy-versions/pending-approval', requireRole('approver', 'admin'), async (_req, res) => {
+policyVersionsRouter.get('/policy-versions/pending-approval', requireRole('approver', 'admin'), async (req, res) => {
   const { rows } = await pool.query(
     `SELECT pv.id, pv.version_number, pv.status, pv.change_summary, pv.is_high_risk,
             pv.created_at, pv.submitted_at,
@@ -179,18 +199,33 @@ policyVersionsRouter.get('/policy-versions/pending-approval', requireRole('appro
             pv.policy_set_id,
             ps.name AS policy_set_name, ps.scope_type AS policy_set_scope_type,
             ps.scope_tag_id, ps.scope_vlan_id,
+            (SELECT t.name FROM tags t WHERE t.id = ps.scope_tag_id) AS scope_tag_name,
+            (SELECT vl.name FROM vlans vl WHERE vl.id = ps.scope_vlan_id) AS scope_vlan_name,
+            (SELECT COUNT(*)::int FROM policy_set_hosts psh WHERE psh.policy_set_id = ps.id) AS scope_host_count,${LAYER_COLUMNS_SQL},
             pv.submission_note,
             u.username AS created_by_username, u.display_name AS created_by_display_name,
             su.username AS submitted_by_username, su.display_name AS submitted_by_display_name,
-            (SELECT COUNT(*)::int FROM policy_rules pr WHERE pr.policy_version_id = pv.id) AS rule_count
+            (SELECT COUNT(*)::int FROM policy_rules pr WHERE pr.policy_version_id = pv.id) AS rule_count,
+            -- the reader created, submitted or edited it: needs another approver, unless self-approval is allowed
+            (pv.created_by = $1 OR pv.submitted_by = $1
+             OR EXISTS (SELECT 1 FROM policy_version_editors e WHERE e.policy_version_id = pv.id AND e.user_id = $1)) AS own_change
      FROM policy_versions pv
-     JOIN policy_sets ps ON ps.id = pv.policy_set_id
+     JOIN policy_sets ps ON ps.id = pv.policy_set_id${LAYER_JOIN_SQL}
      LEFT JOIN users u ON u.id = pv.created_by
      LEFT JOIN users su ON su.id = pv.submitted_by
      WHERE pv.status = 'PENDING_APPROVAL'
-     ORDER BY pv.submitted_at ASC`
+     ORDER BY pv.submitted_at ASC`,
+    [req.auth!.userId ?? null]
   );
-  res.json({ versions: rows });
+  // What the approver is shown, as one value: approve sends it back as expectedReviewToken.
+  for (const v of rows) v.review_token = await versionReviewToken(pool, v.id);
+  res.json({ versions: rows, allowSelfApproval: await selfApprovalAllowed() });
+});
+
+// Whether the author of a change may approve it (services/approval-setting.ts). Every signed-in user may read it:
+// authors and approvers need to know who can approve; only an admin changes it (PUT /api/admin/approval-setting).
+policyVersionsRouter.get('/policy-versions/approval-setting', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
+  res.json({ allowSelfApproval: await selfApprovalAllowed() });
 });
 
 // The versions I sent for approval and what became of them (the author's "inbox"): pending, approved or rejected, with who
@@ -223,10 +258,13 @@ policyVersionsRouter.get('/policy-versions/my-requests', requireRole('viewer', '
 
 policyVersionsRouter.get('/policy-versions/:versionId', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT pv.*, ps.is_addon AS policy_set_is_addon FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id=$1`,
+    `SELECT pv.*,${LAYER_COLUMNS_SQL}
+       FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id${LAYER_JOIN_SQL}
+      WHERE pv.id=$1`,
     [req.params.versionId]
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  if (rows[0].status === 'PENDING_APPROVAL') rows[0].review_token = await versionReviewToken(pool, rows[0].id);
   res.json({ version: rows[0] });
 });
 
@@ -371,18 +409,30 @@ policyVersionsRouter.post(
     const approverId = req.auth!.userId;
     if (!approverId) return res.status(401).json({ error: 'user_not_found' });
 
-    const bodyParse = z.object({ expectedSubmittedAt: z.string().datetime({ offset: true }).optional() }).safeParse(req.body ?? {});
+    const bodyParse = z.object({
+      expectedSubmittedAt: z.string().datetime({ offset: true }).optional(),
+      expectedReviewToken: z.string().regex(/^[0-9a-f]{64}$/).optional()
+    }).safeParse(req.body ?? {});
     if (!bodyParse.success) {
-      return res.status(400).json({ error: 'invalid_body', message: 'expectedSubmittedAt must be an ISO 8601 date-time (the submitted_at of the version you reviewed)' });
+      return res.status(400).json({ error: 'invalid_body', message: 'expectedSubmittedAt must be an ISO 8601 date-time (the submitted_at of the version you reviewed); expectedReviewToken must be the review_token of the version you reviewed' });
     }
     const expectedSubmittedAt = bodyParse.data.expectedSubmittedAt ? new Date(bodyParse.data.expectedSubmittedAt) : null;
+    const expectedReviewToken = bodyParse.data.expectedReviewToken ?? null;
 
     const client = await pool.connect();
     let rows: any[] = [];
     let isHighRisk = false;
+    let selfApproved = false;
     let refusal: { status: number; body: Record<string, unknown> } | null = null;
     try {
       await client.query('BEGIN');
+      // The policy set first, then the version: the order every writer uses (a set update holds the set and then
+      // records editors on its versions). Held to the end, so scope, base and add-on switch cannot change between
+      // the review-token check and the stored approval.
+      await client.query(
+        `SELECT ps.id FROM policy_sets ps JOIN policy_versions pv ON pv.policy_set_id = ps.id WHERE pv.id = $1 FOR SHARE OF ps`,
+        [req.params.versionId]
+      );
       const vRes = await client.query(
         `SELECT pv.*,
                 EXISTS (SELECT 1 FROM policy_version_editors e WHERE e.policy_version_id = pv.id AND e.user_id = $2) AS is_editor
@@ -391,10 +441,12 @@ policyVersionsRouter.post(
       );
       const v = vRes.rows[0];
       isHighRisk = v?.is_high_risk === true;
+      selfApproved = !!v && (v.created_by === approverId || v.submitted_by === approverId || v.is_editor === true);
       if (!v) {
         refusal = { status: 404, body: { error: 'not_found' } };
-      } else if (v.created_by === approverId || v.submitted_by === approverId || v.is_editor) {
-        // Separation of duties: the approver must not have created, edited or submitted this version
+      } else if (selfApproved && !(await selfApprovalAllowed(client))) {
+        // Separation of duties: the approver must not have created, edited or submitted this version, unless an
+        // admin turned that off for a small team (read here, in the approval's own transaction)
         refusal = {
           status: 403,
           body: {
@@ -416,6 +468,16 @@ policyVersionsRouter.post(
             error: 'version_changed',
             message: 'This version was resubmitted after you opened it. Reload it and review the current rules before approving.',
             submittedAt: v.submitted_at
+          }
+        };
+      } else if (expectedReviewToken && (await versionReviewToken(client, req.params.versionId)) !== expectedReviewToken) {
+        // Also bound to what was on the approver's screen besides the rules: the policy set's scope, its base set
+        // and the add-on switch can change while a version waits (PUT /policy-sets/:id).
+        refusal = {
+          status: 409,
+          body: {
+            error: 'version_changed',
+            message: 'This version or its policy set (scope, base policy or add-on setting) changed after you opened it. Reload it and review the current state before approving.'
           }
         };
       } else {
@@ -442,7 +504,7 @@ policyVersionsRouter.post(
     await pool.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
        VALUES ($1,'POLICY_APPROVE','policy_version',$2,$3)`,
-      [approverId, req.params.versionId, { by: req.auth!.username, isHighRisk, decision: 'APPROVED', decidedBy: req.auth!.username, decidedAt: rows[0].approved_at, contentHash: rows[0].approved_rules_hash, submittedAt: rows[0].submitted_at, ...trail }]
+      [approverId, req.params.versionId, { by: req.auth!.username, isHighRisk, ...(selfApproved ? { selfApproved: true } : {}), decision: 'APPROVED', decidedBy: req.auth!.username, decidedAt: rows[0].approved_at, contentHash: rows[0].approved_rules_hash, submittedAt: rows[0].submitted_at, ...trail }]
     );
     notifyPolicyVersionEvent('POLICY_APPROVED', req.params.versionId, {
       approvedBy: req.auth!.username, approvedAt: rows[0].approved_at, requestedBy: trail.requestedBy, requestedAt: trail.requestedAt,

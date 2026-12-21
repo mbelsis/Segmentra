@@ -1,6 +1,7 @@
 import { FlowSteps } from '../components/FlowSteps';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api, errorMessage } from '../lib/api';
+import { useBusy } from '../lib/use-busy';
 import { useAuth, hasRole } from '../lib/auth-context';
 
 const EMPTY_RULE_FORM = { direction: 'IN', action: 'ALLOW', protocol: 'tcp', ports: '', sourceType: 'CIDR', sourceValue: '0.0.0.0/0', sourceSameProject: false, logMode: 'NONE', comment: '', destinationType: 'CIDR', destinationValue: '' };
@@ -52,16 +53,24 @@ export function PolicyTemplatesPage() {
   // The template that was just created: its panel says "now add the rules"
   const [justCreated, setJustCreated] = useState<string | null>(null);
 
+  const [creating, runCreate] = useBusy();
+  const [addingRule, runAddRule] = useBusy();
+  // A slower answer for the template clicked before must not list its rules under the one clicked last.
+  const selectSeq = useRef(0);
+
   const selectTemplate = async (t: any) => {
+    const seq = ++selectSeq.current;
+    if (selectedTemplate?.id !== t.id) setTemplateRules([]);
     setSelectedTemplate(t);
     setJustCreated(null);
     try {
       const res = await api.templates.get(t.id);
+      if (seq !== selectSeq.current) return;
       setTemplateRules(res.rules);
-    } catch (e: any) { setError(errorMessage(e)); }
+    } catch (e: any) { if (seq === selectSeq.current) setError(errorMessage(e)); }
   };
 
-  const createTemplate = async () => {
+  const createTemplate = () => runCreate(async () => {
     try {
       const created = await api.templates.create({
         name: form.name,
@@ -79,7 +88,7 @@ export function PolicyTemplatesPage() {
         setTimeout(() => document.getElementById('template-rules-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
       }
     } catch (e: any) { setError(errorMessage(e)); }
-  };
+  });
 
   useEffect(() => {
     const needed = ruleForm.direction === 'FORWARD' || templateRules.some((r) => r.direction === 'FORWARD');
@@ -99,8 +108,9 @@ export function PolicyTemplatesPage() {
     return value;
   };
 
-  const addRule = async () => {
+  const addRule = () => runAddRule(async () => {
     if (!selectedTemplate) return;
+    const seq = selectSeq.current;
     const isForward = ruleForm.direction === 'FORWARD';
     if (isForward && !ruleForm.destinationValue.trim()) {
       setError('FORWARD rules need a destination');
@@ -108,7 +118,8 @@ export function PolicyTemplatesPage() {
     }
     try {
       await api.templates.addRule(selectedTemplate.id, {
-        orderIndex: templateRules.length,
+        // After the highest index in use: the count would tie with an existing rule once one was deleted.
+        orderIndex: Math.max(-1, ...templateRules.map((r) => Number(r.order_index)).filter((n) => Number.isFinite(n))) + 1,
         direction: ruleForm.direction,
         action: ruleForm.action,
         protocol: ruleForm.protocol,
@@ -121,15 +132,17 @@ export function PolicyTemplatesPage() {
         ...(isForward ? { destinationType: ruleForm.destinationType, destinationValue: ruleForm.destinationValue.trim() } : {}),
       });
       const res = await api.templates.get(selectedTemplate.id);
+      // keep the Rules count in the list in step
+      setTemplates(prev => prev.map(t => (t.id === selectedTemplate.id ? { ...t, rule_count: res.rules.length } : t)));
+      if (seq !== selectSeq.current) return; // another template was opened meanwhile
       setTemplateRules(res.rules);
       setRuleForm(EMPTY_RULE_FORM);
       setJustCreated(null);
-      // keep the Rules count in the list in step
-      setTemplates(prev => prev.map(t => (t.id === selectedTemplate.id ? { ...t, rule_count: res.rules.length } : t)));
     } catch (e: any) { setError(errorMessage(e)); }
-  };
+  });
 
   const deleteRule = async (ruleId: string) => {
+    if (!confirm(`Delete this rule from template "${selectedTemplate?.name ?? ''}"? Policies that already copied it keep their copy.`)) return;
     try {
       await api.templates.deleteRule(ruleId);
       setTemplateRules(prev => prev.filter(r => r.id !== ruleId));
@@ -196,7 +209,7 @@ export function PolicyTemplatesPage() {
           <div style={{ marginTop: 16, display: 'flex', gap: 8 }}>
             <button
               onClick={createTemplate}
-              disabled={!form.name.trim()}
+              disabled={creating || !form.name.trim()}
               style={{
                 padding: '9px 20px',
                 background: !form.name.trim() ? '#b8a890' : '#5a7a3a',
@@ -399,7 +412,7 @@ export function PolicyTemplatesPage() {
                 <div><label style={{ fontSize: '11px', color: '#78644e', display: 'block', marginBottom: 2 }}>Comment</label>
                 <input placeholder="Optional" value={ruleForm.comment} onChange={e => setRuleForm(f => ({ ...f, comment: e.target.value }))} style={{ width: '100%' }} /></div>
                 <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-                <button onClick={addRule} className="btn-primary" style={{ width: '100%' }}>Add Rule</button></div>
+                <button onClick={addRule} disabled={addingRule} className="btn-primary" style={{ width: '100%' }}>Add Rule</button></div>
               </div>
             </div>}
             </div>

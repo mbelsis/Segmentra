@@ -537,7 +537,8 @@ export async function restoreAuditSession(
       // iptables: the IPv6 backup is restored too when it exists (sessions started by older versions have none).
       // (Re)install the current host scripts first: they also repair backups older versions wrote (see SEGMENTRA_NFT_SH).
       `mkdir -p ${shq(BACKUP_DIR)} && chmod 700 ${shq(BACKUP_DIR)} && {`,
-      installHostScriptsSnippet(),
+      // A failed install must not stop the restore: the copy already on the host is used.
+      installHostScriptsSnippet({ onFailure: 'continue' }),
       '}',
       scopedRestoreSnippet(host.backend, backupPath, host.backend === 'iptables' ? auditBackupPath6(backupPath) : undefined, 'installed'),
       'seg_restore_rc=$?',

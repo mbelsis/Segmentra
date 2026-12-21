@@ -114,23 +114,22 @@ export function HostPolicyVisualization({ hostId, hostname, onClose }: HostPolic
         // Check if we already have this source
         // Rules of different protocols from the same source (for example TCP 80,443 and ICMP) stay separate:
         // merging them would hide one of the protocols.
+        // The action is part of the key: a DENY merged into an ALLOW would be drawn as allowed. In the view of
+        // both directions an IN rule and an OUT rule stay separate too.
         const existing = allRules.find(
           r => r.sourceType === rule.sourceType && r.sourceValue === rule.sourceValue && r.protocol === rule.protocol
+            && r.action === rule.action && (direction !== 'BOTH' || r.direction === rule.direction)
         );
 
         if (existing) {
-          // Merge ports if different
           if (rule.ports && existing.ports) {
             const existingPorts = existing.ports.split(',').map((p: string) => p.trim());
             const newPorts = rule.ports.split(',').map((p: string) => p.trim());
             const combined = [...new Set([...existingPorts, ...newPorts])].join(', ');
             existing.ports = combined;
-          } else if (rule.ports) {
-            existing.ports = rule.ports;
-          }
-          // Update action if we have both ALLOW and DENY (prefer ALLOW for display)
-          if (rule.action === 'ALLOW') {
-            existing.action = 'ALLOW';
+          } else {
+            // One of the rules has no ports, which means every port: the merged entry is "any" as well.
+            existing.ports = null;
           }
         } else {
           allRules.push({

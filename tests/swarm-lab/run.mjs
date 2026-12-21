@@ -227,11 +227,11 @@ async function main() {
     check('persistence: the merged file passes iptables-restore --test', valid.status === 0, valid.stderr.trim());
 
     console.log('\nControls: each feature makes a difference:');
-    for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: op, body: { dockerPublishedPorts: false } });
+    for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: admin, body: { dockerPublishedPorts: false } });
     check('deployment with published-port enforcement OFF succeeded', (await deploy(v2.id)) === 'SUCCEEDED');
     await sleep(3);
     expectAll('enforcement off: client51 reaches 8090 (INPUT rules cannot restrict published ports)', 'segswarm-client51', 8090, true);
-    for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: op, body: { dockerPublishedPorts: true } });
+    for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: admin, body: { dockerPublishedPorts: true } });
 
     // Swarm settings are admin-only (they open the Swarm ports to the node address on the other nodes)
     for (const h of hosts) await api('PUT', `/hosts/${h.id}`, { token: admin, body: { swarmCluster: null } });

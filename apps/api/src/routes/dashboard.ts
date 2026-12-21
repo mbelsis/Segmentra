@@ -1,10 +1,11 @@
 import { Router } from 'express';
 
 import { pool } from '../db/pool.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
 
 export const dashboardRouter = Router();
-dashboardRouter.use(requireAuth);
+// Every role may read the dashboard; the check is explicit so it does not depend on where the router is mounted.
+dashboardRouter.use(requireAuth, requireRole('viewer', 'operator', 'approver', 'admin'));
 
 dashboardRouter.get('/dashboard/stats', async (_req, res) => {
   // Total deployments
@@ -16,6 +17,14 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
     `SELECT COUNT(*) as count FROM deployments WHERE status IN ('QUEUED', 'RUNNING')`
   );
   const runningDeployments = parseInt(runningRes.rows[0].count, 10);
+  // Of those, the ones not started yet (QUEUED), and how many of them wait for an approval.
+  const queuedRes = await pool.query(
+    `SELECT COUNT(*)::int AS queued,
+            COUNT(*) FILTER (WHERE requires_approval = true AND approved_by IS NULL)::int AS waiting
+       FROM deployments WHERE status = 'QUEUED'`
+  );
+  const queuedDeployments = queuedRes.rows[0]?.queued ?? 0;
+  const awaitingApprovalDeployments = queuedRes.rows[0]?.waiting ?? 0;
 
   // Status breakdown
   const statusRes = await pool.query(
@@ -78,19 +87,22 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
        d.target_count,
        d.created_at,
        d.started_at,
+       (d.requires_approval = true AND d.approved_by IS NULL) AS awaiting_approval,
        ps.name as policy_set_name,
        pv.version_number,
        COUNT(DISTINCT dh.host_id) as total_hosts,
        COUNT(DISTINCT CASE WHEN dh.status = 'SUCCEEDED' THEN dh.host_id END) as succeeded_hosts,
        COUNT(DISTINCT CASE WHEN dh.status = 'FAILED' THEN dh.host_id END) as failed_hosts,
-       COUNT(DISTINCT CASE WHEN dh.status = 'RUNNING' THEN dh.host_id END) as running_hosts
+       COUNT(DISTINCT CASE WHEN dh.status = 'RUNNING' THEN dh.host_id END) as running_hosts,
+       COUNT(DISTINCT CASE WHEN dh.status = 'SKIPPED' THEN dh.host_id END) as skipped_hosts
      FROM deployments d
      LEFT JOIN policy_versions pv ON d.policy_version_id = pv.id
      LEFT JOIN policy_sets ps ON pv.policy_set_id = ps.id
      LEFT JOIN deployment_hosts dh ON dh.deployment_id = d.id
      WHERE d.status IN ('QUEUED', 'RUNNING')
-     GROUP BY d.id, d.status, d.mode, d.target_count, d.created_at, d.started_at, ps.name, pv.version_number
-     ORDER BY d.created_at DESC`
+     GROUP BY d.id, d.status, d.mode, d.target_count, d.created_at, d.started_at, d.requires_approval, d.approved_by, ps.name, pv.version_number
+     ORDER BY d.created_at DESC
+     LIMIT 50`
   );
 
   const currentDeployments = currentRes.rows.map((r) => ({
@@ -100,16 +112,19 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
     targetCount: parseInt(r.target_count || 0, 10),
     createdAt: r.created_at,
     startedAt: r.started_at,
+    awaitingApproval: r.awaiting_approval === true,
     policySetName: r.policy_set_name,
     versionNumber: r.version_number,
     totalHosts: parseInt(r.total_hosts || 0, 10),
     succeededHosts: parseInt(r.succeeded_hosts || 0, 10),
     failedHosts: parseInt(r.failed_hosts || 0, 10),
     runningHosts: parseInt(r.running_hosts || 0, 10),
+    skippedHosts: parseInt(r.skipped_hosts || 0, 10),
+    // Hosts with an outcome, SKIPPED included: a skipped host will not run any more.
     progressPercent:
       r.total_hosts > 0
         ? Math.round(
-            ((parseInt(r.succeeded_hosts || 0, 10) + parseInt(r.failed_hosts || 0, 10)) /
+            ((parseInt(r.succeeded_hosts || 0, 10) + parseInt(r.failed_hosts || 0, 10) + parseInt(r.skipped_hosts || 0, 10)) /
               parseInt(r.total_hosts, 10)) *
               100
           )
@@ -168,8 +183,8 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
   const totalHosts = hostsRes.rows[0].total;
   const enabledHosts = hostsRes.rows[0].enabled;
 
-  // Total IoT assets
-  const iotRes = await pool.query(`SELECT COUNT(*)::int as total FROM iot_assets`);
+  // IoT assets in use (disabled ones are not counted)
+  const iotRes = await pool.query(`SELECT COUNT(*)::int as total FROM iot_assets WHERE enabled = true`);
   const totalIotAssets = iotRes.rows[0].total;
 
   // Total policy sets and versions
@@ -217,6 +232,9 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
   res.json({
     totalDeployments,
     runningDeployments,
+    // Part of runningDeployments: not started yet, and those of them that wait for an approval.
+    queuedDeployments,
+    awaitingApprovalDeployments,
     successRate,
     // Counts behind successRate (finished = all four).
     deploymentOutcomes: { ...outcomes, finished },

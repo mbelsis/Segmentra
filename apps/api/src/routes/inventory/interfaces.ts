@@ -8,6 +8,7 @@ import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { isValidCidr } from '../../services/ip-utils.js';
 import { auditIpFromRequest } from '../../services/audit.js';
+import { APPROVED_VERSION_STATUSES, policySetList } from '../../lib/approved-references.js';
 
 export const interfacesRouter = Router();
 interfacesRouter.use(requireAuth);
@@ -61,6 +62,60 @@ async function auditInterface(db: Db, req: any, action: string, interfaceId: str
   );
 }
 
+const isAdmin = (req: any): boolean => Boolean(req.auth?.roles?.includes('admin'));
+
+/**
+ * Policy sets with an APPROVED / DEPLOYED / PENDING_APPROVAL version whose interface scope (the version's own, or a
+ * rule's) names one of `roles` or `names`, and which apply to the host: the host is in the set's scope, in the scope
+ * of a set that builds on it (base rules reach those hosts), or was deployed with it. An add-on set counts through its
+ * own scope. A role scope is resolved to the host's enabled interfaces with that role at compile time, so changing an
+ * interface's role, name or enabled state (or adding / deleting one) re-points rules an approver reviewed to another
+ * NIC. Installations that only use "all interfaces" never match here.
+ */
+export async function approvedInterfaceScopeReferences(db: Db, hostId: string, roles: Array<string | null | undefined>, names: Array<string | null | undefined>): Promise<string[]> {
+  const roleList = [...new Set(roles.filter((x): x is string => !!x))];
+  const nameList = [...new Set(names.filter((x): x is string => !!x))];
+  if (roleList.length === 0 && nameList.length === 0) return [];
+  const { rows } = await db.query(
+    `WITH in_scope AS (
+       SELECT ps.id, ps.base_policy_set_id
+         FROM policy_sets ps
+        WHERE (ps.scope_type = 'TAG' AND EXISTS (SELECT 1 FROM host_tags ht WHERE ht.host_id = $1::uuid AND ht.tag_id = ps.scope_tag_id))
+           OR (ps.scope_type = 'VLAN' AND ps.scope_vlan_id = (SELECT h.vlan_id FROM hosts h WHERE h.id = $1::uuid))
+           OR (ps.scope_type = 'HOST_LIST' AND EXISTS (SELECT 1 FROM policy_set_hosts ph WHERE ph.policy_set_id = ps.id AND ph.host_id = $1::uuid))
+           OR EXISTS (SELECT 1 FROM deployment_hosts dh
+                        JOIN deployments d ON d.id = dh.deployment_id
+                        JOIN policy_versions dv ON dv.id = d.policy_version_id
+                       WHERE dh.host_id = $1::uuid AND dv.policy_set_id = ps.id)
+     ), applying AS (
+       SELECT id FROM in_scope
+       UNION
+       SELECT base_policy_set_id FROM in_scope WHERE base_policy_set_id IS NOT NULL
+     )
+     SELECT COALESCE(array_agg(DISTINCT ps.name ORDER BY ps.name), '{}') AS policy_sets
+       FROM policy_versions pv
+       JOIN policy_sets ps ON ps.id = pv.policy_set_id
+      WHERE pv.status = ANY($2::text[])
+        AND ps.id IN (SELECT id FROM applying)
+        AND ((pv.interface_scope_type = 'INTERFACE_ROLE' AND pv.interface_scope_roles && $3::text[])
+          OR (pv.interface_scope_type = 'INTERFACE_NAME' AND pv.interface_scope_names && $4::text[])
+          OR EXISTS (SELECT 1 FROM policy_rules pr
+                      WHERE pr.policy_version_id = pv.id AND pr.use_policy_interface_scope = false
+                        AND ((pr.interface_scope_type = 'INTERFACE_ROLE' AND pr.interface_scope_roles && $3::text[])
+                          OR (pr.interface_scope_type = 'INTERFACE_NAME' AND pr.interface_scope_names && $4::text[]))))`,
+    [hostId, [...APPROVED_VERSION_STATUSES], roleList, nameList]
+  );
+  return (rows[0]?.policy_sets ?? []).map(String);
+}
+
+export function interfaceForbiddenBody(policySets: string[]) {
+  return {
+    error: 'interface_in_approved_policy',
+    message: `Approved or pending policy versions (policy set(s) ${policySetList(policySets)}) apply their rules to this host by interface role or name. Adding or deleting an interface, or changing its role, name or enabled state, would move those rules to another interface. Ask an admin to make this change.`,
+    policySets
+  };
+}
+
 const INTERFACE_NAME_TAKEN = { error: 'interface_exists', message: 'This host already has an interface with this name.' } as const;
 
 interfacesRouter.post('/hosts/:id/interfaces', requireRole('operator', 'admin'), async (req, res) => {
@@ -76,6 +131,13 @@ interfacesRouter.post('/hosts/:id/interfaces', requireRole('operator', 'admin'),
     if (dup[0]) {
       await client.query('ROLLBACK');
       return res.status(409).json(INTERFACE_NAME_TAKEN);
+    }
+    if (!isAdmin(req)) {
+      const sets = await approvedInterfaceScopeReferences(client, req.params.id, [b.role], [b.name]);
+      if (sets.length) {
+        await client.query('ROLLBACK');
+        return res.status(403).json(interfaceForbiddenBody(sets));
+      }
     }
     // One primary interface per host: a new primary replaces the previous one.
     if (b.isPrimary) await client.query(`UPDATE host_interfaces SET is_primary = false WHERE host_id = $1 AND is_primary`, [req.params.id]);
@@ -136,6 +198,18 @@ interfacesRouter.put('/interfaces/:interfaceId', requireRole('operator', 'admin'
           return res.status(409).json(INTERFACE_NAME_TAKEN);
         }
       }
+      // Role, name and enabled decide which interfaces a role / name scope resolves to; address, VLAN and the primary
+      // flag do not, and stay free.
+      const roleChanged = b.role !== undefined && b.role !== cur.role;
+      const nameChanged = b.name !== undefined && b.name !== cur.name;
+      const enabledChanged = typeof b.enabled === 'boolean' && b.enabled !== (cur.enabled !== false);
+      if (!isAdmin(req) && (roleChanged || nameChanged || enabledChanged)) {
+        const sets = await approvedInterfaceScopeReferences(client, String(cur.host_id), [cur.role, b.role], [cur.name, b.name]);
+        if (sets.length) {
+          await client.query('ROLLBACK');
+          return res.status(403).json(interfaceForbiddenBody(sets));
+        }
+      }
       if (b.isPrimary === true && !cur.is_primary) {
         await client.query(`UPDATE host_interfaces SET is_primary = false WHERE host_id = $1 AND is_primary AND id <> $2`, [cur.host_id, cur.id]);
       }
@@ -184,6 +258,13 @@ interfacesRouter.put('/interfaces/:interfaceId', requireRole('operator', 'admin'
 });
 
 interfacesRouter.delete('/interfaces/:interfaceId', requireRole('operator', 'admin'), async (req, res) => {
+  if (!isAdmin(req)) {
+    const cur = (await pool.query(`SELECT host_id, name, role FROM host_interfaces WHERE id::text = $1`, [req.params.interfaceId])).rows[0];
+    if (cur) {
+      const sets = await approvedInterfaceScopeReferences(pool, String(cur.host_id), [cur.role], [cur.name]);
+      if (sets.length) return res.status(403).json(interfaceForbiddenBody(sets));
+    }
+  }
   const { rows } = await pool.query(
     `DELETE FROM host_interfaces WHERE id=$1 RETURNING id, host_id, name, role, host(ip_address) AS ip_address, cidr, vlan_id, is_primary`,
     [req.params.interfaceId]

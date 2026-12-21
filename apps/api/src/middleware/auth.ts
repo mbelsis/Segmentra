@@ -35,6 +35,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * database, never from the token. Tokens issued before uid/tv existed are rejected (one forced re-login).
  */
 export function requireAuth(req: Request, res: Response, next: NextFunction) {
+  // Several routers are mounted on the same prefix and each starts with requireAuth: a request that an earlier one
+  // already authenticated is not looked up again (req.auth is only ever set below).
+  if (req.auth) return next();
   const h = req.header('authorization') ?? '';
   const m = h.match(/^Bearer\s+(.+)$/i);
   if (!m) return res.status(401).json({ error: 'missing_token' });
@@ -81,8 +84,21 @@ export const API_TOKEN_DENIED_PATH = /^\/api\/(admin|ssh-credentials|auth\/token
  * requests. Unknown, revoked and expired tokens all answer `invalid_token`. Administration paths are refused outright
  * (API_TOKEN_DENIED_PATH).
  */
+/**
+ * The paths a request can be routed by. `originalUrl` alone is not enough: a request line in absolute form
+ * (`GET http://host/api/admin/users`) keeps the scheme and host there while Express still routes it by path, so the
+ * deny-list is checked against the parsed path (baseUrl + path) and against originalUrl without its scheme and host.
+ */
+export function requestPaths(req: Pick<Request, 'originalUrl' | 'baseUrl' | 'path'>): string[] {
+  const paths: string[] = [];
+  const original = String(req.originalUrl ?? '');
+  paths.push(original.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '') || '/');
+  if (typeof req.path === 'string') paths.push(`${req.baseUrl ?? ''}${req.path}`);
+  return paths;
+}
+
 function apiTokenAuth(token: string, req: Request, res: Response, next: NextFunction) {
-  if (API_TOKEN_DENIED_PATH.test(req.originalUrl ?? '')) {
+  if (requestPaths(req).some((p) => API_TOKEN_DENIED_PATH.test(p))) {
     return res.status(403).json({ error: 'session_required', message: 'this action needs a signed-in session, not an API token' });
   }
   pool.query(

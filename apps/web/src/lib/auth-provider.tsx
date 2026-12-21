@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from './api';
 import { getToken } from './auth';
@@ -8,7 +8,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<{ username: string; roles: string[]; loading: boolean }>({ username: '', roles: [], loading: true });
   const [refreshCounter, setRefreshCounter] = useState(0);
 
+  // The token the current state was (or is being) loaded for; the poll below compares against it.
+  const lastToken = useRef<string | null>(getToken());
+
   const refresh = useCallback(() => {
+    lastToken.current = getToken();
+    // Loading at once, not when the effect runs: a role-gated page rendered in between would show "Access Denied"
+    // for the roles of the previous (signed-out) state.
+    if (lastToken.current) setState(prev => ({ ...prev, loading: true }));
     setRefreshCounter(c => c + 1);
   }, []);
 
@@ -41,13 +48,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // Poll for token changes (catches same-tab login since storage event doesn't fire for same tab)
   useEffect(() => {
-    let lastToken = getToken();
     const interval = setInterval(() => {
-      const currentToken = getToken();
-      if (currentToken !== lastToken) {
-        lastToken = currentToken;
-        refresh();
-      }
+      if (getToken() !== lastToken.current) refresh();
     }, 500);
     return () => clearInterval(interval);
   }, [refresh]);

@@ -4,7 +4,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { Modal } from '../components/Modal';
 import { useAuth, hasRole } from '../lib/auth-context';
-import { editableVersionId, editTargetHint, pickEditTarget, policyStatusLine } from '../lib/edit-policy';
+import { createEmptyVersion, editableVersionId, editTargetHint, pickEditTarget, policyStatusLine } from '../lib/edit-policy';
 
 export function PolicySetDetailPage() {
   const { policySetId } = useParams();
@@ -132,10 +132,8 @@ export function PolicySetDetailPage() {
   async function createVersion() {
     if (!policySetId) return;
     try {
-      const v = await api.createVersion(policySetId, {
-        interfaceScopeType: 'ALL_INTERFACES'
-      });
-      navigate(`/policy-version/${v.version.id}`);
+      // Joins a request already running for this policy set, so a double click makes one draft.
+      navigate(`/policy-version/${await createEmptyVersion(policySetId)}`);
     } catch (e: any) {
       setError(errorMessage(e));
     }
@@ -285,6 +283,12 @@ export function PolicySetDetailPage() {
                 </button>
               )}
             </div>
+            {policySet.is_addon && (
+              <small style={{ color: '#666', fontSize: '0.85em' }}>
+                When several add-on policies apply to a server, their rules are added in the order of the policies' names. Once a version is approved, only an admin can rename this policy set.
+                {canManage && ' Whoever changes the add-on setting or the scope cannot approve this policy set\'s versions that are not approved yet.'}
+              </small>
+            )}
           </div>
           {!policySet.is_addon && <div className="form-group">
             <label><strong>Builds on</strong></label>
@@ -310,6 +314,7 @@ export function PolicySetDetailPage() {
             })()}
             <small style={{ color: '#666', fontSize: '0.85em' }}>
               Layering: deployments of this set put the newest approved version of the base set on the hosts first, then this set's rules.
+              {canManage && ' Changing the base, the add-on setting or the scope is part of what gets approved: whoever changes it cannot approve this policy set\'s versions that are not approved yet.'}
             </small>
           </div>}
         </div>

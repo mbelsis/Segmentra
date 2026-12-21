@@ -2,6 +2,7 @@ import { formatRuleset, rulesMissingMessage } from '../lib/format-ruleset';
 import { Fragment, useEffect, useMemo, useState } from 'react';
 
 import { api } from '../lib/api';
+import { useAuth, hasRole } from '../lib/auth-context';
 
 /**
  * "Active rules" panel for one inventory host: which policy set / version is enforced right now,
@@ -111,6 +112,8 @@ function statusColor(status: string): string {
 }
 
 export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: Props) {
+  // Removing a previous backend's rules is admin-only in the API.
+  const isAdmin = hasRole(useAuth().roles, 'admin');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [host, setHost] = useState<{ id: string; hostname: string; mgmtIp: string | null } | null>(null);
@@ -420,9 +423,9 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
                   <h3>Previous firewall backend</h3>
                   <p className="active-rules-muted">
                     Changed this host's firewall backend? The old backend's Segmentra rules stay active (and keep their default-deny)
-                    until they are removed; deployments are refused until then.
+                    until they are removed; deployments are refused until then.{!isAdmin && ' An admin can remove them here.'}
                   </p>
-                  <div className="active-rules-actions">
+                  {isAdmin && (<div className="active-rules-actions">
                     <select value={oldBackend} onChange={(e) => setOldBackend(e.target.value as typeof oldBackend)} disabled={oldBackendBusy}>
                       <option value="nftables">nftables</option>
                       <option value="iptables">iptables</option>
@@ -432,7 +435,7 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
                     <button className="btn-small btn-danger" onClick={removeOldBackend} disabled={oldBackendBusy}>
                       {oldBackendBusy ? 'Removing...' : 'Remove previous backend rules'}
                     </button>
-                  </div>
+                  </div>)}
                   {oldBackendResult && <p className={oldBackendResult.ok ? 'active-rules-muted' : 'error'}>{oldBackendResult.text}</p>}
                 </section>
               )}

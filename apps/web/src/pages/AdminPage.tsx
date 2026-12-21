@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 
 import { api, errorMessage, isApiError } from '../lib/api';
 import { K8sCredentialsPanel } from '../components/K8sCredentialsPanel';
+import { ApprovalSettingCard } from '../components/ApprovalSettingCard';
 import { HostProjectSettingCard } from '../components/HostProjectSettingCard';
 
 type SudoMode = 'NOPASSWD' | 'LOGIN_PASSWORD' | 'SUDO_PASSWORD';
@@ -289,7 +290,7 @@ export function AdminPage() {
       if (r.managementVlan) {
         setSuccess(`Management VLAN set to ${r.managementVlan.name} (VLAN ${r.managementVlan.vlan_tag})`);
       } else {
-        setSuccess('Management VLAN cleared (baseline SSH access disabled)');
+        setSuccess('Management VLAN cleared. SSH is now allowed from any source on each host\'s SSH port (applies with the next deployment).');
       }
       setTimeout(() => setSuccess(''), 3000);
     } catch (e: any) {
@@ -357,8 +358,8 @@ export function AdminPage() {
     }
     setLoading(true); setError(''); setSuccess('');
     try {
-      await api.users.resetPassword(resetPasswordUserId, newPassword);
-      setSuccess('Password reset successfully');
+      const done = await api.users.resetPassword(resetPasswordUserId, newPassword);
+      setSuccess(done.apiTokensRevoked ? `Password reset successfully; ${done.apiTokensRevoked} API token(s) of this user were revoked` : 'Password reset successfully');
       setResetPasswordUserId(null);
       setNewPassword('');
       setTimeout(() => setSuccess(''), 3000);
@@ -888,8 +889,13 @@ export function AdminPage() {
       <div className="card">
         <h3>Management VLAN (Baseline SSH Access)</h3>
         <p style={{ marginBottom: 20, color: '#666', fontSize: '0.9em' }}>
-          Configure the default VLAN for baseline management SSH access. This allows administrators to SSH into hosts from the management network, regardless of other firewall rules. The VLAN's subnet will be used as the CIDR range for SSH access (port 22).
+          Every deployed ruleset keeps SSH to the host open so that Segmentra and administrators are never locked out. With a management VLAN, SSH (each host's SSH port) is allowed from that VLAN's subnet, regardless of other firewall rules. With no management VLAN, SSH is allowed from any source.
         </p>
+        {!managementVlan && (
+          <div style={{ marginBottom: 16, padding: 10, background: '#fff3cd', borderRadius: 4, fontSize: '0.9em' }}>
+            ⚠️ No management VLAN is set. Deployed hosts accept SSH on their SSH port from <strong>any source</strong>. Select a VLAN to limit SSH to the management network.
+          </div>
+        )}
         
         <div className="form-grid">
           <div className="form-group">
@@ -899,7 +905,7 @@ export function AdminPage() {
               onChange={(e) => setSelectedManagementVlanId(e.target.value)}
               disabled={loading}
             >
-              <option value="">None (disable baseline SSH access)</option>
+              <option value="">None: SSH allowed from any source</option>
               {vlans.map((v) => (
                 <option key={v.id} value={v.id}>
                   {v.name} (VLAN {v.vlan_tag}){v.subnet ? ` - ${v.subnet}` : ''}
@@ -907,10 +913,16 @@ export function AdminPage() {
               ))}
             </select>
             <small>
-              {selectedManagementVlanId && managementVlan
+              {managementVlan
                 ? `Current: ${managementVlan.name} (VLAN ${managementVlan.vlan_tag})${managementVlan.subnet ? ` - Subnet: ${managementVlan.subnet}` : ' - No subnet configured'}`
-                : 'Select a VLAN to enable baseline SSH access from that VLAN\'s subnet.'}
+                : 'Current: none. SSH is allowed from any source.'}
+              {' '}Changes apply to a host with its next deployment.
             </small>
+            {!selectedManagementVlanId && managementVlan && (
+              <div style={{ marginTop: 8, padding: 8, background: '#fff3cd', borderRadius: 4, fontSize: '0.85em' }}>
+                ⚠️ Saving "None" does not close SSH. It opens SSH on each host's SSH port to any source.
+              </div>
+            )}
             {selectedManagementVlanId && !vlans.find(v => v.id === selectedManagementVlanId)?.subnet && (
               <div style={{ marginTop: 8, padding: 8, background: '#fff3cd', borderRadius: 4, fontSize: '0.85em' }}>
                 ⚠️ Warning: Selected VLAN does not have a subnet configured. Please configure the subnet in the Inventory → VLANs section.
@@ -931,6 +943,8 @@ export function AdminPage() {
       </div>
 
       <HostProjectSettingCard />
+
+      <ApprovalSettingCard />
 
       </>)}
 

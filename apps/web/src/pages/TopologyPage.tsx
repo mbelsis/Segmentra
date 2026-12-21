@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../lib/api';
+import { useBusy } from '../lib/use-busy';
 import { useAuth, hasRole } from '../lib/auth-context';
 
 export function TopologyPage() {
@@ -39,16 +40,24 @@ export function TopologyPage() {
 
   useEffect(() => { load(); }, []);
 
+  const [creating, runCreate] = useBusy();
+  const [addingFlow, runAddFlow] = useBusy();
+  // A slower answer for the view clicked before must not list its flows under the one clicked last.
+  const selectSeq = useRef(0);
+
   const selectView = async (v: any) => {
+    const seq = ++selectSeq.current;
+    if (selectedView?.id !== v.id) setFlows([]);
     setSelectedView(v);
     setShowAddFlow(false);
     try {
       const res = await api.topology.getView(v.id);
+      if (seq !== selectSeq.current) return;
       setFlows(res.flows);
-    } catch (e: any) { setError(e.message); }
+    } catch (e: any) { if (seq === selectSeq.current) setError(e.message); }
   };
 
-  const createView = async () => {
+  const createView = () => runCreate(async () => {
     if (!form.name.trim()) return;
     try {
       const res = await api.topology.createView({ name: form.name, description: form.description || undefined });
@@ -57,19 +66,20 @@ export function TopologyPage() {
       load();
       selectView(res.view);
     } catch (e: any) { setError(e.message); }
-  };
+  });
 
   const deleteView = async (id: string) => {
     if (!confirm('Delete this topology view and all its flows?')) return;
     try {
       await api.topology.deleteView(id);
-      if (selectedView?.id === id) { setSelectedView(null); setFlows([]); }
+      if (selectedView?.id === id) { selectSeq.current++; setSelectedView(null); setFlows([]); }
       load();
     } catch (e: any) { setError(e.message); }
   };
 
-  const addFlow = async () => {
+  const addFlow = () => runAddFlow(async () => {
     if (!selectedView || !flowForm.sourceValue || !flowForm.targetValue) return;
+    const seq = selectSeq.current;
     try {
       await api.topology.addFlow(selectedView.id, {
         sourceType: flowForm.sourceType, sourceValue: flowForm.sourceValue,
@@ -79,13 +89,15 @@ export function TopologyPage() {
         comment: flowForm.comment || undefined,
       });
       const res = await api.topology.getView(selectedView.id);
+      if (seq !== selectSeq.current) return; // another view was opened meanwhile
       setFlows(res.flows);
       setFlowForm({ sourceType: 'TAG', sourceValue: '', targetType: 'TAG', targetValue: '', direction: 'BOTH', action: 'ALLOW', protocol: 'tcp', ports: '', comment: '' });
       setShowAddFlow(false);
     } catch (e: any) { setError(e.message); }
-  };
+  });
 
   const removeFlow = async (flowId: string) => {
+    if (!confirm(`Delete this flow from view "${selectedView?.name ?? ''}"?`)) return;
     try {
       await api.topology.deleteFlow(flowId);
       setFlows(prev => prev.filter(f => f.id !== flowId));
@@ -209,7 +221,7 @@ export function TopologyPage() {
             </div>
           </div>
           <div className="form-actions" style={{ marginTop: 12 }}>
-            <button onClick={createView} className="btn-primary" disabled={!form.name.trim()}>Create View</button>
+            <button onClick={createView} className="btn-primary" disabled={creating || !form.name.trim()}>{creating ? 'Creating...' : 'Create View'}</button>
             <button onClick={() => setShowCreate(false)} className="btn-secondary">Cancel</button>
           </div>
         </div>
@@ -431,7 +443,7 @@ export function TopologyPage() {
                 </div>
 
                 <div className="form-actions" style={{ marginTop: 12 }}>
-                  <button onClick={addFlow} className="btn-primary" disabled={!flowForm.sourceValue || !flowForm.targetValue}>Add Flow</button>
+                  <button onClick={addFlow} className="btn-primary" disabled={addingFlow || !flowForm.sourceValue || !flowForm.targetValue}>Add Flow</button>
                   <button onClick={() => setShowAddFlow(false)} className="btn-secondary">Cancel</button>
                 </div>
               </div>

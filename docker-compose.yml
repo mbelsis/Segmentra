@@ -53,6 +53,9 @@ services:
       context: ./infra/ansible-runner
     # Must match ANSIBLE_RUNNER_CONTAINER (API default: segmentra-ansible-runner).
     container_name: segmentra-ansible-runner
+    # PID 1 is "sleep infinity", which reaps nothing: without an init every Ansible run would
+    # leave its detached SSH masters (ControlPersist) behind as zombies.
+    init: true
     logging: *default-logging
     volumes:
       - segmentra_bundles:/bundles
@@ -90,6 +93,40 @@ services:
       BUNDLES_DIR: /bundles
       ANSIBLE_RUNNER_CONTAINER: segmentra-ansible-runner
       SEGMENTRA_KNOWN_HOSTS: /home/node/.ssh/known_hosts
+      # Optional settings (docs/installation.md, "Environment Variables"). A name without a value
+      # is passed on only when it is set in .env or the shell; unset stays unset in the
+      # container, so the API's defaults apply. Do not write these as ${VAR:-}: that passes an
+      # empty string. HOST, PORT and SEGMENTRA_ASKPASS_DIR are deliberately not in this list.
+      SEGMENTRA_SKIP_MIGRATIONS:
+      SEGMENTRA_LDAP_TOKEN_TTL_MINUTES:
+      SEGMENTRA_LOGIN_USER_MAX_FAILURES:
+      SEGMENTRA_SIEM_CATCHUP_MINUTES:
+      SEGMENTRA_K8S_PROTECTED_NAMESPACES:
+      SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY:
+      SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES:
+      SEGMENTRA_TEMPLATE_AUTO_UPDATE_INTERVAL_MINUTES:
+      SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES:
+      SEGMENTRA_METRICS_TOKEN:
+      SEGMENTRA_SMTP_URL:
+      SEGMENTRA_SMTP_FROM:
+      SEGMENTRA_SMTP_ALLOW_PLAINTEXT:
+      SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS:
+      SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES:
+      SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS:
+      SEGMENTRA_SHUTDOWN_GRACE_MS:
+      SEGMENTRA_SSH_COMMAND_TIMEOUT_MS:
+      SEGMENTRA_SSH_MAX_OUTPUT_BYTES:
+      SEGMENTRA_SESSION_LOG_MAX_BYTES:
+      SEGMENTRA_SESSION_MAX_FLOWS:
+      SEGMENTRA_SESSION_MAX_ENTRIES:
+      SEGMENTRA_LEARNING_MAX_HOSTS:
+      SEGMENTRA_DB_POOL_MAX:
+      SEGMENTRA_DB_CONNECTION_TIMEOUT_MS:
+      SEGMENTRA_HOST_LOCK_TIMEOUT_MS:
+      SEGMENTRA_HOST_LOCK_POOL_MAX:
+      SEGMENTRA_HOST_LOCK_MAX_WAITERS:
+      SEGMENTRA_INSTANCE_LOCK_RETRY_MS:
+      SEGMENTRA_INSTANCE_LOCK_RECONNECT_MS:
     ports:
       # Published on localhost only by default: browsers go through segmentra-web (nginx),
       # and TRUST_PROXY=1 would let direct clients spoof X-Forwarded-For. Set

@@ -25,7 +25,7 @@ Both are per-host settings (Inventory → host → **Docker**). They are indepen
 
 | Field (UI) | API field | Meaning |
 |---|---|---|
-| Apply inbound policy rules to Docker-published ports | `dockerPublishedPorts` | Enforce the IN/BOTH rules on traffic Docker publishes with DNAT |
+| Apply inbound policy rules to Docker-published ports | `dockerPublishedPorts` | Enforce the IN/BOTH rules on traffic Docker publishes with DNAT. Admin only, like the Swarm fields and the encrypted-overlay switch |
 | Swarm name | `swarmCluster` | Name that groups the nodes of one swarm. Empty = not a Swarm node. The other **enabled** hosts with the same name are the peers |
 | Swarm role | `swarmRole` | `manager` (also accepts 2377/tcp from its peers) or `worker` (default) |
 | Swarm address | `swarmAddr` | The node's `--advertise-addr` as its peers see it. Defaults to the management IP. Set it when the swarm uses another network than the management one |

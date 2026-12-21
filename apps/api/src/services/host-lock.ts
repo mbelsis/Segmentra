@@ -36,7 +36,10 @@ const lockPool = new pg.Pool({
   connectionString: env.DATABASE_URL,
   max: HOST_LOCK_POOL_MAX,
   connectionTimeoutMillis: HOST_LOCK_TIMEOUT_MS,
-  idleTimeoutMillis: 30_000
+  idleTimeoutMillis: 30_000,
+  // A lock connection sits idle for the whole run it protects (up to 30 minutes); without keepalives a firewall
+  // between the API and a remote database can cut it silently, and the session lock is gone with it.
+  keepAlive: true
 });
 /**
  * tryAcquireHostLock never waits behind operations queued for a lock on the main pool (each of them holds a connection
@@ -47,7 +50,8 @@ const tryLockPool = new pg.Pool({
   connectionString: env.DATABASE_URL,
   max: HOST_LOCK_TRY_POOL_MAX,
   connectionTimeoutMillis: TRY_CONNECT_TIMEOUT_MS,
-  idleTimeoutMillis: 30_000
+  idleTimeoutMillis: 30_000,
+  keepAlive: true
 });
 // A connection that drops while idle must not crash the process (the locks it held are gone with it anyway).
 for (const p of [lockPool, tryLockPool]) {
@@ -149,11 +153,21 @@ export const acquireHostLock = (hostId: string, opts?: { timeoutMs?: number }) =
 /**
  * Take the lock only if it is free right now; null when another operation holds it, or when no lock connection can be
  * had within a few seconds (the caller retries later, as for a held lock). Uses its own pool, see tryLockPool.
+ *
+ * `mainPool: true` is for requests a person starts (the IoT neighbour read / probe holds the lock for up to two
+ * minutes): they take a connection of the main lock pool and leave the small reserve to the automatic restores.
+ * No free connection there counts as busy, so this never waits.
  */
-export async function tryAcquireHostLock(hostId: string): Promise<HostLockRelease | null> {
+export async function tryAcquireHostLock(hostId: string, opts: { mainPool?: boolean } = {}): Promise<HostLockRelease | null> {
   let client: PoolClient;
   try {
-    client = await tryLockPool.connect();
+    if (opts.mainPool) {
+      // connect() on the main pool would queue for up to HOST_LOCK_TIMEOUT_MS when every connection is in use.
+      if (lockPool.idleCount === 0 && (lockPool.totalCount >= HOST_LOCK_POOL_MAX || lockPool.waitingCount > 0)) return null;
+      client = await lockPool.connect();
+    } else {
+      client = await tryLockPool.connect();
+    }
   } catch (e) {
     if (isLockTimeout(e)) return null;
     throw e;

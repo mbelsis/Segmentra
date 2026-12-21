@@ -387,9 +387,13 @@ function resolveInterfaceNames(host: Host, scope: InterfaceScope): string[] {
       );
     }
   } else {
+    // Sorted: the inventory rows come in no fixed order, and the order of the names is part of the output (and its
+    // hash). Without this the same host and policy could compile to two hashes and look "out of date".
+    // Only here: the order of an INTERFACE_NAME scope is stored with the approved version and is kept as written.
     names = host.interfaces
       .filter((i) => i.enabled && scope.roles.includes(i.role))
-      .map((i) => i.name);
+      .map((i) => i.name)
+      .sort();
   }
   const resolved = Array.from(new Set(names.map(validateInterfaceName)));
   // An empty list means "all interfaces" to the callers, so a scope that matches nothing must never reach them:
@@ -444,7 +448,8 @@ function sortRules(rules: PolicyRule[]): PolicyRule[] {
 }
 
 function prepareSets(sets: Record<string, string[]>): PreparedSets {
-  const out: PreparedSets = {};
+  // No prototype: a lookup of a set that was not passed must give undefined, also for names like "constructor".
+  const out: PreparedSets = Object.create(null);
   for (const [name, elements] of Object.entries(sets ?? {})) {
     validateSetName(name);
     const addrs = sortedAddrs(dedupeAddrs((elements ?? []).map((e) => parseAddr(e, `element of set ${name}`))));
@@ -1449,6 +1454,39 @@ export function compileHostPolicy(input: CompileInput): CompileOutput {
   const ip6tablesRules = compileIptablesFamily(input, logOnly, 6);
   // The hash identifies the whole artifact: both families are deployed together.
   return { backend, text, sha256: sha256(`${text}\n#ip6\n${ip6tablesRules}`), ip6tablesRules };
+}
+
+/**
+ * Lines above which a compiled ruleset is worth a warning. iptables and UFW have no address sets, so a rule between
+ * two large groups becomes one line per source/destination pair (300 x 300 addresses: about 90,000 lines), which is
+ * slow to load. A warning only: a hard limit would also stop redeploys of a host that is already above it.
+ */
+export const RULESET_LINE_WARNING = 20000;
+
+const countLines = (text: string | undefined | null): number => (text ? text.split('\n').filter((l) => l.length > 0).length : 0);
+
+/** Rule lines of a compiled ruleset (both families for iptables and UFW). */
+export function rulesetLineCount(out: CompileOutput): number {
+  if (out.backend === 'ufw') {
+    try {
+      const doc = JSON.parse(out.text) as { ipv4?: string; ipv6?: string };
+      return countLines(doc.ipv4) + countLines(doc.ipv6);
+    } catch {
+      return countLines(out.text);
+    }
+  }
+  return countLines(out.text) + countLines(out.ip6tablesRules);
+}
+
+/** A sentence for the user when the ruleset is very large, otherwise null. Never refuses anything. */
+export function rulesetSizeWarning(out: CompileOutput, hostname?: string): string | null {
+  const lines = rulesetLineCount(out);
+  if (lines <= RULESET_LINE_WARNING) return null;
+  const host = hostname ? ` for host ${sanitizeText(hostname, 80)}` : '';
+  const why = out.backend === 'iptables' || out.backend === 'ufw'
+    ? ` ${out.backend === 'ufw' ? 'UFW' : 'iptables'} has no address sets, so a rule between two large groups becomes one line per pair of addresses. Narrow the sources or destinations, or use the nftables backend on this host.`
+    : '';
+  return `The ruleset${host} has ${lines} lines and will be slow to apply.${why}`;
 }
 
 /**

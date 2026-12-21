@@ -3,7 +3,11 @@ import { shq } from './ssh-options.js';
 export type ManagedFirewallBackend = 'firewalld' | 'ufw';
 export const HOST_MANAGER_SCRIPT = '/var/backups/segmentra/segmentra-manager.py';
 
-/** One-shot native-manager helper. No daemon or Segmentra service is installed. */
+/**
+ * One-shot native-manager helper. No daemon or Segmentra service is installed.
+ * Must run on Python 3.6 (the python3 of RHEL / Alma / Rocky 8 and Ubuntu 18.04): no subprocess text= (3.7),
+ * the ignore-missing option of Path.unlink (3.8), walrus, or other later features.
+ */
 export const SEGMENTRA_MANAGER_PY = String.raw`import fcntl
 import ipaddress
 import json
@@ -25,10 +29,18 @@ POLICY_DIR = Path('/etc/firewalld/policies')
 os.environ['LC_ALL'] = 'C'
 
 def run(*args, optional=False):
-    result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    # universal_newlines, not text=: the same thing, and it exists on Python 3.6.
+    result = subprocess.run(args, universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     if result.returncode and not optional:
         raise RuntimeError(' '.join(args) + ': ' + (result.stderr or result.stdout).strip())
     return result.stdout.strip() if result.returncode == 0 else None
+
+def unlink_if_exists(path):
+    # The ignore-missing option of Path.unlink needs Python 3.8.
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 def atomic(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,6 +181,9 @@ def require_manager(backend):
     if shutil.which('nft') and run('nft', 'list', 'table', 'inet', 'segmentra', optional=True) is not None:
         raise RuntimeError('An existing raw nftables Segmentra policy must be removed before switching to a native manager')
     for tool in ('iptables-save', 'ip6tables-save'):
+        # A kernel booted without IPv6 has no ip6tables tables: ip6tables-save fails there and nothing of ours can be in them.
+        if tool == 'ip6tables-save' and not os.path.exists('/proc/net/if_inet6'):
+            continue
         if shutil.which(tool):
             raw = run(tool)
             if re.search(r'^-A (INPUT|OUTPUT|FORWARD) .*?-j SEGMENTRA-', raw, re.M):
@@ -186,6 +201,8 @@ def require_manager(backend):
     else:
         if not re.search(r'^Status: active$', run('ufw', 'status'), re.M):
             raise RuntimeError('UFW must already be enabled')
+        if not os.path.exists('/proc/net/if_inet6'):
+            raise RuntimeError('UFW on a kernel without IPv6 is not supported (Segmentra enforces both address families through UFW); use the iptables or nftables backend on this host')
         if not re.search(r'^IPV6=yes\s*$', Path('/etc/default/ufw').read_text(), re.M):
             raise RuntimeError('UFW requires IPV6=yes to enforce both address families')
         for path in UFW_FILES:
@@ -250,7 +267,7 @@ def restore_state(backend, state):
         for name in NAMES:
             path = POLICY_DIR / (name + '.xml')
             if state[name] is None:
-                path.unlink(missing_ok=True)
+                unlink_if_exists(path)
             else:
                 atomic(path, state[name])
         fw('--check-config')
@@ -291,7 +308,7 @@ def apply_policy(backend, policy):
             if name in policies:
                 atomic(path, policies[name])
             else:
-                path.unlink(missing_ok=True)
+                unlink_if_exists(path)
         fw('--check-config')
         fw('--reload')
     run('systemctl', 'enable', backend)
@@ -410,6 +427,8 @@ def main():
 
 if __name__ == '__main__':
     try:
+        if sys.version_info < (3, 6):
+            raise RuntimeError('Python 3.6 or later is required on the host (found ' + sys.version.split()[0] + ')')
         if len(sys.argv) >= 3 and sys.argv[2] in ('read', 'check'):
             main()
         else:

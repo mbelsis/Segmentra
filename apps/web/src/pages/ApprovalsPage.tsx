@@ -2,7 +2,9 @@ import { Fragment, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import { Modal } from '../components/Modal';
+import { InterfaceScopeText, LayerNotice, ReviewRulesTable } from '../components/ReviewRules';
 import { api, isApiError } from '../lib/api';
+import { EMPTY_SELECTOR_NAMES, loadSelectorNames, type SelectorNames } from '../lib/selector-names';
 
 function timeAgo(dateStr: string) {
   const diff = Date.now() - new Date(dateStr).getTime();
@@ -14,6 +16,14 @@ function timeAgo(dateStr: string) {
 }
 
 const label = (v: any) => `${v.policy_set_name} v${v.version_number}`;
+
+/** "TAG web" / "VLAN prod" / "3 hosts": which servers the policy set, and so the approval, is for. */
+function scopeLabel(v: any): string {
+  if (v.policy_set_scope_type === 'TAG') return `tag ${v.scope_tag_name ?? v.scope_tag_id ?? '(none)'}`;
+  if (v.policy_set_scope_type === 'VLAN') return `VLAN ${v.scope_vlan_name ?? v.scope_vlan_id ?? '(none)'}`;
+  if (v.policy_set_scope_type === 'HOST_LIST') return `${v.scope_host_count ?? 0} listed ${v.scope_host_count === 1 ? 'host' : 'hosts'}`;
+  return String(v.policy_set_scope_type ?? '');
+}
 
 export function ApprovalsPage() {
   const navigate = useNavigate();
@@ -29,6 +39,10 @@ export function ApprovalsPage() {
   const [rulesLoading, setRulesLoading] = useState(false);
   const [rejectFor, setRejectFor] = useState<any | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  // Names of tags, VLANs, hosts and devices, so rules read "TAG web" instead of an id
+  const [names, setNames] = useState<SelectorNames>(EMPTY_SELECTOR_NAMES);
+  // Admin setting: the author of a change may approve it (small teams). Off unless the API says otherwise.
+  const [allowSelfApproval, setAllowSelfApproval] = useState(false);
 
   // Impact analysis (inside the rules dialog)
   const [currentVersionId, setCurrentVersionId] = useState('');
@@ -41,6 +55,7 @@ export function ApprovalsPage() {
   useEffect(() => {
     loadPending();
     loadHosts();
+    loadSelectorNames().then(setNames).catch(() => undefined);
   }, []);
 
   async function loadPending() {
@@ -49,6 +64,7 @@ export function ApprovalsPage() {
     try {
       const res = await api.pendingApprovals();
       setPendingVersions(res.versions || []);
+      setAllowSelfApproval(res.allowSelfApproval === true);
     } catch (e: any) {
       setError(String(e.message || e));
     } finally {
@@ -88,19 +104,25 @@ export function ApprovalsPage() {
     }
   }
 
-  async function handleApprove(v: any) {
+  async function handleApprove(v: any, fromList = false) {
+    // One click for ordinary versions. A HIGH RISK one approved straight from the list, without opening its rules,
+    // asks once.
+    if (fromList && v.is_high_risk && !window.confirm(
+      `${label(v)} is marked HIGH RISK (${v.rule_count} ${v.rule_count === 1 ? 'rule' : 'rules'}, scope: ${scopeLabel(v)}).\n\nApprove it without opening its rules?`
+    )) return;
     setActionLoading(v.id);
     setError('');
     setSuccess('');
     try {
-      // Bound to the submission shown here: if the version was resubmitted since, the API refuses (409 version_changed).
-      await api.approve(v.id, v.submitted_at ?? null);
+      // Bound to what is shown here: if the version was resubmitted since, or its policy set's scope, base policy or
+      // add-on setting changed, the API refuses (409 version_changed).
+      await api.approve(v.id, v.submitted_at ?? null, v.review_token ?? null);
       setSuccess(`Policy version ${label(v)} approved successfully`);
       setRulesFor(null);
       loadPending();
     } catch (e: any) {
       if (isApiError(e) && e.code === 'version_changed') {
-        setError(`${label(v)} was resubmitted after this page loaded, so it was NOT approved. The list has been reloaded: open the rules again and review the current submission before approving.`);
+        setError(`${label(v)} changed after this page loaded (it was resubmitted, or the scope, base policy or add-on setting of its policy set was changed), so it was NOT approved. The list has been reloaded: open the rules again and review the current state before approving.`);
         setRulesFor(null);
         loadPending();
       } else if (isApiError(e) && (e.code === 'cannot_approve_own_changes' || e.code === 'approver_must_differ')) {
@@ -216,7 +238,9 @@ export function ApprovalsPage() {
                       >
                         {v.policy_set_name}
                       </strong>
-                      <div style={{ fontSize: '11px', color: '#97846c' }}>Scope: {v.policy_set_scope_type}</div>
+                      <div style={{ fontSize: '11px', color: '#97846c' }}>Scope: {scopeLabel(v)}</div>
+                      {v.policy_set_is_addon && <div style={{ fontSize: '11px', color: '#8b6914' }}>Add-on policy</div>}
+                      {v.base_policy_set_id && <div style={{ fontSize: '11px', color: '#8b6914' }}>Builds on {v.base_policy_set_name}{v.base_version_number != null ? ` v${v.base_version_number}` : ''}</div>}
                     </td>
                     <td>
                       <span style={{ fontWeight: 600, color: '#5c4633' }}>v{v.version_number}</span>
@@ -241,7 +265,7 @@ export function ApprovalsPage() {
                       <div className="host-actions">
                         <button
                           className="btn-small btn-primary"
-                          onClick={() => handleApprove(v)}
+                          onClick={() => handleApprove(v, true)}
                           disabled={actionLoading === v.id}
                         >
                           Approve
@@ -255,6 +279,11 @@ export function ApprovalsPage() {
                         </button>
                         <button className="btn-small btn-action" onClick={() => openRules(v)}>View Rules</button>
                       </div>
+                      {v.own_change && (
+                        <div style={{ fontSize: '11px', marginTop: 4, color: allowSelfApproval ? '#8b6914' : '#97846c' }}>
+                          {allowSelfApproval ? 'Your own change: approving it is recorded as a self-approval.' : 'Your own change: someone else must approve it.'}
+                        </div>
+                      )}
                     </td>
                   </tr>
                 </Fragment>
@@ -268,7 +297,7 @@ export function ApprovalsPage() {
       {rulesFor && !rejectFor && (
         <Modal
           title={`${label(rulesFor)}: rules`}
-          width={960}
+          width={1100}
           onClose={() => setRulesFor(null)}
           footer={
             <>
@@ -280,38 +309,25 @@ export function ApprovalsPage() {
         >
           <div style={{ fontSize: 13, color: '#5c4633', marginBottom: 12 }}>
             Requested by <strong>{requestedBy(rulesFor)}</strong> {timeAgo(requestedAt(rulesFor))}
-            {' · '}Interface scope: <code>{rulesFor.interface_scope_type}</code>
+            {' · '}Servers: <strong>{scopeLabel(rulesFor)}</strong>
+            {' · '}Interface scope: <strong><InterfaceScopeText type={rulesFor.interface_scope_type} roles={rulesFor.interface_scope_roles} names={rulesFor.interface_scope_names} /></strong>
             <div style={{ marginTop: 6 }}>
               Reason: {reasonOf(rulesFor) ? <span style={{ whiteSpace: 'pre-wrap' }}>{reasonOf(rulesFor)}</span> : <span style={{ color: '#b8a890', fontStyle: 'italic' }}>none given</span>}
             </div>
           </div>
+
+          <LayerNotice key={rulesFor.id} version={rulesFor} names={names} />
 
           {rulesLoading ? (
             <div style={{ padding: 20, textAlign: 'center', color: '#78644e' }}>Loading rules...</div>
           ) : rules.length === 0 ? (
             <div style={{ padding: 20, textAlign: 'center', color: '#97846c' }}>This version has no rules.</div>
           ) : (
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>#</th><th>Direction</th><th>Action</th><th>Protocol</th><th>Ports</th><th>Source</th><th>Destination</th><th>Comment</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rules.map((r) => (
-                  <tr key={r.id}>
-                    <td>{r.order_index}</td>
-                    <td><code>{r.direction}</code></td>
-                    <td style={{ fontWeight: 600, color: r.action === 'ALLOW' ? '#5a7a3a' : '#a63d2f' }}>{r.action}</td>
-                    <td><code>{r.protocol}</code></td>
-                    <td>{r.ports || '-'}</td>
-                    <td><code>{r.source_type}</code> {r.source_value}</td>
-                    <td>{r.destination_type ? <><code>{r.destination_type}</code> {r.destination_value}</> : '-'}</td>
-                    <td>{r.comment || '-'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <ReviewRulesTable
+              rules={rules}
+              names={names}
+              policyScope={{ type: rulesFor.interface_scope_type, roles: rulesFor.interface_scope_roles, names: rulesFor.interface_scope_names }}
+            />
           )}
           <p style={{ fontSize: 12, color: '#97846c', margin: '10px 0 0' }}>
             Loopback, established/related connections and management SSH are added by the compiler at deploy time and are not listed.

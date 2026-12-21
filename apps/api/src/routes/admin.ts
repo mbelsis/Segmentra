@@ -9,6 +9,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { createSecret } from '../services/secrets.js';
 import { hashPassword, verifyPassword, passwordSchema, firstIssueMessage } from '../services/password.js';
 import { auditIpFromRequest, createAuditEvent } from '../services/audit.js';
+import { ALLOW_SELF_APPROVAL_KEY, selfApprovalAllowed } from '../services/approval-setting.js';
 import {
   DEFAULT_HOST_PROJECT_PATTERN, HOST_PROJECT_PATTERN_KEY, HOST_PROJECT_PATTERN_MAX, getHostProjectPattern, hostProjectPatternProblem, previewHostProjects,
 } from '../services/host-projects.js';
@@ -400,6 +401,37 @@ adminRouter.put('/executor-setting', requireAuth, requireRole('admin'), async (r
   res.json({ executor: rows[0].value });
 });
 
+// Separation of duties for approvals (services/approval-setting.ts). Off by default.
+adminRouter.get('/approval-setting', requireAuth, requireRole('admin'), async (_req, res) => {
+  res.json({ allowSelfApproval: await selfApprovalAllowed() });
+});
+
+const approvalSettingSchema = z.object({ allowSelfApproval: z.boolean() }).strict();
+
+adminRouter.put('/approval-setting', requireAuth, requireRole('admin'), async (req, res) => {
+  const parsed = approvalSettingSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: 'Send { "allowSelfApproval": true | false }' });
+
+  const { rows } = await pool.query(
+    `WITH old AS (SELECT value FROM system_settings WHERE key = $1)
+     INSERT INTO system_settings (key, value, updated_at) VALUES ($1, $2, now())
+     ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()
+     RETURNING value, (SELECT value FROM old) AS old_value`,
+    [ALLOW_SELF_APPROVAL_KEY, parsed.data.allowSelfApproval ? 'true' : 'false']
+  );
+  const allowSelfApproval = rows[0].value === 'true';
+  await createAuditEvent({
+    actorUserId: req.auth!.userId,
+    action: 'APPROVAL_SETTING_UPDATE',
+    entityType: 'system_setting',
+    entityId: SETTINGS_ENTITY,
+    ipAddress: auditIpFromRequest(req),
+    // An unset setting means off: a second person approves.
+    metadata: { key: ALLOW_SELF_APPROVAL_KEY, allowSelfApproval, previous: rows[0].old_value === 'true' }
+  });
+  res.json({ allowSelfApproval });
+});
+
 adminRouter.get('/management-vlan-setting', requireAuth, requireRole('admin'), async (_req, res) => {
   const { rows } = await pool.query(
     `SELECT value FROM system_settings WHERE key='management_vlan_id'`
@@ -769,11 +801,32 @@ adminRouter.post('/users/:id/reset-password', requireAuth, requireRole('admin'),
   const passwordHash = await hashPassword(parsed.data.newPassword);
   // Bumping token_version signs the user out everywhere (requireAuth rejects older tokens). Resetting
   // your own password here signs you out too; use "Change password" to keep your session.
-  const { rowCount } = await pool.query(
-    'UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1',
-    [req.params.id, passwordHash]
-  );
-  if (!rowCount) return res.status(404).json({ error: 'not_found' });
+  // The user's API tokens are revoked with it: an admin resets a password when the account may be in someone else's
+  // hands, and a token minted with the old password would otherwise keep working until it expires.
+  const client = await pool.connect();
+  let apiTokensRevoked = 0;
+  try {
+    await client.query('BEGIN');
+    const { rowCount } = await client.query(
+      'UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1',
+      [req.params.id, passwordHash]
+    );
+    if (!rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
+    }
+    const revoked = await client.query(
+      'UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()',
+      [req.params.id]
+    );
+    apiTokensRevoked = revoked.rowCount ?? 0;
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw e;
+  } finally {
+    client.release();
+  }
 
   await createAuditEvent({
     actorUserId: req.auth!.userId,
@@ -781,10 +834,16 @@ adminRouter.post('/users/:id/reset-password', requireAuth, requireRole('admin'),
     entityType: 'user',
     entityId: req.params.id,
     ipAddress: auditIpFromRequest(req),
-    metadata: { username: target.rows[0].username, resetBy: req.auth!.username }
+    metadata: { username: target.rows[0].username, resetBy: req.auth!.username, apiTokensRevoked }
   });
 
-  res.json({ ok: true, message: 'Password reset successfully.' });
+  res.json({
+    ok: true,
+    apiTokensRevoked,
+    message: apiTokensRevoked > 0
+      ? `Password reset successfully. ${apiTokensRevoked} API token${apiTokensRevoked === 1 ? '' : 's'} of this user ${apiTokensRevoked === 1 ? 'was' : 'were'} revoked.`
+      : 'Password reset successfully.'
+  });
 });
 
 /**

@@ -140,7 +140,8 @@ iotExtrasRouter.post('/discover', requireRole('operator', 'admin'), async (req, 
     }
   }
   // One SSH session per gateway at a time, and none while a deployment or firewall session holds the host.
-  const release = await tryAcquireHostLock(gw.id);
+  // On the main lock pool: the small pool behind the default is the reserve of the background jobs' restores.
+  const release = await tryAcquireHostLock(gw.id, { mainPool: true });
   if (!release) return res.status(409).json({ error: 'host_busy', message: 'A deployment, firewall session or discovery is currently using this gateway. Try again when it has finished.' });
 
   let cred: MaterializedSshCredential | null = null;

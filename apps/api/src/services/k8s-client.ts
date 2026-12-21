@@ -259,8 +259,13 @@ function describeNetworkError(e: any): string {
   return e?.message ? String(e.message) : 'cannot reach the API server';
 }
 
-function statusError(res: { status: number; json: any }, what: string): K8sError {
-  const msg = res.json?.message ? String(res.json.message) : `HTTP ${res.status}`;
+/**
+ * `terse` (the connection test): for anything but 401/403/404 only the status code is reported. The test runs against
+ * a URL an admin typed, for operators too, and what answers there need not be a Kubernetes API server.
+ */
+function statusError(res: { status: number; json: any }, what: string, terse = false): K8sError {
+  const echo = !terse || [401, 403, 404].includes(res.status);
+  const msg = echo && res.json?.message ? String(res.json.message) : `HTTP ${res.status}`;
   if (res.status === 401) return new K8sError(`${what}: the credentials were rejected (401). ${msg}`, 401, 'unauthorized');
   if (res.status === 403) return new K8sError(`${what}: forbidden (403). ${msg}`, 403, 'forbidden');
   return new K8sError(`${what}: ${msg}`, res.status);
@@ -271,7 +276,7 @@ const npPath = (ns: string, name?: string) =>
 
 export async function getVersion(conn: K8sConnection): Promise<string> {
   const res = await k8sRequest(conn, 'GET', '/version');
-  if (res.status !== 200) throw statusError(res, 'GET /version');
+  if (res.status !== 200) throw statusError(res, 'GET /version', true);
   const v = String(res.json?.gitVersion ?? 'unknown');
   // Shown to every role and stored: only something that looks like a version string.
   return /^v?\d+\.\d+[\w.+-]{0,40}$/.test(v) ? v : 'unknown';
@@ -281,7 +286,7 @@ export async function getVersion(conn: K8sConnection): Promise<string> {
 export async function canListNetworkPolicies(conn: K8sConnection, namespace: string): Promise<{ ok: boolean; message?: string }> {
   const res = await k8sRequest(conn, 'GET', npPath(namespace), { query: { limit: '1' } });
   if (res.status === 200) return { ok: true };
-  return { ok: false, message: statusError(res, `list NetworkPolicies in ${namespace}`).message };
+  return { ok: false, message: statusError(res, `list NetworkPolicies in ${namespace}`, true).message };
 }
 
 export async function getNetworkPolicy(conn: K8sConnection, ns: string, name: string): Promise<any | null> {

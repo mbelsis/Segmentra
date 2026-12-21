@@ -519,6 +519,33 @@ export function sshCommandTransport(
 /** Prepended to every remote command: make the standard admin tool directories available. */
 export const REMOTE_PATH_PREFIX = 'PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; export PATH; ';
 
+/**
+ * True when an scp attempt failed the way it does against a host without the SFTP subsystem (no `Subsystem sftp` line
+ * in sshd_config, or no sftp-server binary: minimal and appliance images). OpenSSH 9's scp speaks SFTP by default and
+ * then ends with "subsystem request failed on channel 0" and/or "scp: Connection closed".
+ */
+export function scpNeedsLegacyProtocol(r: Pick<ExecResult, 'exitCode' | 'stderr'>): boolean {
+  if (r.exitCode === 0) return false;
+  const err = String(r.stderr ?? '');
+  return /subsystem request failed/i.test(err) || /^scp: Connection closed\s*$/im.test(err);
+}
+
+/**
+ * Run scp; when it fails for want of the SFTP subsystem, once more with `-O` (the original scp protocol, which only
+ * needs the scp binary on the host). The first attempt is unchanged, so hosts with SFTP see no difference.
+ */
+function runScp(host: SshTarget, args: string[], opts: SshConnectionOptions): Promise<ExecResult> {
+  const attempt = (argv: string[]) => {
+    const w = withAuth(host, 'scp', argv);
+    return withPasswordRetry(host, () =>
+      spawnWithTimeout(w.cmd, w.args, { env: w.env, timeoutMs: opts.timeoutMs, detached: w.detached })
+    );
+  };
+  return attempt(args)
+    .then((r) => (scpNeedsLegacyProtocol(r) ? attempt(['-O', ...args]) : r))
+    .then((r) => scrubResult(host, r));
+}
+
 /** Upload a local file to the remote host. */
 export function scpUpload(host: SshTarget, localPath: string, remotePath: string, opts: SshConnectionOptions = {}): Promise<ExecResult> {
   let args: string[];
@@ -527,10 +554,7 @@ export function scpUpload(host: SshTarget, localPath: string, remotePath: string
   } catch (e: any) {
     return Promise.resolve({ exitCode: 1, stdout: '', stderr: e.message });
   }
-  const w = withAuth(host, 'scp', args);
-  return withPasswordRetry(host, () =>
-    spawnWithTimeout(w.cmd, w.args, { env: w.env, timeoutMs: opts.timeoutMs, detached: w.detached })
-  ).then((r) => scrubResult(host, r));
+  return runScp(host, args, opts);
 }
 
 /** Download a remote file to a local path. */
@@ -541,10 +565,7 @@ export function scpDownload(host: SshTarget, remotePath: string, localPath: stri
   } catch (e: any) {
     return Promise.resolve({ exitCode: 1, stdout: '', stderr: e.message });
   }
-  const w = withAuth(host, 'scp', args);
-  return withPasswordRetry(host, () =>
-    spawnWithTimeout(w.cmd, w.args, { env: w.env, timeoutMs: opts.timeoutMs, detached: w.detached })
-  ).then((r) => scrubResult(host, r));
+  return runScp(host, args, opts);
 }
 
 /**

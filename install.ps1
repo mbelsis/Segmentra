@@ -8,6 +8,7 @@ Set-Location $PSScriptRoot
 $Mode = $null
 $AssumeYes = $false
 $CheckOnly = $false
+$ListenAll = $false
 $badArgs = $false
 foreach ($a in $args) {
     $opt = "$a"
@@ -16,6 +17,7 @@ foreach ($a in $args) {
     elseif ($opt -match '^-{0,2}(p|prod|production)$') { $wanted = "production" }
     elseif ($opt -match '^-{1,2}(y|yes)$') { $AssumeYes = $true }
     elseif ($opt -match '^-{1,2}check$') { $CheckOnly = $true }
+    elseif ($opt -match '^-{1,2}listen-all$') { $ListenAll = $true }
     else { $badArgs = $true }
     if ($wanted) {
         if ($Mode -and $Mode -ne $wanted) { $badArgs = $true }
@@ -24,11 +26,19 @@ foreach ($a in $args) {
 }
 $ModeDefaulted = -not $Mode
 if (-not $Mode) { $Mode = "development" }
+if ($ListenAll -and $Mode -ne "production") {
+    Write-Host "ERROR: --listen-all is only valid with --production." -ForegroundColor Red
+    exit 1
+}
 if ($badArgs) {
-    Write-Host "Usage: .\install.ps1 [--development | --production] [--yes] [--check]"
+    Write-Host "Usage: .\install.ps1 [--development | --production] [--listen-all] [--yes] [--check]"
     Write-Host ""
     Write-Host "  --development, --dev, -d   Local dev: Node.js + PostgreSQL in Docker (default)"
     Write-Host "  --production, --prod, -p   Everything in Docker, secrets generated into .env"
+    Write-Host "  --listen-all               With --production, on a first install: publish the UI on every network"
+    Write-Host "                             interface (plain HTTP). Without it a first install publishes the UI on"
+    Write-Host "                             127.0.0.1 only. Recorded as WEB_BIND in .env; an existing WEB_BIND or"
+    Write-Host "                             install is never changed."
     Write-Host "  --yes, -y                  Accept every offer to start Docker or install a missing prerequisite"
     Write-Host "  --check                    Only report the prerequisites for the chosen mode; change nothing"
     exit 1
@@ -328,6 +338,16 @@ elseif ($Mode -eq "production") {
     }
     # Docker Desktop: the socket inside the VM is owned by root's group (0).
     if (-not (Test-EnvKey "DOCKER_GID")) { Add-EnvLine "DOCKER_GID=0" }
+    # The UI is plain HTTP, so a first install publishes it on loopback only unless --listen-all is
+    # given. Only a first install without a WEB_BIND of its own gets the line: an existing install
+    # has none and keeps the compose default (all interfaces), so an upgrade never hides its UI.
+    $webBindCurrent = Get-EnvValue "WEB_BIND" ""
+    if (-not $webBindCurrent -and -not $dbExists) {
+        if ($ListenAll) { Add-EnvLine "WEB_BIND=0.0.0.0" } else { Add-EnvLine "WEB_BIND=127.0.0.1" }
+    } elseif ($ListenAll -and $webBindCurrent -and $webBindCurrent -ne "0.0.0.0") {
+        Write-Host "  NOTE: WEB_BIND is already set to $webBindCurrent; --listen-all does not change it." -ForegroundColor Yellow
+        Write-Host "        To publish the UI on every interface set WEB_BIND=0.0.0.0 in .env yourself." -ForegroundColor Yellow
+    }
     Write-Host "  .env ready (JWT_SECRET, SEGMENTRA_KEK_B64, POSTGRES_PASSWORD, SEGMENTRA_ADMIN_PASSWORD, DOCKER_GID)"
 
     Write-Host "[3/6] Building Docker images..."
@@ -390,7 +410,26 @@ elseif ($Mode -eq "production") {
     Write-Host "========================================"
     Write-Host ""
     Write-Host " Services running:"
-    Write-Host "   UI:  http://localhost:$(Get-EnvValue 'WEB_PORT' '80')"
+    $uiPort = Get-EnvValue 'WEB_PORT' '80'
+    $uiBind = Get-EnvValue 'WEB_BIND' '0.0.0.0'
+    if ($uiBind -match '^(127\.|localhost$|::1$|\[::1\]$)') {
+        Write-Host "   UI:  http://127.0.0.1:$uiPort  (from this machine only; plain HTTP)"
+        Write-Host "        To open it from another machine, either"
+        Write-Host "          - put a TLS reverse proxy on this machine in front of it (docs/installation.md,"
+        Write-Host "            `"TLS / reverse proxy`"), or"
+        Write-Host "          - use an SSH tunnel:  ssh -L 8081:127.0.0.1:$uiPort <user>@<this machine>"
+        Write-Host "            and open http://localhost:8081, or"
+        Write-Host "          - set WEB_BIND=0.0.0.0 in .env and run: docker compose up -d segmentra-web"
+        Write-Host "            (plain HTTP on every interface; a first install can ask for it with --listen-all)."
+    } elseif ($uiBind -match '^(0\.0\.0\.0|::|\[::\])$') {
+        Write-Host "   UI:  http://<this machine's address>:$uiPort  (http://localhost:$uiPort on this machine)"
+        Write-Host "   WARNING: the UI is served over plain HTTP on every network interface. Logins, sessions and" -ForegroundColor Yellow
+        Write-Host "   the SSH keys and passwords typed into it cross the network unencrypted. Put a TLS reverse" -ForegroundColor Yellow
+        Write-Host "   proxy in front and set WEB_BIND=127.0.0.1 (docs/installation.md, `"TLS / reverse proxy`")." -ForegroundColor Yellow
+    } else {
+        Write-Host "   UI:  http://${uiBind}:$uiPort  (plain HTTP on that address: keep it behind a TLS reverse"
+        Write-Host "        proxy, see docs/installation.md, `"TLS / reverse proxy`")"
+    }
     Write-Host "   API: http://127.0.0.1:$(Get-EnvValue 'API_PORT' '8080') (localhost only; browsers use the UI's /api proxy)"
     Write-Host "   DB:  127.0.0.1:$(Get-EnvValue 'DB_PORT' '15432')"
     Write-Host ""
@@ -403,6 +442,7 @@ elseif ($Mode -eq "production") {
         Write-Host "             password admin123 - change it after first login)"
     } elseif ($dbExists) {
         Write-Host "   Password: unchanged, this database already existed"
+        Write-Host "             (if the first install never finished, it is SEGMENTRA_ADMIN_PASSWORD in .env)"
     } else {
         Write-Host "   Password: SEGMENTRA_ADMIN_PASSWORD from .env (used only when the admin user is first created)"
     }

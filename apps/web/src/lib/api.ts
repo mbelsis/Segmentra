@@ -269,7 +269,7 @@ export const api = {
 
   policySets: (project?: string) => request<{ policySets: any[] }>(`/policy-sets${project ? `?project=${encodeURIComponent(project)}` : ''}`),
   // === Compliance evidence reports ===
-  complianceReports: () => request<{ reports: any[] }>('/compliance/reports'),
+  complianceReports: (before?: string) => request<{ reports: any[]; nextCursor?: string | null }>(`/compliance/reports${before ? `?before=${encodeURIComponent(before)}` : ''}`),
   complianceReport: (id: string) => request<any>(`/compliance/reports/${id}`),
   generateComplianceReport: (body: any) => request<any>('/compliance/reports', { method: 'POST', body: JSON.stringify(body) }),
   /** Fetch a report in another format (html, csv) with the session token; returns the text and the file name. */
@@ -336,15 +336,17 @@ export const api = {
       superseded: boolean;
     }>;
   }>(`/policy-versions/my-requests`),
-  pendingApprovals: () => request<{ versions: any[] }>(`/policy-versions/pending-approval`),
+  pendingApprovals: () => request<{ versions: any[]; allowSelfApproval?: boolean }>(`/policy-versions/pending-approval`),
   /**
    * Approve. expectedSubmittedAt = the submitted_at of the version the approver reviewed: the API answers
    * 409 version_changed when the version was resubmitted since (reload and review again).
+   * expectedReviewToken = the review_token shown with it: the same answer when the policy set's scope, base policy or
+   * add-on setting changed since.
    */
-  approve: (versionId: string, expectedSubmittedAt?: string | null) =>
+  approve: (versionId: string, expectedSubmittedAt?: string | null, expectedReviewToken?: string | null) =>
     request<{ version: any }>(`/policy-versions/${versionId}/approve`, {
       method: 'POST',
-      body: JSON.stringify(expectedSubmittedAt ? { expectedSubmittedAt } : {})
+      body: JSON.stringify({ ...(expectedSubmittedAt ? { expectedSubmittedAt } : {}), ...(expectedReviewToken ? { expectedReviewToken } : {}) })
     }),
   reject: (versionId: string, reason: string) =>
     request<{ version: any }>(`/policy-versions/${versionId}/reject`, { method: 'POST', body: JSON.stringify({ reason }) }),
@@ -448,6 +450,10 @@ export const api = {
         problems: Array<{ path: string; message: string }>;
       }>(`/backup/import?dryRun=${dryRun}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: content })
   },
+  // May the author of a change approve it? Admin setting; the approval queue reports it to approvers.
+  approvalSetting: () => request<{ allowSelfApproval: boolean }>('/admin/approval-setting'),
+  putApprovalSetting: (allowSelfApproval: boolean) =>
+    request<{ allowSelfApproval: boolean }>('/admin/approval-setting', { method: 'PUT', body: JSON.stringify({ allowSelfApproval }) }),
   executorSetting: () => request<{ executor: string }>('/admin/executor-setting'),
   putExecutorSetting: (b: any) => request<{ executor: string }>('/admin/executor-setting', { method: 'PUT', body: JSON.stringify(b) }),
   managementVlanSetting: () => request<{ managementVlan: any }>('/admin/management-vlan-setting'),
@@ -684,6 +690,9 @@ export const api = {
     intervalMinutes: number;
     running: boolean;
     drifted: number;
+    /** Hosts the scheduled check should cover but could not read (their stored status, if any, is an old result). */
+    unreadableCount?: number;
+    unreadable?: Array<{ hostId: string; hostname: string; error: string | null; status: 'compliant' | 'drifted' | null; lastConclusiveAt: string | null }>;
     hosts: Array<{
       hostId: string;
       hostname: string;
@@ -1010,7 +1019,7 @@ export const api = {
     create: (b: any) => request<{ user: any }>('/admin/users', { method: 'POST', body: JSON.stringify(b) }),
     update: (id: string, b: any) => request<{ user: any }>(`/admin/users/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
     resetPassword: (id: string, newPassword: string) =>
-      request<{ ok: boolean }>(`/admin/users/${id}/reset-password`, { method: 'POST', body: JSON.stringify({ newPassword }) }),
+      request<{ ok: boolean; apiTokensRevoked?: number; message?: string }>(`/admin/users/${id}/reset-password`, { method: 'POST', body: JSON.stringify({ newPassword }) }),
     delete: (id: string) => request<{ ok: boolean }>(`/admin/users/${id}`, { method: 'DELETE' }),
   },
 

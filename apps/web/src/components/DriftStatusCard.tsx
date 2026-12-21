@@ -34,6 +34,13 @@ export function DriftStatusCard() {
   if (!data || (data.intervalMinutes <= 0 && data.hosts.length === 0)) return null;
 
   const drifted = data.hosts.filter((h) => h.status === 'drifted');
+  // Hosts the check could not read: whatever status they show is an old result, so they are never "no drift".
+  const unreadable = data.unreadable ?? [];
+  const hostCount = (n: number) => `${n} host${n === 1 ? '' : 's'}`;
+  const headline = [
+    drifted.length > 0 ? `${drifted.length} drifted host${drifted.length === 1 ? '' : 's'}` : unreadable.length === 0 ? 'no drifted hosts' : '',
+    unreadable.length > 0 ? `${hostCount(unreadable.length)} could not be checked` : '',
+  ].filter(Boolean).join(', ');
   const lastChecked = data.hosts.reduce<string | null>((max, h) => (!max || h.checkedAt > max ? h.checkedAt : max), null);
 
   const run = async () => {
@@ -54,7 +61,7 @@ export function DriftStatusCard() {
     <div className="card">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <h3 style={{ margin: 0 }}>
-          Firewall drift: {drifted.length === 0 ? 'no drifted hosts' : `${drifted.length} drifted host${drifted.length === 1 ? '' : 's'}`}
+          Firewall drift: {headline}
         </h3>
         <button className="btn-small btn-secondary" onClick={run} disabled={starting || data.running}>
           {data.running ? 'Check running...' : 'Check now'}
@@ -65,6 +72,32 @@ export function DriftStatusCard() {
         {lastChecked ? `, last read ${when(lastChecked)}` : ''}.
       </p>
       {note && <p>{note}</p>}
+      {unreadable.length > 0 && (
+        <>
+          <p style={{ color: '#a63d2f', marginBottom: 4 }}>
+            Could not be checked: {hostCount(unreadable.length)}. Their rules are not being verified; a status shown for them is from the last time they could be read.
+          </p>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Host</th>
+                <th>Last result</th>
+                <th>Why it could not be checked</th>
+              </tr>
+            </thead>
+            <tbody>
+              {unreadable.slice(0, 50).map((h) => (
+                <tr key={h.hostId}>
+                  <td>{h.hostname}</td>
+                  <td>{h.status ? `${h.status}, ${when(h.lastConclusiveAt)}` : 'none'}</td>
+                  <td>{h.error ?? 'No check of this host has finished yet'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {unreadable.length > 50 && <p style={{ color: 'var(--text-secondary, #666)' }}>{unreadable.length - 50} more hosts are not shown.</p>}
+        </>
+      )}
       {drifted.length > 0 && (
         <table className="data-table">
           <thead>

@@ -53,7 +53,7 @@ flowCollectorsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', '
 });
 
 const collectorSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().min(1).max(200),
   description: z.string().optional(),
   type: z.enum(['netflow_v5', 'netflow_v9', 'sflow', 'ipfix', 'span_analyzer']).default('netflow_v5'),
   listenAddress: z.string().default('0.0.0.0'),

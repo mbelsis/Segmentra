@@ -1,9 +1,12 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
-import { requireAuth, requireRole } from '../middleware/auth.js';
+import { rejectNulBodies } from '../lib/policy-editors.js';
+import { requireAuth, requireRole, requireSession } from '../middleware/auth.js';
+import { auditRequest, type AuditQueryable } from '../services/audit.js';
+import { NO_CONTROL_CHARS, ROLLBACK, inTransaction } from '../services/config-secrets.js';
 import { cidrContains, cidrsOverlap, parseCidr, parsePortSpec, type PortRange } from '../services/ip-utils.js';
 import { encryptBlob } from '../services/crypto.js';
 import {
@@ -12,11 +15,13 @@ import {
   type K8sConnection,
 } from '../services/k8s-client.js';
 import { acquireHostLock } from '../services/host-lock.js';
-import { createSecret, readSecretPlaintext } from '../services/secrets.js';
+import { readSecretPlaintext } from '../services/secrets.js';
 import { createSourceResolver } from '../services/source-resolver.js';
 
 export const kubernetesRouter = Router();
 kubernetesRouter.use(requireAuth);
+// A NUL anywhere in the body is refused up front: PostgreSQL text and jsonb reject it only when the row is written.
+kubernetesRouter.use(rejectNulBodies);
 
 // api_server_url is where requests go (for kubeconfig clusters: the kubeconfig's server). tls_skip_verify is the admin's
 // switch; kubeconfig_tls_skip_verify is set when the stored kubeconfig disables verification itself; the connection is
@@ -68,7 +73,7 @@ const CNIS = ['unknown', 'calico', 'cilium', 'kindnet', 'antrea', 'weave', 'kube
 
 const clusterSchema = z.object({
   cni: z.enum(CNIS).default('unknown'),
-  name: z.string().min(1),
+  name: z.string().min(1).regex(NO_CONTROL_CHARS, 'must not contain control characters'),
   description: z.string().optional(),
   // Required, except when a kubeconfig is supplied (it carries the server URL).
   apiServerUrl: z.string().default(''),
@@ -91,12 +96,20 @@ async function actorId(username: string): Promise<string | null> {
   return r.rows[0]?.id ?? null;
 }
 
-async function audit(username: string, action: string, entityType: string, entityId: string, metadata: unknown) {
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), $2, $3, $4, $5)`,
-    [username, action, entityType, entityId, JSON.stringify(metadata)]
+/** Audit event of a request: actor and source IP come from the request (auditRequest). `db`: write inside a transaction. */
+async function audit(req: Request, action: string, entityType: string, entityId: string, metadata: Record<string, any>, db?: AuditQueryable) {
+  await auditRequest(req, { action, entityType, entityId, metadata }, db);
+}
+
+type SecretDb = { query: (text: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
+
+/** Encrypt a cluster secret into secret_store on `db` (the caller's transaction). */
+async function insertClusterSecret(db: SecretDb, name: string, type: 'K8S_CREDENTIALS' | 'TLS_CA_CERT', value: string): Promise<string> {
+  const { rows } = await db.query(
+    `INSERT INTO secret_store (name, type, encrypted_blob) VALUES ($1, $2, $3) RETURNING id`,
+    [name.slice(0, 200), type, encryptBlob(Buffer.from(value.trim(), 'utf8'))]
   );
+  return rows[0].id;
 }
 
 /** Validate a credential for the auth type; returns an error response body or null. */
@@ -134,7 +147,7 @@ function checkServerUrl(url: string): { error: string; message: string } | null 
 }
 
 // Create cluster
-kubernetesRouter.post('/clusters', requireRole('admin'), async (req, res) => {
+kubernetesRouter.post('/clusters', requireRole('admin'), requireSession, async (req, res) => {
   const parsed = clusterSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
@@ -158,34 +171,29 @@ kubernetesRouter.post('/clusters', requireRole('admin'), async (req, res) => {
   if (!apiServerUrl.trim()) return res.status(400).json({ error: 'invalid_body', message: 'apiServerUrl is required (a kubeconfig supplies it)' });
 
   const userId = await actorId(req.auth!.username);
-  const credSecret = b.credentials ? await createSecret({ name: `k8s:${b.name}`.slice(0, 200), type: 'K8S_CREDENTIALS', plaintext: Buffer.from(b.credentials.trim(), 'utf8') }) : null;
-  const caSecret = b.caCert ? await createSecret({ name: `k8s-ca:${b.name}`.slice(0, 200), type: 'TLS_CA_CERT', plaintext: Buffer.from(b.caCert.trim(), 'utf8') }) : null;
-
-  let rows: any[];
-  try {
-    ({ rows } = await pool.query(
-    `INSERT INTO k8s_clusters (name, description, api_server_url, auth_type, cni, credentials_secret_id, ca_cert_secret_id, tls_skip_verify, default_namespace, enabled, created_by, kubeconfig_tls_skip_verify)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
-    [b.name, b.description ?? null, apiServerUrl, b.authType, b.cni, credSecret?.id ?? null, caSecret?.id ?? null,
-     b.tlsSkipVerify, b.defaultNamespace, b.enabled, userId, kubeconfigSkipTls]
-  ));
-  } catch (e) {
-    // Do not leave encrypted secrets behind when the cluster row could not be created.
-    for (const sec of [credSecret, caSecret]) if (sec) await pool.query(`DELETE FROM secret_store WHERE id = $1`, [sec.id]).catch(() => {});
-    throw e;
-  }
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ($1, 'K8S_CLUSTER_CREATE', 'k8s_cluster', $2, $3)`,
-    [userId, rows[0].id, JSON.stringify({ name: b.name, apiServerUrl, authType: b.authType, hasCredentials: !!credSecret, tlsSkipVerify: b.tlsSkipVerify, kubeconfigInsecureSkipTlsVerify: kubeconfigSkipTls })]
-  );
+  // The encrypted secrets, the cluster row and the audit event are one transaction (nothing is left behind when one fails).
+  const rows = await inTransaction(async (db) => {
+    const credSecretId = b.credentials ? await insertClusterSecret(db, `k8s:${b.name}`, 'K8S_CREDENTIALS', b.credentials) : null;
+    const caSecretId = b.caCert ? await insertClusterSecret(db, `k8s-ca:${b.name}`, 'TLS_CA_CERT', b.caCert) : null;
+    const created = await db.query(
+      `INSERT INTO k8s_clusters (name, description, api_server_url, auth_type, cni, credentials_secret_id, ca_cert_secret_id, tls_skip_verify, default_namespace, enabled, created_by, kubeconfig_tls_skip_verify)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
+      [b.name, b.description ?? null, apiServerUrl, b.authType, b.cni, credSecretId, caSecretId,
+       b.tlsSkipVerify, b.defaultNamespace, b.enabled, userId, kubeconfigSkipTls]
+    );
+    await auditRequest(req, {
+      actorUserId: userId, action: 'K8S_CLUSTER_CREATE', entityType: 'k8s_cluster', entityId: created.rows[0].id,
+      metadata: { name: b.name, apiServerUrl, authType: b.authType, hasCredentials: !!credSecretId, tlsSkipVerify: b.tlsSkipVerify, kubeconfigInsecureSkipTlsVerify: kubeconfigSkipTls },
+    }, db);
+    return created.rows as any[];
+  }) as any[];
 
   const created = await pool.query(`SELECT ${CLUSTER_COLUMNS} FROM k8s_clusters WHERE id = $1`, [rows[0].id]);
   res.status(201).json({ cluster: created.rows[0] });
 });
 
 // Update cluster
-kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => {
+kubernetesRouter.put('/clusters/:id', requireRole('admin'), requireSession, async (req, res) => {
   if (badIds(res, req.params.id)) return;
   const parsed = updateSchema(z.object({ ...clusterSchema.shape, cni: z.enum(CNIS), tlsSkipVerify: z.boolean() })).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
@@ -281,24 +289,27 @@ kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => 
     }
   }
 
+  // The secrets, the cluster row and the audit event are one transaction: a failure after the credentials or the CA
+  // were replaced must not leave them in use behind the old row, with no audit event.
+  await inTransaction(async (db) => {
   // Replace / remove the encrypted secrets (updated in place so references stay valid).
   const upsertSecret = async (existingId: string | null, type: 'K8S_CREDENTIALS' | 'TLS_CA_CERT', value: string | null | undefined) => {
     if (value === undefined) return existingId;                      // untouched
-    if (value === null || value.trim() === '') {                     // removed
-      if (existingId) await pool.query(`DELETE FROM secret_store WHERE id = $1`, [existingId]).catch(() => {});
+    if (value === null || value.trim() === '') {                     // removed (the cluster's reference is ON DELETE SET NULL)
+      if (existingId) await db.query(`DELETE FROM secret_store WHERE id = $1`, [existingId]);
       return null;
     }
     const blob = encryptBlob(Buffer.from(value.trim(), 'utf8'));
     if (existingId) {
-      const r = await pool.query(`UPDATE secret_store SET encrypted_blob = $2, rotated_at = now(), is_active = true WHERE id = $1`, [existingId, blob]);
+      const r = await db.query(`UPDATE secret_store SET encrypted_blob = $2, rotated_at = now(), is_active = true WHERE id = $1`, [existingId, blob]);
       if (r.rowCount) return existingId;
     }
-    return (await createSecret({ name: `k8s:${b.name ?? c.name}`.slice(0, 200), type, plaintext: Buffer.from(value.trim(), 'utf8') })).id;
+    return insertClusterSecret(db, `k8s:${b.name ?? c.name}`, type, value);
   };
   const credId = await upsertSecret(c.credentials_secret_id, 'K8S_CREDENTIALS', b.credentials);
   const caId = await upsertSecret(c.ca_cert_secret_id, 'TLS_CA_CERT', b.caCert);
 
-  await pool.query(
+  await db.query(
     `UPDATE k8s_clusters
      SET name = COALESCE($2, name),
          description = COALESCE($3, description),
@@ -317,10 +328,10 @@ kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => 
      b.defaultNamespace ?? null, b.enabled ?? null, b.cni ?? null, b.tlsSkipVerify ?? null, kubeconfigSkipTls]
   );
 
-  const after = await pool.query(`SELECT api_server_url, tls_skip_verify, kubeconfig_tls_skip_verify, auth_type FROM k8s_clusters WHERE id = $1`, [req.params.id]);
+  const after = await db.query(`SELECT api_server_url, tls_skip_verify, kubeconfig_tls_skip_verify, auth_type FROM k8s_clusters WHERE id = $1`, [req.params.id]);
   const a = after.rows[0] ?? {};
   // Where credentials are sent is security relevant: old and new URL / TLS mode are part of the audit trail (G-10).
-  await audit(req.auth!.username, 'K8S_CLUSTER_UPDATE', 'k8s_cluster', req.params.id, {
+  await audit(req, 'K8S_CLUSTER_UPDATE', 'k8s_cluster', req.params.id, {
     name: b.name ?? c.name,
     credentialsChanged: b.credentials !== undefined,
     caCertChanged: b.caCert !== undefined,
@@ -329,6 +340,8 @@ kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => 
     urlChanged: (a.api_server_url ?? c.api_server_url) !== c.api_server_url,
     tlsSkipVerify: { old: !!c.tls_skip_verify, new: !!(a.tls_skip_verify ?? c.tls_skip_verify) },
     kubeconfigInsecureSkipTlsVerify: { old: !!c.kubeconfig_tls_skip_verify, new: !!a.kubeconfig_tls_skip_verify },
+  }, db);
+  return true;
   });
 
   const updated = await pool.query(`SELECT ${CLUSTER_COLUMNS} FROM k8s_clusters WHERE id = $1`, [req.params.id]);
@@ -336,14 +349,18 @@ kubernetesRouter.put('/clusters/:id', requireRole('admin'), async (req, res) => 
 });
 
 // Delete cluster (the cluster's own Kubernetes resources are not touched; remove policies first)
-kubernetesRouter.delete('/clusters/:id', requireRole('admin'), async (req, res) => {
+kubernetesRouter.delete('/clusters/:id', requireRole('admin'), requireSession, async (req, res) => {
   if (badIds(res, req.params.id)) return;
-  const { rows } = await pool.query(`DELETE FROM k8s_clusters WHERE id = $1 RETURNING credentials_secret_id, ca_cert_secret_id`, [req.params.id]);
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
-  for (const sid of [rows[0].credentials_secret_id, rows[0].ca_cert_secret_id].filter(Boolean)) {
-    await pool.query(`DELETE FROM secret_store WHERE id = $1`, [sid]).catch(() => {});
-  }
-  await audit(req.auth!.username, 'K8S_CLUSTER_DELETE', 'k8s_cluster', req.params.id, { clusterId: req.params.id });
+  const gone = await inTransaction(async (db) => {
+    const { rows } = await db.query(`DELETE FROM k8s_clusters WHERE id = $1 RETURNING name, credentials_secret_id, ca_cert_secret_id`, [req.params.id]);
+    if (!rows[0]) return ROLLBACK;
+    for (const sid of [rows[0].credentials_secret_id, rows[0].ca_cert_secret_id].filter(Boolean)) {
+      await db.query(`DELETE FROM secret_store WHERE id = $1`, [sid]);
+    }
+    await audit(req, 'K8S_CLUSTER_DELETE', 'k8s_cluster', req.params.id, { clusterId: req.params.id, name: rows[0].name }, db);
+    return true;
+  });
+  if (gone === ROLLBACK) return res.status(404).json({ error: 'not_found' });
   res.json({ ok: true });
 });
 
@@ -357,14 +374,14 @@ async function loadCluster(id: string) {
  * loadConnection plus G-10 bookkeeping: for kubeconfig clusters the stored URL and the kubeconfig's TLS mode follow
  * what the connection really uses (clusters saved by older versions could show another URL); a correction is audited.
  */
-async function connect(cluster: any, username: string): Promise<K8sConnection> {
+async function connect(cluster: any, req: Request): Promise<K8sConnection> {
   const conn = await loadConnection(cluster);
   if (cluster.auth_type === 'kubeconfig') {
     const effectiveUrl = conn.server.toString().replace(/\/$/, '');
     const kcSkip = conn.insecureSkipTlsVerify && !cluster.tls_skip_verify;
     if (effectiveUrl !== cluster.api_server_url || kcSkip !== !!cluster.kubeconfig_tls_skip_verify) {
       await pool.query(`UPDATE k8s_clusters SET api_server_url = $2, kubeconfig_tls_skip_verify = $3 WHERE id = $1`, [cluster.id, effectiveUrl, kcSkip]);
-      await audit(username, 'K8S_CLUSTER_CONNECTION_SYNC', 'k8s_cluster', cluster.id, {
+      await audit(req, 'K8S_CLUSTER_CONNECTION_SYNC', 'k8s_cluster', cluster.id, {
         apiServerUrl: { old: cluster.api_server_url, new: effectiveUrl },
         kubeconfigInsecureSkipTlsVerify: { old: !!cluster.kubeconfig_tls_skip_verify, new: kcSkip },
       });
@@ -381,7 +398,7 @@ kubernetesRouter.post('/clusters/:id/test-connection', requireRole('operator', '
   if (!cluster) return res.status(404).json({ error: 'not_found' });
   let result: { ok: boolean; serverVersion?: string; namespaceAccess?: { ok: boolean; message?: string }; error?: string; message?: string };
   try {
-    const conn = await connect(cluster, req.auth!.username);
+    const conn = await connect(cluster, req);
     const serverVersion = await getVersion(conn);
     const namespaceAccess = await canListNetworkPolicies(conn, cluster.default_namespace || 'default');
     result = { ok: namespaceAccess.ok, serverVersion, namespaceAccess, ...(namespaceAccess.ok ? {} : { error: 'forbidden', message: namespaceAccess.message }) };
@@ -393,7 +410,7 @@ kubernetesRouter.post('/clusters/:id/test-connection', requireRole('operator', '
     `UPDATE k8s_clusters SET last_sync_at = now(), last_sync_status = $2 WHERE id = $1`,
     [req.params.id, result.ok ? `connected (${result.serverVersion})` : `error: ${result.error ?? 'k8s_error'}`.slice(0, 100)]
   );
-  await audit(req.auth!.username, 'K8S_CLUSTER_TEST', 'k8s_cluster', req.params.id, { ok: result.ok, error: result.error });
+  await audit(req, 'K8S_CLUSTER_TEST', 'k8s_cluster', req.params.id, { ok: result.ok, error: result.error });
   res.status(result.ok ? 200 : 502).json(result);
 });
 
@@ -470,7 +487,7 @@ kubernetesRouter.post('/clusters/:id/workloads', requireRole('operator', 'admin'
         [req.params.id, b.namespace, b.kind, b.name, JSON.stringify(b.labels), b.podIps ?? null]
       );
   // Workloads decide which pods a TAG rule's selector peers allow: every change is audited (G-11).
-  await audit(req.auth!.username, existing.rows[0] ? 'K8S_WORKLOAD_UPDATE' : 'K8S_WORKLOAD_CREATE', 'k8s_workload', rows[0].id, {
+  await audit(req, existing.rows[0] ? 'K8S_WORKLOAD_UPDATE' : 'K8S_WORKLOAD_CREATE', 'k8s_workload', rows[0].id, {
     clusterId: req.params.id, namespace: b.namespace, kind: b.kind, name: b.name, labels: b.labels,
     ...(existing.rows[0] ? { oldLabels: existing.rows[0].labels ?? {} } : {}),
   });
@@ -496,7 +513,7 @@ kubernetesRouter.post('/workloads/:workloadId/map-tag', requireRole('operator', 
   );
   if (ins.rows[0]) {
     const w = wl.rows[0];
-    await audit(req.auth!.username, 'K8S_WORKLOAD_TAG_MAP', 'k8s_workload', w.id, {
+    await audit(req, 'K8S_WORKLOAD_TAG_MAP', 'k8s_workload', w.id, {
       clusterId: w.cluster_id, namespace: w.namespace, kind: w.kind, name: w.name, tagId: tag.rows[0].id, tagName: tag.rows[0].name,
     });
   }
@@ -512,7 +529,7 @@ kubernetesRouter.delete('/workloads/:workloadId', requireRole('operator', 'admin
   );
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
   const w = rows[0];
-  await audit(req.auth!.username, 'K8S_WORKLOAD_DELETE', 'k8s_workload', w.id, {
+  await audit(req, 'K8S_WORKLOAD_DELETE', 'k8s_workload', w.id, {
     clusterId: w.cluster_id, namespace: w.namespace, kind: w.kind, name: w.name, labels: w.labels ?? {},
   });
   res.json({ ok: true });
@@ -523,7 +540,7 @@ kubernetesRouter.delete('/workloads/:workloadId/tags/:tagId', requireRole('opera
   if (badIds(res, req.params.workloadId, req.params.tagId)) return;
   const { rowCount } = await pool.query(`DELETE FROM k8s_workload_tags WHERE workload_id = $1 AND tag_id = $2`, [req.params.workloadId, req.params.tagId]);
   if (!rowCount) return res.status(404).json({ error: 'not_found' });
-  await audit(req.auth!.username, 'K8S_WORKLOAD_TAG_UNMAP', 'k8s_workload', req.params.workloadId, { tagId: req.params.tagId });
+  await audit(req, 'K8S_WORKLOAD_TAG_UNMAP', 'k8s_workload', req.params.workloadId, { tagId: req.params.tagId });
   res.json({ ok: true });
 });
 
@@ -768,6 +785,35 @@ export function overwriteRefusal(existing: any, overwrite: boolean, req: any, na
   return null;
 }
 
+const POLICY_VERSION_ANNOTATION = 'segmentra.io/policy-version-id';
+
+/**
+ * Replacing the NetworkPolicy that is in force (the APPLIED record of this cluster/namespace/name, or the live managed
+ * object named by `liveVersionId`) with a manifest generated from ANOTHER policy set is admin only, like overwrite and
+ * deny-all: any approved version of any set could otherwise take the place of the approved policy of this namespace.
+ * A newer version of the same set stays an operator action. Judged when applying, by who applies, so who generated
+ * the manifest does not matter. null = go ahead.
+ */
+export async function differentPolicySetRefusal(req: any, clusterId: string, row: any, liveVersionId?: unknown): Promise<{ error: string; message: string } | null> {
+  if (isAdmin(req)) return null;
+  const live = typeof liveVersionId === 'string' && UUID_RE.test(liveVersionId) ? liveVersionId : null;
+  const { rows } = await pool.query(
+    `SELECT ps.name
+       FROM policy_versions pv LEFT JOIN policy_sets ps ON ps.id = pv.policy_set_id
+      WHERE (pv.id IN (SELECT n.policy_version_id FROM k8s_network_policies n
+                        WHERE n.cluster_id = $1 AND n.namespace = $2 AND n.policy_name = $3 AND n.status = 'APPLIED' AND n.id <> $4)
+             OR pv.id = $5::uuid)
+        AND pv.policy_set_id IS DISTINCT FROM (SELECT me.policy_set_id FROM policy_versions me WHERE me.id = $6)
+      LIMIT 1`,
+    [clusterId, row.namespace, row.policy_name, row.id, live, row.policy_version_id]
+  );
+  if (!rows[0]) return null;
+  return {
+    error: 'different_policy_set_requires_admin',
+    message: `NetworkPolicy ${row.namespace}/${row.policy_name} is applied from policy set "${rows[0].name ?? 'unknown'}". This manifest comes from another policy set; only an admin can replace it.`,
+  };
+}
+
 // Deploy policy to cluster
 kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'admin'), async (req, res) => {
   const bodySchema = z.object({
@@ -853,11 +899,15 @@ kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'ad
       warnings.push(`${label}: FORWARD rules (traffic routed through a gateway) have no NetworkPolicy equivalent; skipped`);
       continue;
     }
-    // "Same project only" is resolved per host; a namespace has no project. The rule is left out
-    // rather than widened to every host with the tag (an ALLOW would open the namespace to other projects).
+    // "Same project only" is resolved per host; a namespace has no project. An ALLOW is left out rather than
+    // widened to every host with the tag (it would open the namespace to other projects). A DENY is kept and
+    // applied to the whole tag: leaving it out would let later ALLOW rules through un-narrowed, and a DENY that
+    // is too wide only narrows (or ends in 422 deny_not_expressible), it never opens anything.
     if (rule.source_same_project === true && rule.source_type === 'TAG') {
-      warnings.push(`${label}: its source is limited to the same project, which has no meaning for a cluster namespace; skipped${rule.action === 'DENY' ? ' (this DENY is NOT taken into account)' : ''}`);
-      continue;
+      warnings.push(rule.action === 'ALLOW'
+        ? `${label}: its source is limited to the same project, which has no meaning for a cluster namespace; skipped`
+        : `${label}: its source is limited to the same project, which has no meaning for a cluster namespace; this DENY is applied to every host with the tag`);
+      if (rule.action === 'ALLOW') continue;
     }
 
     if (rule.action !== 'ALLOW') {
@@ -952,7 +1002,7 @@ kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'ad
       // The label marks the policy as Segmentra's: apply/remove refuse to touch same-named policies
       // that are not labelled, so a hand-written policy is never overwritten by accident.
       labels: { [MANAGED_BY_LABEL]: MANAGED_BY_VALUE },
-      annotations: { 'segmentra.io/policy-version-id': b.policyVersionId },
+      annotations: { [POLICY_VERSION_ANNOTATION]: b.policyVersionId },
     },
     spec: {
       podSelector: {},
@@ -974,11 +1024,10 @@ kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'ad
 
   const userRes = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [req.auth!.username]);
   const userId = userRes.rows[0]?.id ?? null;
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ($1, 'K8S_POLICY_DEPLOY', 'k8s_network_policy', $2, $3)`,
-    [userId, rows[0].id, JSON.stringify({ clusterId: req.params.id, namespace: b.namespace, policyName: b.policyName, warnings })]
-  );
+  await auditRequest(req, {
+    actorUserId: userId, action: 'K8S_POLICY_DEPLOY', entityType: 'k8s_network_policy', entityId: rows[0].id,
+    metadata: { clusterId: req.params.id, namespace: b.namespace, policyName: b.policyName, warnings },
+  });
 
   res.status(201).json({ networkPolicy: rows[0], warnings });
 });
@@ -1030,6 +1079,9 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
   if (isDenyAllSpec(manifestOf(first.row)?.spec) && !isAdmin(req)) {
     return res.status(403).json({ error: 'deny_all_requires_admin', message: 'This manifest has no ingress rules: it denies all inbound traffic to every pod in the namespace. Only an admin can apply it.' });
   }
+  // Checked again under the lock, and against the live object once it was read.
+  const earlySetRefusal = await differentPolicySetRefusal(req, req.params.id, first.row);
+  if (earlySetRefusal) return res.status(403).json(earlySetRefusal);
 
   // One apply or remove of this namespace/name at a time (G-08): a remove of an older record that read the live
   // object before this apply replaced it could otherwise delete the freshly applied policy.
@@ -1058,6 +1110,8 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
           : 'The source policy version no longer exists; generate a new manifest from a current version.',
       });
     }
+    const setRefusal = await differentPolicySetRefusal(req, req.params.id, row);
+    if (setRefusal) return res.status(403).json(setRefusal);
     const stored = typeof row.manifest === 'string' ? JSON.parse(row.manifest) : row.manifest;
     // Stamp the record that owns the live object, so a later removal can tell whose policy it is deleting.
     const manifest = { ...stored, metadata: { ...stored.metadata, annotations: { ...(stored.metadata?.annotations ?? {}), [RECORD_ANNOTATION]: row.id } } };
@@ -1075,7 +1129,7 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
           WHERE cluster_id = $1 AND namespace = $2 AND policy_name = $3 AND id <> $4 AND status <> 'REMOVED'`,
         [req.params.id, row.namespace, row.policy_name, row.id]
       );
-      await audit(req.auth!.username, 'K8S_POLICY_APPLY', 'k8s_network_policy', row.id, {
+      await audit(req, 'K8S_POLICY_APPLY', 'k8s_network_policy', row.id, {
         clusterId: req.params.id, namespace: row.namespace, policyName: row.policy_name, hash: row.deployed_hash, replaced: !!existing, overwrite,
         ...(reconciled ? { reconciled: true } : {}),
       });
@@ -1089,10 +1143,17 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
     let conn: K8sConnection | null = null;
     let existing: any = null;
     try {
-      conn = await connect(cluster, req.auth!.username);
+      conn = await connect(cluster, req);
       existing = await getNetworkPolicy(conn, row.namespace, row.policy_name);
       const refusal = overwriteRefusal(existing, overwrite, req, row.namespace, row.policy_name);
       if (refusal) return res.status(refusal.status).json(refusal.body);
+      // The live object says which version it was applied from, also when no record is APPLIED (a FAILED apply
+      // whose answer was lost).
+      const liveVersionId = existing && isManagedBySegmentra(existing) ? existing.metadata?.annotations?.[POLICY_VERSION_ANNOTATION] : null;
+      if (liveVersionId && liveVersionId !== row.policy_version_id) {
+        const liveRefusal = await differentPolicySetRefusal(req, req.params.id, row, liveVersionId);
+        if (liveRefusal) return res.status(403).json(liveRefusal);
+      }
       await applyNetworkPolicy(conn, manifest, { dryRun });
       if (dryRun) return res.json({ ok: true, dryRun: true, replaces: !!existing, message: existing ? 'Valid; would update the existing policy' : 'Valid; would create the policy' });
       return await markApplied(existing, false);
@@ -1115,7 +1176,7 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/apply', requireRole(
       if (!dryRun) {
         await pool.query(`UPDATE k8s_network_policies SET status = 'FAILED', last_error = $2 WHERE id = $1`, [row.id, String(e.message).slice(0, 1000)]);
       }
-      await audit(req.auth!.username, 'K8S_POLICY_APPLY_FAILED', 'k8s_network_policy', row.id, { clusterId: req.params.id, dryRun, error: e.message });
+      await audit(req, 'K8S_POLICY_APPLY_FAILED', 'k8s_network_policy', row.id, { clusterId: req.params.id, dryRun, error: e.message });
       return res.status(httpStatusFor(e)).json({ error: e.code ?? 'k8s_error', message: e.message });
     }
   } finally {
@@ -1136,7 +1197,7 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/check', requireRole(
   if (nsRefusal) return res.status(403).json(nsRefusal);
   const manifest = manifestOf(row);
   try {
-    const conn = await connect(cluster, req.auth!.username);
+    const conn = await connect(cluster, req);
     const live = await getNetworkPolicy(conn, row.namespace, row.policy_name);
     // Compared after the API server's defaulting (omitted empty lists, protocol TCP), so a policy that
     // round-trips unchanged is IN_SYNC.
@@ -1188,7 +1249,7 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/remove', requireRole
     if (row.status !== 'APPLIED' && row.status !== 'FAILED') {
       return res.status(409).json({ error: 'not_applied', message: `This manifest is ${row.status}, not applied; there is nothing of it to remove from the cluster` });
     }
-    const conn = await connect(cluster, req.auth!.username);
+    const conn = await connect(cluster, req);
     const live = await getNetworkPolicy(conn, row.namespace, row.policy_name);
     if (live && isManagedBySegmentra(live) && isDenyAllSpec(live.spec) && !isAdmin(req)) return res.status(403).json(denyAllRefusal);
     if (live && !isManagedBySegmentra(live)) {
@@ -1226,13 +1287,13 @@ kubernetesRouter.post('/clusters/:id/network-policies/:npId/remove', requireRole
       `UPDATE k8s_network_policies SET status = 'REMOVED', last_error = NULL, live_state = 'MISSING', live_checked_at = now() WHERE id = $1`,
       [row.id]
     );
-    await audit(req.auth!.username, 'K8S_POLICY_REMOVE', 'k8s_network_policy', row.id, {
+    await audit(req, 'K8S_POLICY_REMOVE', 'k8s_network_policy', row.id, {
       clusterId: req.params.id, namespace: row.namespace, policyName: row.policy_name, alreadyAbsent: !live,
       ...(found.row.status === 'FAILED' ? { removedAfterFailedApply: true } : {}),
     });
     res.json({ ok: true, alreadyAbsent: !live });
   } catch (e: any) {
-    await audit(req.auth!.username, 'K8S_POLICY_REMOVE_FAILED', 'k8s_network_policy', row.id, { clusterId: req.params.id, error: e.message });
+    await audit(req, 'K8S_POLICY_REMOVE_FAILED', 'k8s_network_policy', row.id, { clusterId: req.params.id, error: e.message });
     res.status(httpStatusFor(e)).json({ error: e.code ?? 'k8s_error', message: e.message });
   } finally {
     await release();

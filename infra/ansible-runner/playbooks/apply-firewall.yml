@@ -11,6 +11,16 @@
 #      seg_apply_failed_msg and reported by play 3. (Only hosts that become unreachable during the apply
 #      itself fail here; a batch of only such hosts stops the rollout.)
 #   3. report (all hosts): fail every host with a recorded failure.
+# The API does not judge a host by the PLAY RECAP alone (parseAnsibleRecap in packages/executor/src/run-ansible.ts):
+# a playbook that ends early leaves the hosts of later batches with "failed=0 unreachable=0" although nothing ran on
+# them, and a host that becomes unreachable has no rescue. Debug tasks print one line per host as it passes:
+#   SEGMENTRA_HOST_ARMED    the revert is armed and the next task changes the firewall
+#   SEGMENTRA_HOST_APPLIED  the apply play finished for the host without a recorded failure
+#   SEGMENTRA_HOST_OUTCOME  after a recorded failure: unchanged | restored | unknown (seg_apply_outcome)
+# and once per run SEGMENTRA_RUN_MARKERS, which tells the API that this playbook prints them at all (a runner image
+# from before them does not, and its "ok" hosts must not be read as "never reached").
+# Each carries token=<SEGMENTRA_RUN_TOKEN>, a random value of this run that only the controller knows (debug never
+# runs on a host), so nothing a host prints can pass for a marker.
 - name: Segmentra apply firewall rules (prepare)
   hosts: all
   gather_facts: false
@@ -30,6 +40,7 @@
     seg_revert_delay: "{{ [30, (segmentra_rollback_timeout | default(120, true)) | int] | max }}"
     seg_revert_unit: "segmentra-revert-{{ segmentra_ts | default('') | regex_replace('[^0-9A-Za-z]', '') }}"
     seg_revert_marker: "{{ segmentra_backup_dir }}/revert-fired.{{ segmentra_ts | default('') }}"
+    seg_run_token: "{{ lookup('env', 'SEGMENTRA_RUN_TOKEN') | default('', true) | regex_replace('[^0-9A-Za-z]', '') }}"
 
   # Segmentra only ever touches its own state:
   #   nftables: table inet segmentra (replaced atomically by nft -f)
@@ -43,6 +54,11 @@
   # (xtables-compat expressions), and replaying it would clobber their tables anyway.
 
   tasks:
+    - name: Segmentra run marker (this playbook prints per-host markers)
+      run_once: true
+      debug:
+        msg: "SEGMENTRA_RUN_MARKERS token={{ seg_run_token }}"
+
     - name: Prepare the deployment through the native firewall manager
       include_tasks: apply-manager-prepare.yml
       when: (segmentra_backend | default('')) in ['firewalld', 'ufw']
@@ -294,6 +310,7 @@
       when: (seg_revert_sched.rc | default(1)) != 0 or not ((seg_revert_sched.stdout_lines | default([]) | last | default('')) is match('^(systemd:[A-Za-z0-9-]+|pid:[0-9]+)$'))
       set_fact:
         seg_apply_failed_msg: "Could not schedule the unattended revert (lockout protection); deployment aborted, no changes made: {{ seg_revert_sched.stderr | default(seg_revert_sched.msg | default('')) }}"
+        seg_apply_outcome: unchanged
 
     - name: Stop here when the unattended revert could not be scheduled
       when: seg_apply_failed_msg is defined
@@ -302,7 +319,8 @@
     # Same text as revertCancelScript() in packages/executor/src/run-ssh.ts. Idempotent: a retry after a cancel whose
     # result was lost reports 0 again (<marker>.cancelled is written before the timer / watchdog is stopped).
     # Exit 0 = cancelled before it fired; 9 = it fired or is firing (its own marker, or the .service is active; never
-    # stopped half-way); 10 = the watchdog is gone without firing and was not cancelled by us (lost); else = failed.
+    # stopped half-way); 10 = the timer / watchdog is gone without firing and was not cancelled by us (lost, for example
+    # in a reboot: transient units do not survive one); else = failed.
     # Stopping the .timer does not stop a .service it already started, so that is checked too.
     # Status: pending | running | done (fired, restore succeeded) | failed (fired, restore failed: non-zero
     # <marker>.rc, or the transient .service failed / Result != success) | gone (neither scheduled nor fired).
@@ -331,6 +349,11 @@
               systemctl reset-failed {{ tmr }} {{ svc }} >/dev/null 2>&1
               rm -f {{ (seg_revert_marker ~ '.sh') | quote }}; exit 0
             fi
+          fi
+          if ! systemctl is-active --quiet {{ tmr }} 2>/dev/null; then
+            case "$(systemctl is-active {{ svc }} 2>/dev/null)" in active|activating|deactivating|reloading|refreshing) exit 9 ;; esac
+            if [ -e {{ m }} ]; then exit 9; fi
+            exit 10
           fi
           touch {{ mc }} || exit 1
           if ! systemctl stop {{ tmr }}; then if [ -e {{ m }} ]; then exit 9; fi; exit 1; fi
@@ -371,6 +394,11 @@
           elif [ -e {{ m }} ]; then seg_rrc=$(cat {{ mrc }} 2>/dev/null); if [ "${seg_rrc:-0}" = 0 ]; then echo done; else echo failed; fi
           else echo gone; fi
           {% endif %}
+
+    # From here on a host that drops out of the play may carry the new rules (see the comment at the top).
+    - name: Segmentra host marker (revert armed, the firewall is changed next)
+      debug:
+        msg: "SEGMENTRA_HOST_ARMED token={{ seg_run_token }}"
 
     - name: Apply firewall rules with lockout protection and rollback on failure
       block:
@@ -610,6 +638,14 @@
               else 'FAILED (it fired, but restoring the backup of this run did not succeed); host state unknown - check the host manually before deploying again' if revert_state == 'failed'
               else 'is no longer scheduled and did not fire - check the host manually' if revert_state == 'gone'
               else 'did not settle (state: ' ~ revert_state ~ ') - check the host before deploying again' }}{% endif %}
+            # restored: the previous state is known to be back (immediate rollback succeeded, or the revert fired and
+            # finished). Everything else: the new rules may still be on the host.
+            seg_apply_outcome: "{{ 'restored' if (rollback_ok if seg_revert_cancelled else revert_state == 'done') else 'unknown' }}"
+
+    - name: Segmentra host marker (applied)
+      when: seg_apply_failed_msg is not defined
+      debug:
+        msg: "SEGMENTRA_HOST_APPLIED token={{ seg_run_token }}"
 
 - name: Segmentra apply firewall rules (report)
   hosts: all
@@ -617,6 +653,11 @@
   any_errors_fatal: false
   vars: *segmentra_vars
   tasks:
+    - name: Segmentra host marker (outcome of a recorded failure)
+      when: seg_apply_failed_msg is defined
+      debug:
+        msg: "SEGMENTRA_HOST_OUTCOME token={{ seg_run_token }} {{ seg_apply_outcome | default('unknown') }}"
+
     - name: Fail after rollback
       when: seg_apply_failed_msg is defined
       fail:

@@ -186,6 +186,7 @@ Routers are mounted in `apps/api/src/index.ts` (inventory and policy sub-routers
 - `GET /admin/ldap-settings` / `PUT /admin/ldap-settings` — the bind password is never returned; an empty password on save keeps the stored one
 - `GET /admin/ad-group-role-map` / `POST /admin/ad-group-role-map` / `DELETE /admin/ad-group-role-map/:id`
 - `GET /admin/executor-setting` / `PUT /admin/executor-setting` — deployment executor (`ansible` or `ssh`)
+- `GET /admin/approval-setting` / `PUT /admin/approval-setting` — body `{ allowSelfApproval: boolean }`; whether the author of a policy version or the creator of a deployment may approve it (`system_settings.allow_self_approval`, off by default; audit `APPROVAL_SETTING_UPDATE`). Every role can read it at `GET /policy-versions/approval-setting`
 - `GET /admin/management-vlan-setting` / `PUT /admin/management-vlan-setting` — refuses a VLAN without a subnet (`400 vlan_without_subnet`) or with a /0 subnet (`400 management_vlan_too_broad`)
 - `GET /admin/users`, `GET /admin/users/:id`, `POST /admin/users`, `PUT /admin/users/:id`, `DELETE /admin/users/:id`
 - `POST /admin/users/:id/reset-password` — local users only (`409 ldap_user_password` for LDAP users); revokes the user's sessions
@@ -317,7 +318,7 @@ The UI calls these Rule Set Templates.
 - `GET /deployments/:deploymentId/artifacts` — bundles (`bundle_name`, `bundle_hash` over the manifest and every rule file; no server paths)
 - `GET /executions/:executionId/logs` — stdout/stderr of an execution
 - `POST /deployments/:deploymentId/start` — claims a `QUEUED`/`SCHEDULED` deployment, returns `202` and runs the executor in the background (`409 deployment_requires_approval` with `approvalReason` while an approval is pending)
-- `POST /deployments/:deploymentId/approve` — `approver`, `admin`. Approves a deployment with `requires_approval`; the creator cannot approve their own deployment (`403`)
+- `POST /deployments/:deploymentId/approve` — `approver`, `admin`. Approves a deployment with `requires_approval`; the creator cannot approve their own deployment (`403 cannot_approve_own_deployment`) unless `allow_self_approval` is on (the audit event then carries `selfApproved: true`)
 - `POST /deployments/:deploymentId/pause` — `RUNNING` → `PAUSED`. The host being deployed finishes; the executor stops before the next host, and not-yet-started hosts stay `PENDING`
 - `POST /deployments/:deploymentId/resume` — continues a `PAUSED` deployment with the remaining hosts
 - `POST /deployments/:deploymentId/stop` (alias `/cancel`) — `SCHEDULED`/`QUEUED`/`RUNNING`/`PAUSED` → `CANCELLED`; only `PENDING`/`PAUSED` hosts are marked `SKIPPED`, hosts already running (SSH or Ansible) finish and record their real outcome. Returns `hostsSkipped` and `hostsStillRunning`
@@ -813,7 +814,7 @@ CHECK constraints: `auth_method` `KEY` needs `private_key_secret_id`, `PASSWORD`
 - `created_at` (timestamptz)
 
 #### `system_settings`
-- `key` (text, PK) — e.g., `deployment_executor`, `management_vlan_id`
+- `key` (text, PK) — e.g., `deployment_executor`, `management_vlan_id`, `allow_self_approval` (`'true'`: the author of a policy version or the creator of a deployment may approve it, with the approver or admin role; absent or `'false'`: a second person must. `services/approval-setting.ts` `selfApprovalAllowed`, `GET/PUT /api/admin/approval-setting`, read-only for every role at `GET /api/policy-versions/approval-setting`; such approvals carry `selfApproved: true` in their audit event)
 - `value` (text)
 - `description` (text, nullable)
 - `updated_at` (timestamptz)
@@ -1245,6 +1246,8 @@ A policy set can build on one base set (`policy_sets.base_policy_set_id`; one le
 - **Compile input:** `layeredRuleRows(db, versionId, baseVersionId)` in `services/policy-layers.ts` returns the base version's rules first (order indexes -N..-1, marked `layer: 'base'`; the base version's interface scope is written onto rules that used the policy's scope), then the version's own. Because the first matching rule wins, a base DENY cannot be overridden.
 - **Which base version:** the base set's newest `APPROVED`/`DEPLOYED` version, fixed on the deployment at create (`deployments.base_policy_version_id`; `409 base_policy_not_approved` when there is none) and checked again at run start. Render, safety check, policy tests and the out-of-date check use the current one, so a newer approved base version lists the dependent hosts as out of date.
 - **Approvals:** the base set id is part of `versionContentHash` only when there is one. Changing a set's base therefore invalidates its approvals (`409 version_changed_since_approval`), while hashes of sets without a base are unchanged.
+- **Review:** `GET /policy-versions/pending-approval` and `GET /policy-versions/:id` return `base_policy_set_id`, `base_policy_set_name`, `base_version_id`, `base_version_number`, `base_rule_count` and `policy_set_is_addon`; the Approvals dialog and the version page show them (`components/ReviewRules.tsx`). `PUT /policy-sets/:id` records the user who changes the base, the add-on switch or the scope as an editor of the set's DRAFT / REJECTED / PENDING_APPROVAL versions (`recordPolicySetChangeEditor`). Approve accepts `expectedReviewToken` (`versionReviewToken`: content hash plus scope; never stored) and answers `409 version_changed` on a mismatch.
+- **High-risk:** deployment create judges the deployed version, its base version and its add-on versions (`isDeploymentHighRisk`); `is_high_risk` is only ever written for the deployed version.
 - **Expiry:** a REVERT copies the previous deployment's base version, and "same version" also compares it.
 - **Not layer-aware:** policy-as-code documents, the configuration backup, Kubernetes generation, IoT coverage, the excessive-rules audit and recommendation de-duplication.
 
@@ -1256,6 +1259,7 @@ A policy set marked `policy_sets.is_addon` (migration 069; `isAddon` on policy s
 - **Which versions:** `deployments.addon_policy_version_ids` (sorted uuid array) is fixed at create: the newest approved version of every add-on set with a target host in its scope (`addonVersionIdsForDeployment`). The run start checks them again (`addonVersionProblem`: still approved, unchanged, still an add-on). Which of them apply to a host is its scope membership when the ruleset is compiled. Preview, safety check, policy tests and the out-of-date check use the current versions (`'current'`); Active Rules and a preview with `?deploymentId=` use what the deployment recorded.
 - **Approvals:** the switch is part of `versionContentHash` only when set. A host that joined an add-on's scope after the add-on version's approval, or whose add-on scope changed after it, is returned by `hostsOutsideScope` with reason `addon_joined_after_approval` / `addon_scope_changed_after_approval` and goes through the existing deployment approval, including coverage (`approved_out_of_scope_host_ids`) and withdrawal at start.
 - **Staleness:** a newer approved add-on version, or a host entering or leaving an add-on's scope, changes the recompiled hash, so the host is listed as out of date. Nothing deploys by itself (the project template auto-update, where enabled, treats it like any other `outdated` host).
+- **Order numbers:** add-on rows are numbered from `ADDON_ORDER_BASE`, or from one after the highest order index of the rows they are added to when that is higher (`addonRowsForHost(ctx, hostId, ownRows)`), so they always sort after the policy's own rules. **Renaming** an add-on set that has an approved version is admin-only (`403 addon_rename_requires_admin`): the name decides the order between add-ons and is not in the approval hash.
 - **Expiry:** a REVERT copies the previous deployment's add-on versions, and "same version" also compares them.
 - **Limits:** no base and not a base (`assertAddonAllowed`, `assertBaseAllowed`), not a project-template set or baseline, not a set that was already deployed by itself (`409 addon_policy_has_deployments`). Nothing is added to an add-on version itself (preview or test of it). Not add-on-aware: policy-as-code, backup, Kubernetes generation, IoT coverage, excessive-rules audit, recommendation de-duplication.
 - **Tests:** `tests/policy-addons.test.mjs`.
@@ -1372,7 +1376,7 @@ When a policy version is submitted for approval, the system automatically evalua
 #### Implementation
 
 - **Service**: `apps/api/src/services/high-risk.ts`
-- **Function**: `isPolicyVersionHighRisk(params: { policyVersionId: string, targetCount?: number }): Promise<boolean>`
+- **Function**: `isPolicyVersionHighRisk(params: { policyVersionId: string, targetCount?: number }): Promise<boolean>`; `isDeploymentHighRisk` runs it for a deployment's own, base and add-on versions; `splitWidePortRules` catches a wide port range split over several rules from one very broad source
 - **Integration Points**:
   - Policy version submission (`POST /policy-versions/:id/submit-approval`)
   - Policy version approval (`POST /policy-versions/:id/approve`, audit metadata only)
@@ -1403,7 +1407,7 @@ The `policy_versions` table includes:
 #### API Behavior
 
 - **Submission**: Automatically sets `is_high_risk` flag
-- **Approval**: Self-approval is blocked for all versions; the flag is only recorded
+- **Approval**: Self-approval is blocked for all versions unless the `allow_self_approval` setting is on; the flag is only recorded
 - **Deployment**: Re-evaluates the flag with the actual scope; high-risk deployments require a second approval before they start
 
 ### Policy Impact Analysis
@@ -1893,10 +1897,10 @@ The API (`requireRole` calls) is authoritative; the UI hides what a role cannot 
 | **Run** discovery profiles | - | Yes | - | Yes |
 | **Create/edit** policy sets, versions, rules, templates, topology views | - | Yes | - | Yes |
 | **Submit** policy versions for approval | - | Yes | - | Yes |
-| **Approve/reject** policy versions (not your own) | - | - | Yes | Yes |
+| **Approve/reject** policy versions (not your own, unless self-approval is turned on) | - | - | Yes | Yes |
 | **Render** per-host ruleset preview | - | Yes | Yes | Yes |
 | **Create/start/pause/resume/stop/retry** deployments | - | Yes | - | Yes |
-| **Approve** deployments that need approval (high risk, or targets outside the policy set scope; not your own) | - | - | Yes | Yes |
+| **Approve** deployments that need approval (high risk, or targets outside the policy set scope; not your own, unless self-approval is turned on) | - | - | Yes | Yes |
 | **Check** compliance (drift) and host readiness | - | Yes | - | Yes |
 | **Run** Firewall Learning and communication simulation | - | Yes | - | Yes |
 | **Run** policy tests (Policy Impact Analysis) | - | Yes | Yes | Yes |
@@ -1918,7 +1922,7 @@ The API (`requireRole` calls) is authoritative; the UI hides what a role cannot 
 - **API Level**: Routes use `requireAuth` (JWT validation) and `requireRole(...)` (on the route or the whole router). Unauthorized requests return 401 (no or invalid token) or 403 (insufficient role). Exceptions: `/health`, `/auth/login`, `/auth/logout` and `/admin/bootstrap` need no token; `/dashboard/stats` and `/auth/me` need only a valid token.
 - **UI Level**: The sidebar navigation hides links the user cannot access. Route-level `RequireRole` components block direct URL access and show an "Access Denied" message.
 - **Authentication**: JWT tokens (HS256; 12 h for local users, `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` for directory users, default 60 minutes) are stored in browser localStorage (`segmentra_token`) and sent as `Authorization: Bearer <token>`. They contain `sub` (username) and `roles`, but `requireAuth` re-reads the user's roles and `is_active` from the database on every request: role changes apply immediately and a deactivated user is rejected while deactivated. Tokens carry the user's `token_version`; logout, a password change and an admin password reset bump it, which revokes all of the user's existing tokens (change-password returns a fresh token for the current session). Directory group membership and account state are only checked at login, so a user removed in the directory keeps access until the token expires: deactivate leavers in Segmentra too.
-- **Separation of Duties**: Nobody (admins included) can approve a policy version they created, edited or submitted, or a deployment they created that needs approval. Admins are outside this control in practice: an admin can create a second account with the approver role, or reset another approver's password, and approve with it (both leave `USER_CREATE` / `USER_PASSWORD_RESET` audit events). Operators can start Firewall Learning (log-only rules for up to 1440 minutes) and remove a previous backend's rules without approval.
+- **Separation of Duties**: Nobody (admins included) can approve a policy version they created, edited or submitted, or a deployment they created that needs approval. An admin can lift this for small teams with the `allow_self_approval` setting (Admin → Approvals, off by default; the approver or admin role is still needed and each self-approval is marked `selfApproved` in the audit log). Admins are outside this control in practice: an admin can create a second account with the approver role, or reset another approver's password, and approve with it (both leave `USER_CREATE` / `USER_PASSWORD_RESET` audit events). Operators can start Firewall Learning (log-only rules for up to 1440 minutes) and remove a previous backend's rules without approval.
 
 #### Local Users vs LDAP Users
 
@@ -2333,7 +2337,7 @@ Rules other tools add outside Segmentra's table/chains do not cause drift, with 
 **Symptom**: Policy version stuck in `PENDING_APPROVAL` or approval fails
 
 **Causes**:
-- The approver created, edited or submitted the version (separation of duties, `403 cannot_approve_own_changes`)
+- The approver created, edited or submitted the version (separation of duties, `403 cannot_approve_own_changes`; not refused when `allow_self_approval` is on)
 - User doesn't have approver/admin role
 - `409 version_changed`: the version was resubmitted after the approver loaded it; reload and review again
 
@@ -2486,7 +2490,7 @@ Started in `apps/api/src/index.ts` (all in-process `setInterval` timers), only i
 | Policy expiry | 1 min | Processes expired deployments (NOTIFY_ONLY / REMOVE / REVERT) and sends 24 h warnings (`services/deployment-expiry.ts`) |
 | Inventory discovery | 1 min | Starts runs of due discovery profiles (claimed with `SKIP LOCKED`); at startup, runs left `RUNNING` by a previous process are marked `FAILED` (`services/discovery.ts`) |
 | Policy test sessions | 1 min (and at start) | Restores hosts and collects logs of expired policy test sessions; failed restores are retried with backoff; tests interrupted while `DEPLOYING` are restored |
-| Operational log retention | daily (and at start) | Deletes `notification_log`, `integration_events` and `security_audit_results` rows older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (`pruneOperationalLogs` in `services/notifications.ts`) |
+| Operational log retention | daily (and at start) | Deletes `notification_log`, `integration_events`, `security_audit_results` and finished `discovery_runs` rows older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (the newest 20 runs of every discovery profile are kept) (`pruneOperationalLogs` in `services/notifications.ts`) |
 | Out-of-date policies | `SEGMENTRA_POLICY_STALENESS_INTERVAL_MINUTES` (default 10 min, `0` = off) | Recompiles the version each host runs with today's inventory and records hosts whose rules would change (`services/policy-staleness.ts`); never deploys |
 | Scheduled drift detection | `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` (off by default) | Read-only drift check of every host with a deployed policy (`services/drift-monitor.ts`) |
 

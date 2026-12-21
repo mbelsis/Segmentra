@@ -203,15 +203,38 @@ function startPostgres(name) {
     '-e', 'POSTGRES_DB=segmentra', '-p', '127.0.0.1::5432', 'postgres:16'
   ]);
   assert.equal(r.status, 0, r.stderr);
-  const port = run('docker', ['port', name, '5432/tcp']).stdout.trim().split('\n')[0].split(':').pop();
+  // `docker port` can answer empty (or fail) before the forward is published. An empty port in the
+  // URL would make pg fall back to 5432, a developer's own PostgreSQL, so wait for a real number.
+  let port = null;
+  let portAnswer = '';
+  let lastError = '';
   for (let i = 0; i < 60; i++) {
-    // pg_isready inside the container answers before the init scripts finish; probe twice
-    const ok = run('docker', ['exec', name, 'psql', '-U', 'segmentra', '-h', '127.0.0.1', '-tAc', 'SELECT 1']);
-    if (ok.status === 0 && ok.stdout.trim() === '1') return `postgres://segmentra:segmentra@127.0.0.1:${port}/segmentra`;
+    if (!port) {
+      const p = run('docker', ['port', name, '5432/tcp']);
+      portAnswer = `${p.stdout || ''}${p.stderr || ''}`.trim();
+      port = /:(\d+)$/.exec((p.stdout || '').trim().split('\n')[0].trim())?.[1] ?? null;
+    }
+    if (port) {
+      const url = `postgres://segmentra:segmentra@127.0.0.1:${port}/segmentra`;
+      // pg_isready inside the container answers before the init scripts finish; probe twice
+      const ok = run('docker', ['exec', name, 'psql', '-U', 'segmentra', '-h', '127.0.0.1', '-tAc', 'SELECT 1']);
+      if (ok.status === 0 && ok.stdout.trim() === '1') {
+        // ready must mean reachable from the test: one query through the published host port
+        const viaHost = run(process.execPath, ['-e', HOST_PORT_PROBE], { env: { ...process.env, PROBE_URL: url }, timeout: 20_000 });
+        if (viaHost.status === 0) return url;
+        lastError = (viaHost.stderr || '').trim().split('\n').pop() || `probe exit ${viaHost.status}`;
+      }
+    }
     spawnSync('sleep', ['1']);
   }
-  throw new Error('PostgreSQL did not become ready');
+  if (!port) throw new Error(`docker port gave no host port: ${portAnswer || '(empty answer)'}`);
+  throw new Error(`PostgreSQL did not become ready on host port ${port}${lastError ? `: ${lastError}` : ''}`);
 }
+const HOST_PORT_PROBE = `
+const { Client } = require('pg');
+const c = new Client({ connectionString: process.env.PROBE_URL, connectionTimeoutMillis: 5000 });
+c.connect().then(() => c.query('SELECT 1')).then(() => c.end()).then(() => process.exit(0), (e) => { console.error(e.message); process.exit(1); });
+`;
 const psql = (name, sql) => run('docker', ['exec', '-i', name, 'psql', '-U', 'segmentra', '-tA', '-v', 'ON_ERROR_STOP=1'], { input: sql });
 
 test('seed + demo loader against a throw-away PostgreSQL', { skip: noDocker, timeout: 240_000 }, () => {

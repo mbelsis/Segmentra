@@ -11,6 +11,46 @@ const SENSITIVE_PORT_NAMES: Record<number, string> = {
   8080: 'HTTP-Alt', 8443: 'HTTPS-Alt',
 };
 
+/**
+ * The policy versions the scan reads:
+ *  - every version that is part of a host's current ruleset, whatever its status (archiving a version does not remove
+ *    its rules from the hosts): the latest successful deployment per host that an expiry REMOVE did not strip, with
+ *    its base and add-on versions;
+ *  - the newest APPROVED / DEPLOYED version of every policy set (it can be deployed as it is).
+ * Older approved versions that are on no host are left out, so one rule is not reported once per historic version.
+ */
+export const SCANNED_VERSIONS_CTE = `
+  WITH current_deployments AS (
+    SELECT last.policy_version_id, last.base_policy_version_id, last.addon_policy_version_ids
+      FROM hosts h
+      JOIN LATERAL (
+        SELECT d.policy_version_id, d.base_policy_version_id, d.addon_policy_version_ids, dh.expiry_status
+          FROM deployment_hosts dh
+          JOIN deployments d ON d.id = dh.deployment_id
+         WHERE dh.host_id = h.id AND dh.status = 'SUCCEEDED'
+         ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC
+         LIMIT 1
+      ) last ON true
+     WHERE last.expiry_status IS DISTINCT FROM 'REMOVED'
+  ), scanned_versions AS (
+    SELECT policy_version_id AS id FROM current_deployments
+    UNION
+    SELECT base_policy_version_id FROM current_deployments WHERE base_policy_version_id IS NOT NULL
+    UNION
+    SELECT a.id FROM current_deployments cd CROSS JOIN LATERAL unnest(cd.addon_policy_version_ids) AS a(id)
+    UNION
+    (SELECT DISTINCT ON (pv.policy_set_id) pv.id
+       FROM policy_versions pv
+      WHERE pv.status IN ('DEPLOYED', 'APPROVED')
+      ORDER BY pv.policy_set_id, pv.version_number DESC)
+  )`;
+
+/** Protocols without ports: a rule without a port spec does not mean "all ports" for them. */
+export function isPortlessProtocol(protocol: unknown): boolean {
+  const p = String(protocol ?? '').toLowerCase();
+  return p === 'icmp' || p === 'icmpv6';
+}
+
 export interface AuditFinding {
   severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
   category: string;
@@ -33,14 +73,15 @@ export async function runExcessiveRulesAudit(): Promise<{
   // 1./2. Inbound ALLOW rules with a CIDR source, classified in code (any, *, 0.0.0.0/0, ::/0, lists
   // containing them and very short prefixes are "any source"; other short prefixes are "very broad").
   const { rows: cidrAllowRules } = await pool.query(
-    `SELECT pr.*, pv.version_number, pv.status, ps.name as policy_set_name, ps.id as policy_set_id
+    `${SCANNED_VERSIONS_CTE}
+     SELECT pr.*, pv.version_number, pv.status, ps.name as policy_set_name, ps.id as policy_set_id
      FROM policy_rules pr
      JOIN policy_versions pv ON pv.id = pr.policy_version_id
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
      WHERE pr.source_type = 'CIDR'
        AND pr.action = 'ALLOW'
        AND pr.direction IN ('IN', 'BOTH')
-       AND pv.status IN ('DEPLOYED', 'APPROVED')
+       AND pv.id IN (SELECT id FROM scanned_versions)
      ORDER BY ps.name, pv.version_number, pr.order_index`
   );
 
@@ -62,7 +103,8 @@ export async function runExcessiveRulesAudit(): Promise<{
           ruleId: rule.id,
           details: { ports: sensitiveMatches, protocol, direction: rule.direction, source: rule.source_value },
         });
-      } else if (allPorts) {
+      } else if (allPorts && !isPortlessProtocol(protocol)) {
+        // ICMP has no ports: "allow ping from anywhere" is not "all ports open".
         findings.push({
           severity: 'critical',
           category: 'Wide Open All Ports',
@@ -99,14 +141,15 @@ export async function runExcessiveRulesAudit(): Promise<{
 
   // 3. Find protocol:any + no port restriction rules
   const { rows: anyAnyRules } = await pool.query(
-    `SELECT pr.*, pv.version_number, ps.name as policy_set_name
+    `${SCANNED_VERSIONS_CTE}
+     SELECT pr.*, pv.version_number, ps.name as policy_set_name
      FROM policy_rules pr
      JOIN policy_versions pv ON pv.id = pr.policy_version_id
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
      WHERE pr.protocol = 'any'
        AND pr.action = 'ALLOW'
        AND (pr.ports IS NULL OR pr.ports = '' OR pr.ports = '*')
-       AND pv.status IN ('DEPLOYED', 'APPROVED')`
+       AND pv.id IN (SELECT id FROM scanned_versions)`
   );
 
   for (const rule of anyAnyRules) {
@@ -125,13 +168,14 @@ export async function runExcessiveRulesAudit(): Promise<{
 
   // 4. Find ALL_INTERFACES scope with wide-open sources
   const { rows: allIfaceRules } = await pool.query(
-    `SELECT pv.id as version_id, pv.version_number, pv.interface_scope_type, ps.name as policy_set_name,
+    `${SCANNED_VERSIONS_CTE}
+     SELECT pv.id as version_id, pv.version_number, pv.interface_scope_type, ps.name as policy_set_name,
        COALESCE(array_agg(pr.source_value) FILTER (WHERE pr.id IS NOT NULL), '{}') AS cidr_sources
      FROM policy_versions pv
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
      LEFT JOIN policy_rules pr ON pr.policy_version_id = pv.id AND pr.source_type = 'CIDR' AND pr.action = 'ALLOW'
      WHERE pv.interface_scope_type = 'ALL_INTERFACES'
-       AND pv.status IN ('DEPLOYED', 'APPROVED')
+       AND pv.id IN (SELECT id FROM scanned_versions)
      GROUP BY pv.id, pv.version_number, pv.interface_scope_type, ps.name`
   );
 
@@ -153,12 +197,13 @@ export async function runExcessiveRulesAudit(): Promise<{
 
   // 5. Find duplicate rules across policy sets
   const { rows: duplicates } = await pool.query(
-    `SELECT pr.direction, pr.action, pr.protocol, pr.ports, pr.source_type, pr.source_value,
+    `${SCANNED_VERSIONS_CTE}
+     SELECT pr.direction, pr.action, pr.protocol, pr.ports, pr.source_type, pr.source_value,
        array_agg(DISTINCT ps.name) as policy_sets, COUNT(DISTINCT ps.id)::int as policy_count
      FROM policy_rules pr
      JOIN policy_versions pv ON pv.id = pr.policy_version_id
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
-     WHERE pv.status IN ('DEPLOYED', 'APPROVED')
+     WHERE pv.id IN (SELECT id FROM scanned_versions)
      GROUP BY pr.direction, pr.action, pr.protocol, pr.ports, pr.source_type, pr.source_value
      HAVING COUNT(DISTINCT ps.id) > 1`
   );
@@ -173,16 +218,23 @@ export async function runExcessiveRulesAudit(): Promise<{
     });
   }
 
-  // 6. Find hosts with no deployed policy (unmanaged)
+  // 6. Find hosts with no deployed policy (unmanaged): never deployed, or the latest successful deployment was
+  //    removed again by its expiry action (REMOVE).
   const { rows: unmanagedHosts } = await pool.query(
     `SELECT h.id, h.hostname, h.mgmt_ip
      FROM hosts h
-     WHERE h.enabled = true
-       AND NOT EXISTS (
-         SELECT 1 FROM deployment_hosts dh
+     LEFT JOIN LATERAL (
+       SELECT dh.expiry_status
+         FROM deployment_hosts dh
          JOIN deployments d ON d.id = dh.deployment_id
-         WHERE dh.host_id = h.id AND dh.status = 'SUCCEEDED'
-       )
+        WHERE dh.host_id = h.id AND dh.status = 'SUCCEEDED'
+        ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC
+        LIMIT 1
+     ) last ON true
+     WHERE h.enabled = true
+       AND (last.expiry_status IS NULL AND NOT EXISTS (
+              SELECT 1 FROM deployment_hosts dh WHERE dh.host_id = h.id AND dh.status = 'SUCCEEDED')
+            OR last.expiry_status = 'REMOVED')
      ORDER BY h.hostname`
   );
 
@@ -191,7 +243,7 @@ export async function runExcessiveRulesAudit(): Promise<{
       severity: 'medium',
       category: 'Unmanaged Hosts',
       title: `${unmanagedHosts.length} host(s) have no deployed firewall policy`,
-      description: `These hosts are in the inventory but have never had a policy successfully deployed. They may be running with default-open firewall rules.`,
+      description: `These hosts are in the inventory but have no deployed policy: none was ever deployed successfully, or the last one was removed when it expired. They may be running with default-open firewall rules.`,
       hostCount: unmanagedHosts.length,
       details: { hosts: unmanagedHosts.slice(0, 20).map((h: any) => ({ hostname: h.hostname, ip: h.mgmt_ip })) },
     });

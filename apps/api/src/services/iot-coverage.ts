@@ -1,6 +1,6 @@
 import { pool } from '../db/pool.js';
 import { cidrContains } from './ip-utils.js';
-import { PROTOCOLS, servicesForRule } from './iot-protocols.js';
+import { PROTOCOLS, parsePortRanges, servicesForRule } from './iot-protocols.js';
 
 /**
  * IoT/OT protection coverage: for every enabled asset, is something actually protecting it, and what is allowed to reach it?
@@ -19,7 +19,26 @@ export const COVERAGE_STATES: CoverageState[] = ['NO_GATEWAY', 'NO_IP', 'GATEWAY
 export type AllowedRule = {
   gateway: string; policySet: string; version: number; order: number; action: string; protocol: string; ports: string | null;
   services: string[]; cleartext: boolean; from: string;
+  /** The rule has no ports or a very wide range: it covers every service, the cleartext ones included. */
+  allPorts: boolean;
 };
+
+/** Label for a rule that names no single service because it covers all of them. */
+export const ALL_SERVICES_LABEL = 'all services';
+/** Above this many ports servicesForRule names nothing (too many to list); such a rule counts as "all services". */
+const WIDE_RULE_PORTS = 2000;
+
+/**
+ * True when a tcp/udp/any rule has no ports (all ports) or a very wide range. servicesForRule returns no service for
+ * these on purpose, which must not read as "no cleartext service allowed".
+ */
+export function ruleCoversAllServices(protocol: string, ports: string | null | undefined): boolean {
+  if (protocol !== 'tcp' && protocol !== 'udp' && protocol !== 'any') return false;
+  if (!String(ports ?? '').trim()) return true;
+  const ranges = parsePortRanges(ports);
+  if (!ranges) return false;
+  return ranges.reduce((n, [lo, hi]) => n + (hi - lo + 1), 0) > WIDE_RULE_PORTS;
+}
 
 export type CoverageAsset = {
   id: string; name: string; assetType: string; vendor: string | null; ip: string | null; zone: string | null; criticality: string;
@@ -98,14 +117,18 @@ export async function computeIotCoverage(): Promise<{ assets: CoverageAsset[]; s
       for (const r of rulesByVersion.get(dep.version_id) ?? []) {
         if (!destMatches(r, a)) continue;
         const services = servicesForRule(r.protocol, r.ports);
+        const allPorts = ruleCoversAllServices(r.protocol, r.ports);
         rules.push({
           gateway: g.hostname, policySet: dep.policy_set, version: dep.version_number, order: Number(r.order_index), action: r.action,
-          protocol: r.protocol, ports: r.ports || null, services: services.map((s) => s.name), cleartext: r.action === 'ALLOW' && services.some((s) => s.security === 'cleartext'),
-          from: fromLabel(r),
+          protocol: r.protocol, ports: r.ports || null, services: allPorts ? [ALL_SERVICES_LABEL] : services.map((s) => s.name),
+          cleartext: r.action === 'ALLOW' && (allPorts || services.some((s) => s.security === 'cleartext')),
+          from: fromLabel(r), allPorts,
         });
       }
     }
-    const cleartextAllowed = [...new Set(rules.filter((r) => r.cleartext).flatMap((r) => servicesForRule(r.protocol, r.ports).filter((s) => s.security === 'cleartext').map((s) => s.name)))];
+    const cleartextAllowed = [...new Set(rules.filter((r) => r.cleartext).flatMap((r) => (r.allPorts
+      ? [ALL_SERVICES_LABEL]
+      : servicesForRule(r.protocol, r.ports).filter((s) => s.security === 'cleartext').map((s) => s.name))))];
     return { id: a.id, name: a.name, assetType: a.asset_type, vendor: a.vendor, ip: ip || null, zone: a.zone, criticality: a.criticality, state, gateways: gws, rules, cleartextAllowed };
   });
 

@@ -10,7 +10,7 @@
 |---|---|---|
 | **Where it runs** | API and UI run on the machine with Node; only PostgreSQL is in Docker | Everything is in Docker: database, API, nginx web server and Ansible runner |
 | **What you need** | Docker and Node.js 20+ | Docker only |
-| **UI address** | `http://localhost:5173` (Vite dev server) | `http://localhost` on port 80 (nginx) |
+| **UI address** | `http://localhost:5173` (Vite dev server) | `http://127.0.0.1` on port 80 (nginx), from the server itself only unless you chose otherwise: see [Reaching the UI after a production install](#reaching-the-ui-after-a-production-install) |
 | **API address** | `localhost:8080` | `127.0.0.1:8080`; browsers reach it through nginx at `/api` |
 | **Admin login** | `admin` / `admin123` by default | Random password, printed once and saved in `.env` |
 | **Secrets** | Generated JWT secret in `.dev-jwt-secret`; the encryption key is derived from it, unless you set one or `.env` has one | Random JWT secret and encryption key in `.env`; the API won't start without them |
@@ -80,6 +80,9 @@ This uses only the Linux scripts that are tested on Linux and macOS. WSL2 itself
 # Production with the hardened override (no Docker socket, read-only containers,
 # only nginx published; requires the SSH Direct executor)
 ./install.sh --production --hardened
+
+# Production, UI published on every network interface over plain HTTP (first install only)
+./install.sh --production --listen-all
 ```
 
 `--hardened` records `COMPOSE_FILE=docker-compose.yml:docker-compose.hardened.yml` in `.env`. Docker Compose reads that variable by itself, so every later `docker compose` command, `./run.sh --start|--stop|--status --production` and `scripts/segmentra-backup.sh` keep using the override; a plain `docker compose up -d` no longer silently recreates the containers without it. An existing install switches with `./run.sh --start --production --hardened` (records the same line). If the running API container is hardened but `.env` has no `COMPOSE_FILE`, `run.sh` keeps the override for that command and tells you to record it.
@@ -93,7 +96,17 @@ This uses only the Linux scripts that are tested on Linux and macOS. WSL2 itself
 .\install.ps1 --production
 ```
 
-`--hardened` is not available in `install.ps1` yet. For what has been tested on Windows, see [Windows](#windows).
+`--hardened` is not available in `install.ps1` yet; `--listen-all` is. For what has been tested on Windows, see [Windows](#windows).
+
+#### Reaching the UI after a production install
+
+The UI speaks plain HTTP: Segmentra does not terminate TLS. A first `--production` install therefore publishes it on `127.0.0.1` only (the installer writes `WEB_BIND=127.0.0.1` to `.env`), so it does not open from another machine until you choose one of these:
+
+- **A TLS reverse proxy on the same server** (recommended): see [TLS / reverse proxy](#tls--reverse-proxy). Nothing in `.env` has to change.
+- **An SSH tunnel**, for a first look or a one-person setup: `ssh -L 8081:127.0.0.1:80 <user>@<server>`, then open `http://localhost:8081` on your own machine.
+- **`--listen-all`** on the first install, or later `WEB_BIND=0.0.0.0` in `.env` followed by `docker compose up -d segmentra-web`: the UI is published on every interface over plain HTTP. Logins, sessions and the SSH keys and passwords typed into the UI then cross the network unencrypted, so use this only on a trusted management network or behind a TLS proxy on another machine. The installer's final message warns about it.
+
+The installer writes `WEB_BIND` only on a first install (no database volume yet) and only when neither `.env` nor the environment sets it. It never changes an existing `WEB_BIND`, and an install made before this rule has no `WEB_BIND` line and keeps the compose default, all interfaces, when it is upgraded or the installer is run again. The final message prints the address that works.
 
 `--production` generates `JWT_SECRET`, `SEGMENTRA_KEK_B64`, `POSTGRES_PASSWORD` and `SEGMENTRA_ADMIN_PASSWORD` into `.env` (kept if already present) and prints the initial admin password. Back up `.env`: losing `SEGMENTRA_KEK_B64` makes stored SSH/LDAP secrets unrecoverable.
 
@@ -124,6 +137,7 @@ Options for `install.sh` and `install.ps1`:
 
 - `--yes` (`-y`) accepts every offer. Without it, and without a terminal to ask on, the installer declines and stops if something required is still missing.
 - `--check` only prints the report and changes nothing. It exits with 0 if everything required is in place and 1 otherwise.
+- `--listen-all` (with `--production`, first install only) publishes the UI on every network interface instead of `127.0.0.1`; see [Reaching the UI after a production install](#reaching-the-ui-after-a-production-install).
 - Without `--production`, an install is a **development** install (default `admin` / `admin123`, no `.env` secrets); the installer says so when it starts.
 
 If Node.js comes from a version manager such as `nvm`, an install can't replace the version your shell uses. The installer then stops and asks you to switch to Node.js 20 or newer yourself.
@@ -243,7 +257,7 @@ $env:DATABASE_URL = "postgres://segmentra:segmentra@127.0.0.1:15432/segmentra"
 npm run db:migrate
 ```
 
-Some migrations only create a unique index when the existing data has no duplicates (for example case-insensitive user, host, tag, credential and policy set names). Otherwise they print a `WARNING` listing the duplicates and continue; `npm run db:migrate` also prints a banner when the indexes of migration 042 are missing. Rename the duplicates and run the migrations again to create the indexes. See [upgrade notes](upgrade-notes.md).
+Some migrations only create a unique index when the existing data has no duplicates (for example case-insensitive user, host, tag, credential and policy set names). Otherwise they print a `WARNING` listing the duplicates and continue; `npm run db:migrate` also ends with a banner for every such index that is still missing (migrations 042, 046, 047 and 053). To create one, resolve the duplicates, then run the `CREATE UNIQUE INDEX` statement that `npm run db:migrate` prints for the missing index (in a Docker install the same banner is in `docker compose logs segmentra-app` at every start; run the statement with `docker compose exec segmentra-db psql -U segmentra -d segmentra`). Running the migrations again does not create it: a migration that has run is not run a second time. See [upgrade notes](upgrade-notes.md).
 
 ### Step 5: Seed Default Data
 
@@ -373,7 +387,8 @@ DOCKER_GID=
 # API_PORT=8080
 # API_BIND=127.0.0.1
 # WEB_PORT=80
-# WEB_BIND=0.0.0.0        # 127.0.0.1 when a TLS reverse proxy on this host is in front (see "TLS / reverse proxy")
+# WEB_BIND=127.0.0.1      # written by the installer on a first install. Without the line compose publishes the UI on
+#                         # every interface (0.0.0.0) over plain HTTP; see "Reaching the UI after a production install"
 # DB_PORT=15432
 ```
 
@@ -388,7 +403,7 @@ DOCKER_GID=
 docker compose up -d --build
 ```
 
-This builds the images and starts the services. The API waits for the database healthcheck, and its entrypoint builds a URL-encoded `DATABASE_URL` from `SEGMENTRA_DB_HOST`/`PORT`/`USER`/`PASSWORD`/`NAME` (set by `docker-compose.yml` from `POSTGRES_PASSWORD`, `DB_USER`, `DB_NAME`; an explicit `DATABASE_URL` wins), validates `JWT_SECRET` / `SEGMENTRA_KEK_B64`, runs the database migrations and the seed (roles, system tags, initial admin) on **every start**, then launches the API. Set `SEGMENTRA_SKIP_MIGRATIONS=1` on `segmentra-app` to skip this. In production, when no user exists after the seed (no `SEGMENTRA_ADMIN_PASSWORD`) and `SEGMENTRA_BOOTSTRAP_TOKEN` is not set, the entrypoint stops with a `FATAL` message instead of starting an API nobody can log in to. Then, also with `SEGMENTRA_SKIP_MIGRATIONS=1`, it checks for accounts with a published password (active demo users are disabled; a local admin still on `admin123` gets `SEGMENTRA_ADMIN_PASSWORD`, or the start is refused, see [Moving from development to production](#moving-from-development-to-production)) and warns when the database password is empty or the development default `segmentra`. `SEGMENTRA_ADMIN_PASSWORD` is removed from the environment before the API starts.
+This builds the images and starts the services. The API waits for the database healthcheck, and its entrypoint builds a URL-encoded `DATABASE_URL` from `SEGMENTRA_DB_HOST`/`PORT`/`USER`/`PASSWORD`/`NAME` (set by `docker-compose.yml` from `POSTGRES_PASSWORD`, `DB_USER`, `DB_NAME`; an explicit `DATABASE_URL` wins), validates `JWT_SECRET` / `SEGMENTRA_KEK_B64`, runs the database migrations and the seed (roles, system tags, initial admin) on **every start**, then launches the API. Set `SEGMENTRA_SKIP_MIGRATIONS=1` in `.env` to skip this. In production, when no user exists after the seed (no `SEGMENTRA_ADMIN_PASSWORD`) and `SEGMENTRA_BOOTSTRAP_TOKEN` is not set, the entrypoint stops with a `FATAL` message instead of starting an API nobody can log in to. Then, also with `SEGMENTRA_SKIP_MIGRATIONS=1`, it checks for accounts with a published password (active demo users are disabled; a local admin still on `admin123` gets `SEGMENTRA_ADMIN_PASSWORD`, or the start is refused, see [Moving from development to production](#moving-from-development-to-production)) and warns when the database password is empty or the development default `segmentra`. `SEGMENTRA_ADMIN_PASSWORD` is removed from the environment before the API starts.
 
 `segmentra-app` has a healthcheck on `/api/health` (which also checks the database; `503` when it is unreachable) and `segmentra-web` one on `/`. All services log through Docker's `json-file` driver with rotation (10 MB × 5 files). `segmentra-app` gets `stop_grace_period: 20s` so a running deployment can record its hosts on `docker compose stop`.
 
@@ -412,7 +427,7 @@ See [security.md](security.md#hardening-a-production-install).
 
 ### Step 3: Access the UI
 
-Open **http://localhost** (port 80) and log in as `admin` with the `SEGMENTRA_ADMIN_PASSWORD` value.
+On the server itself open **http://127.0.0.1** (port 80) and log in as `admin` with the `SEGMENTRA_ADMIN_PASSWORD` value. From another machine, see [Reaching the UI after a production install](#reaching-the-ui-after-a-production-install). With a hand-written `.env` that has no `WEB_BIND` line the UI is published on every interface over plain HTTP: set `WEB_BIND=127.0.0.1` unless that is what you want.
 
 The nginx container proxies `/api/*` requests to the backend automatically.
 
@@ -501,12 +516,22 @@ docker compose logs -f segmentra-web
 ### Database Backup
 
 ```bash
-# Backup
-docker compose exec -T segmentra-db pg_dump -U segmentra segmentra > backup.sql
-
-# Restore
-docker compose exec -T segmentra-db psql -U segmentra segmentra < backup.sql
+./scripts/segmentra-backup.sh dump                 # -> backups/segmentra-<timestamp>.sql.gz (mode 600)
+docker compose stop segmentra-app
+./scripts/segmentra-backup.sh restore backups/segmentra-<timestamp>.sql.gz
+docker compose up -d segmentra-app                 # runs pending migrations
 ```
+
+Use the script, not `pg_dump ... > file` and `psql ... < file` by hand: loading a dump into a database that already has the tables fails statement by statement, still exits 0 and leaves a mix of old and new rows. The script checks the file, replaces the database in one transaction and leaves it untouched when anything fails. Keep a copy of `.env` with every dump. Details, the rebuild on another server and what no backup contains: [backup-restore.md](backup-restore.md).
+
+### Database growth
+
+A daily job deletes operational logs older than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (notification log, integration events, security scan results). The same job removes the bundle directory (`BUNDLES_DIR/<deployment id>`: compiled rule files, inventory, run logs) of deployments that ended longer ago than that; the deployment itself, its hosts and its audit events stay, only its log output is then empty. Two things are kept for good, on purpose:
+
+- **The Audit Log** (`audit_events`). Segmentra never deletes audit events, and has no setting to do so. It grows with every login, change, approval and deployment (one event each, several per deployment), so its size follows how busy the installation is.
+- **Firewall Learning and policy test sessions** (`firewall_audit_sessions`, `policy_test_sessions`) keep their collected flows and a sample of log lines, bounded per session by `SEGMENTRA_SESSION_MAX_FLOWS` and `SEGMENTRA_SESSION_MAX_ENTRIES`.
+
+To see what takes the space: `docker compose exec segmentra-db psql -U segmentra -d segmentra -c "SELECT relname, pg_size_pretty(pg_total_relation_size(relid)) FROM pg_statio_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 10"`. To archive the Audit Log, forward it to a SIEM (Integrations) and keep the full database dumps ([backup-restore.md](backup-restore.md)); both hold every event. Plan disk space for the database volume and the dumps accordingly.
 
 ### Reset Database
 
@@ -550,6 +575,7 @@ docker compose up -d        # production: the API re-runs migrations + seed on s
 | `SEGMENTRA_DB_CONNECTION_TIMEOUT_MS` | No | `30000` | How long a request waits for a pool connection |
 | `SEGMENTRA_HOST_LOCK_TIMEOUT_MS` | No | `1800000` | How long an operation waits for a host that another deployment or session holds |
 | `SEGMENTRA_HOST_LOCK_POOL_MAX` | No | `20` | Connections reserved for host locks |
+| `SEGMENTRA_HOST_LOCK_MAX_WAITERS` | No | `5` | Operations that may wait for one host at a time; the next one is refused at once instead of queueing |
 | `SEGMENTRA_HOST_DEPLOYMENT_TIMEOUT_MS` | No | at least 60 min | When a host that reports nothing is marked timed out (default derived from the SSH and Ansible timeouts) |
 | `SEGMENTRA_SCHEDULE_MAX_LATENESS_MINUTES` | No | `60` | A scheduled deployment that would start later than this after its time fails with an audit event and a notification (`0` = no limit) |
 | `SEGMENTRA_SHUTDOWN_GRACE_MS` | No | `5000` | On SIGTERM/SIGINT, how long running deployment hosts may finish before they are recorded as interrupted |
@@ -573,6 +599,8 @@ docker compose up -d        # production: the API re-runs migrations + seed on s
 **Password policy** (admin create and reset, change-password, bootstrap, and the seed's `SEGMENTRA_ADMIN_PASSWORD`): at least 12 characters with `NODE_ENV=production`, 8 otherwise, at most 72 bytes; a new password must differ from the current one. Every user can change their own password in the UI (sidebar → *Change password*); 5 wrong current passwords within 15 minutes are answered with `429`. New local usernames may contain ASCII letters, digits and `. _ @ -`.
 
 **Single API instance.** Run one `segmentra-app` per database. A second API process does not break the first: it serves requests, logs a warning and runs no background jobs, recovery or SIEM forwarding until the first one stops (it takes over within `SEGMENTRA_INSTANCE_LOCK_RETRY_MS`).
+
+**Docker install: where these come from.** Put the variables in `.env` next to `docker-compose.yml` (or export them in the shell that runs `docker compose`), then run `docker compose up -d segmentra-app`. Compose does not hand the whole `.env` to the API container: `docker-compose.yml` names each variable it passes on in the `environment:` list of `segmentra-app`. Every optional `SEGMENTRA_*` variable in the table is named there and reaches the API when it is set; one that is not set stays unset, so the default applies. Four are fixed by the image or the compose files and are not read from `.env`: `NODE_ENV`, `PORT`, `HOST` and `BUNDLES_DIR`; `ANSIBLE_RUNNER_CONTAINER` and `SEGMENTRA_KNOWN_HOSTS` are fixed in `docker-compose.yml`, and `SEGMENTRA_ASKPASS_DIR` only by the hardened override. A variable that is not in that list (a new one in a later release, or one of your own) needs a line there. To check what the container gets: `docker compose config`, or `docker compose exec segmentra-app env`.
 
 docker-compose also reads `POSTGRES_PASSWORD` (or legacy `DB_PASSWORD`), `DB_USER`, `DB_NAME`, `DB_PORT`, `API_PORT`, `API_BIND`, `WEB_PORT`, `WEB_BIND`, `COMPOSE_FILE` (hardened mode) and `DOCKER_GID` (group owning `/var/run/docker.sock`).
 
@@ -636,7 +664,7 @@ The full guide, including what is already hardened and the remaining gaps, is in
 - **Docker socket mount** — `/var/run/docker.sock` is root-equivalent and only required for the Ansible executor; if using SSH Direct only, remove the mount and `group_add`. Treat the API container as high-trust when the socket is mounted.
 - **SSH host key verification** — trust-on-first-use (`StrictHostKeyChecking=accept-new`) for both the SSH executor (known_hosts at `SEGMENTRA_KNOWN_HOSTS`, persisted in the `segmentra_ssh_known_hosts` volume) and the Ansible runner (`segmentra_ansible_ssh` volume). A host whose key changes is rejected; remove its old entry from known_hosts after a legitimate re-key.
 - **JWT token lifetime** — tokens of local users are valid for 12 hours, those of LDAP users for `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` (default 60). Role changes take effect on the next request. Deactivating a user, changing or resetting a password and logging out end all sessions of that user; reactivating the account does not make old tokens valid again. The lifetimes are set in `apps/api/src/services/jwt.ts`.
-- **TLS** — `segmentra-web` serves plain HTTP on port 80 of all interfaces (`0.0.0.0`). Over plain HTTP the login password and every API request's JWT (`Authorization: Bearer ...`) cross the network unencrypted, so in production terminate TLS in front of it, see [TLS / reverse proxy](#tls--reverse-proxy) below
+- **TLS** — `segmentra-web` serves plain HTTP on port 80: on `127.0.0.1` after a first install with the installer, on all interfaces (`0.0.0.0`) with `--listen-all`, with no `WEB_BIND` in `.env`, or in an install made before the installer wrote that line. Over plain HTTP the login password and every API request's JWT (`Authorization: Bearer ...`) cross the network unencrypted, so in production terminate TLS in front of it, see [TLS / reverse proxy](#tls--reverse-proxy) below
 - **Back up** the PostgreSQL volume (`segmentra_pgdata`) regularly
 
 ### TLS / reverse proxy
@@ -648,8 +676,8 @@ Segmentra does not terminate TLS itself. Put a reverse proxy (nginx, Caddy, HAPr
    WEB_BIND=127.0.0.1
    WEB_PORT=8081
    ```
-   (`docker compose up -d segmentra-web` to apply). If the proxy runs on another machine, keep the default bind but allow port 80 only from the proxy in the host firewall.
-2. Proxy `https://segmentra.example.com/` to `http://127.0.0.1:8081/`, pass `Host` and `X-Forwarded-For`, allow request bodies of at least 25 MB (backup / policy imports) and a read timeout of 600 s (long deployments). Minimal nginx example on the host:
+   (`docker compose up -d segmentra-web` to apply). A first install with the installer already has `WEB_BIND=127.0.0.1`; `WEB_PORT` only has to change when the proxy itself needs port 80. If the proxy runs on another machine, set `WEB_BIND` to the address of the server's interface that faces the proxy, not `0.0.0.0`. A rule in the host firewall (UFW, firewalld, an `INPUT` rule) does **not** restrict this port: Docker publishes ports through NAT and the `FORWARD` chain, which those rules never see. To filter by source address as well, put the rule in the `DOCKER-USER` chain, for example `iptables -I DOCKER-USER -i <external interface> -p tcp -m conntrack --ctorigdstport 80 --ctdir ORIGINAL ! -s <proxy address> -j DROP` (use the `WEB_PORT` value and the interface the proxy's traffic arrives on; rules in `DOCKER-USER` are not saved by Docker, so make them persistent the way your distribution does).
+2. Proxy `https://segmentra.example.com/` to `http://127.0.0.1:8081/`, pass `Host` and `X-Forwarded-For`, allow request bodies of at least 25 MB and a read timeout of 600 s (long deployments). The 25 MB is for the two large uploads, the backup import (`/api/backup/import`) and the OUI vendor list (`/api/iot-assets/oui`); the bundled nginx accepts 25 MB on exactly those two paths and 2 MB on every other API path (the API itself takes at most 1 MB there, policy-as-code imports included). Minimal nginx example on the host:
    ```nginx
    server {
        listen 443 ssl http2;

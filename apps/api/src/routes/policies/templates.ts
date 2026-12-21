@@ -168,11 +168,12 @@ templatesRouter.delete('/:id', requireRole('operator', 'admin'), async (req, res
 const templateRuleSchema = z.object({
   orderIndex: orderIndexSchema.default(0),
   direction: directionSchema.default('IN'),
-  action: z.enum(['ALLOW', 'DENY']).default('ALLOW'),
-  protocol: protocolSchema.default('tcp'),
+  // Required: a body that leaves them out must not become "ALLOW tcp from 0.0.0.0/0".
+  action: z.enum(['ALLOW', 'DENY']),
+  protocol: protocolSchema,
   ports: portsSchema.or(z.literal('')).optional().nullable(),
-  sourceType: sourceTypeSchema.default('CIDR'),
-  sourceValue: z.string().trim().min(1).default('0.0.0.0/0'),
+  sourceType: sourceTypeSchema,
+  sourceValue: z.string().trim().min(1),
   sourceSameProject: z.boolean().default(false),
   destinationType: destinationTypeSchema.optional().nullable(),
   destinationValue: z.string().trim().min(1).optional().nullable(),

@@ -475,7 +475,7 @@ test('9: at most HOST_LOCK_MAX_WAITERS operations wait for one host; further one
   await Promise.all(pending);
   assert.equal(hostLock.hostLockWaiters(ID.host2), 0, 'waiters are released after failing');
   const src = read('apps/api/src/services/host-lock.ts');
-  assert.match(src, /client = await tryLockPool\.connect\(\);\n  \} catch \(e\) \{\n    if \(isLockTimeout\(e\)\) return null;/);
+  assert.match(src, /client = await tryLockPool\.connect\(\);\n    \}\n  \} catch \(e\) \{\n    if \(isLockTimeout\(e\)\) return null;/);
   assert.match(src, /connectionTimeoutMillis: TRY_CONNECT_TIMEOUT_MS/);
 });
 

@@ -3,12 +3,17 @@ import { z } from 'zod';
 import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
-import { requireAuth, requireRole } from '../middleware/auth.js';
+import { requireAuth, requireRole, requireSession } from '../middleware/auth.js';
+import { rejectNulBodies } from '../lib/policy-editors.js';
 import { auditRequest } from '../services/audit.js';
 import { NOTIFICATION_EVENT_TYPES, sendTestToChannel, validateWebhookUrl } from '../services/notifications.js';
 import {
+  NO_CONTROL_CHARS,
+  ROLLBACK,
   configDestination,
   deleteConfigSecret,
+  editedMaskedUrls,
+  inTransaction,
   loadFullConfig,
   maskChannelConfig,
   mergeChannelConfig,
@@ -40,6 +45,8 @@ async function validateChannelConfig(type: string, config: Record<string, any>):
 
 export const notificationsRouter = Router();
 notificationsRouter.use(requireAuth);
+// A NUL anywhere in the body is refused up front: jsonb and text columns reject it only when the row is written.
+notificationsRouter.use(rejectNulBodies);
 
 // List channels
 notificationsRouter.get('/channels', requireRole('admin'), async (_req, res) => {
@@ -71,14 +78,14 @@ notificationsRouter.get('/channels/:id', requireRole('admin'), async (req, res) 
 });
 
 const channelSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().min(1).regex(NO_CONTROL_CHARS, 'must not contain control characters'),
   type: z.enum(['slack', 'email', 'webhook']),
   config: z.record(z.string(), z.any()).default({}),
   enabled: z.boolean().default(true),
 });
 
 // Create channel
-notificationsRouter.post('/channels', requireRole('admin'), async (req, res) => {
+notificationsRouter.post('/channels', requireRole('admin'), requireSession, async (req, res) => {
   const parsed = channelSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
@@ -88,34 +95,31 @@ notificationsRouter.post('/channels', requireRole('admin'), async (req, res) => 
   const userRes = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [req.auth!.username]);
   const userId = userRes.rows[0]?.id ?? null;
 
-  // Full config encrypted in secret_store; only a masked copy goes to the plain column.
-  const stored = await storeFullConfig('notification_channel', b.name, b.config, null);
-  let rows;
-  try {
-    ({ rows } = await pool.query(
+  // Full config encrypted in secret_store; only a masked copy goes to the plain column. Secret, row and audit
+  // event are one transaction.
+  const rows = await inTransaction(async (db) => {
+    const stored = await storeFullConfig('notification_channel', b.name, b.config, null, db);
+    const created = await db.query(
       `INSERT INTO notification_channels (name, type, config, config_secret_id, enabled, created_by)
        VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
       [b.name, b.type, JSON.stringify(stored.displayConfig), stored.secretId, b.enabled, userId]
-    ));
-  } catch (e) {
-    await deleteConfigSecret(stored.secretId);
-    throw e;
-  }
-
-  await auditRequest(req, {
-    actorUserId: userId,
-    action: 'NOTIFICATION_CHANNEL_CREATE',
-    entityType: 'notification_channel',
-    entityId: rows[0].id,
-    // Destination host only: the URL path/query and headers may carry tokens.
-    metadata: { name: b.name, type: b.type, enabled: b.enabled, destination: configDestination('notification_channel', b.config) },
-  });
+    );
+    await auditRequest(req, {
+      actorUserId: userId,
+      action: 'NOTIFICATION_CHANNEL_CREATE',
+      entityType: 'notification_channel',
+      entityId: created.rows[0].id,
+      // Destination host only: the URL path/query and headers may carry tokens.
+      metadata: { name: b.name, type: b.type, enabled: b.enabled, destination: configDestination('notification_channel', b.config) },
+    }, db);
+    return created.rows as any[];
+  }) as any[];
 
   res.status(201).json({ channel: redactChannel(rows[0]) });
 });
 
 // Update channel
-notificationsRouter.put('/channels/:id', requireRole('admin'), async (req, res) => {
+notificationsRouter.put('/channels/:id', requireRole('admin'), requireSession, async (req, res) => {
   const parsed = updateSchema(channelSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
@@ -126,8 +130,17 @@ notificationsRouter.put('/channels/:id', requireRole('admin'), async (req, res) 
   let displayConfig: Record<string, any> | null = null;
   let configSecretId: string | null = null;
   let destination: { from: string | null; to: string | null; changed: boolean } | null = null;
+  let newConfig: Record<string, any> | null = null;
   if (b.config) {
     const existingConfig = await loadFullConfig(before);
+    const editedUrls = editedMaskedUrls('notification_channel', existingConfig, b.config);
+    if (editedUrls.length > 0) {
+      return res.status(400).json({
+        error: 'masked_url_edited',
+        message: `${editedUrls.join(', ')}: the masked URL was changed. Enter the full URL, or send the masked value back unchanged to keep the stored one.`,
+        fields: editedUrls,
+      });
+    }
     const mergedConfig = mergeChannelConfig(existingConfig, b.config);
     const configError = await validateChannelConfig(b.type ?? before.type, mergedConfig);
     if (configError) return res.status(400).json({ error: 'invalid_webhook_url', message: configError });
@@ -140,14 +153,21 @@ notificationsRouter.put('/channels/:id', requireRole('admin'), async (req, res) 
       });
     }
     destination = { from: dest.from, to: dest.to, changed: dest.changed };
+    newConfig = mergedConfig;
+  }
+
+  // The encrypted config, the row (display copy) and the audit event are one transaction: a failure in between must
+  // not leave a new destination in use behind the old display copy, with no audit event.
+  const updated = await inTransaction(async (db) => {
+  if (newConfig) {
     const stored = await storeFullConfig(
-      'notification_channel', b.name ?? before.name, mergedConfig, before.config_secret_id
+      'notification_channel', b.name ?? before.name, newConfig, before.config_secret_id, db
     );
     displayConfig = stored.displayConfig;
     configSecretId = stored.secretId;
   }
 
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE notification_channels
      SET name = COALESCE($2, name), type = COALESCE($3, type),
          config = COALESCE($4, config), enabled = COALESCE($5, enabled),
@@ -156,7 +176,7 @@ notificationsRouter.put('/channels/:id', requireRole('admin'), async (req, res) 
     [req.params.id, b.name ?? null, b.type ?? null, displayConfig ? JSON.stringify(displayConfig) : null, b.enabled ?? null,
      configSecretId]
   );
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  if (!rows[0]) return ROLLBACK;
   const changes: Record<string, { old: unknown; new: unknown }> = {};
   for (const [k, col] of [['name', 'name'], ['type', 'type'], ['enabled', 'enabled']] as const) {
     if (before[col] !== rows[0][col]) changes[k] = { old: before[col], new: rows[0][col] };
@@ -171,23 +191,30 @@ notificationsRouter.put('/channels/:id', requireRole('admin'), async (req, res) 
       configChanged: Boolean(b.config),
       ...(destination?.changed ? { destinationChanged: true, oldDestination: destination.from, newDestination: destination.to } : {}),
     },
+  }, db);
+  return rows as any[];
   });
-  res.json({ channel: redactChannel(rows[0]) });
+  if (updated === ROLLBACK) return res.status(404).json({ error: 'not_found' });
+  res.json({ channel: redactChannel(updated[0]) });
 });
 
 // Delete channel
-notificationsRouter.delete('/channels/:id', requireRole('admin'), async (req, res) => {
-  const { rows: deleted } = await pool.query(
-    `DELETE FROM notification_channels WHERE id = $1 RETURNING name, type, config, config_secret_id`, [req.params.id]
-  );
-  if (!deleted[0]) return res.status(404).json({ error: 'not_found' });
-  await deleteConfigSecret(deleted[0].config_secret_id);
-  await auditRequest(req, {
-    action: 'NOTIFICATION_CHANNEL_DELETE',
-    entityType: 'notification_channel',
-    entityId: req.params.id,
-    metadata: { name: deleted[0].name, type: deleted[0].type, destination: configDestination('notification_channel', maskChannelConfig(deleted[0].config)) },
+notificationsRouter.delete('/channels/:id', requireRole('admin'), requireSession, async (req, res) => {
+  const gone = await inTransaction(async (db) => {
+    const { rows: deleted } = await db.query(
+      `DELETE FROM notification_channels WHERE id = $1 RETURNING name, type, config, config_secret_id`, [req.params.id]
+    );
+    if (!deleted[0]) return ROLLBACK;
+    await deleteConfigSecret(deleted[0].config_secret_id, db);
+    await auditRequest(req, {
+      action: 'NOTIFICATION_CHANNEL_DELETE',
+      entityType: 'notification_channel',
+      entityId: req.params.id,
+      metadata: { name: deleted[0].name, type: deleted[0].type, destination: configDestination('notification_channel', maskChannelConfig(deleted[0].config)) },
+    }, db);
+    return true;
   });
+  if (gone === ROLLBACK) return res.status(404).json({ error: 'not_found' });
   res.json({ ok: true });
 });
 
@@ -203,7 +230,7 @@ const ruleSchema = z.object({
     .nullable(),
 });
 
-notificationsRouter.post('/channels/:id/rules', requireRole('admin'), async (req, res) => {
+notificationsRouter.post('/channels/:id/rules', requireRole('admin'), requireSession, async (req, res) => {
   const parsed = ruleSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
@@ -245,7 +272,7 @@ notificationsRouter.post('/channels/:id/rules', requireRole('admin'), async (req
 });
 
 // Delete notification rule
-notificationsRouter.delete('/rules/:ruleId', requireRole('admin'), async (req, res) => {
+notificationsRouter.delete('/rules/:ruleId', requireRole('admin'), requireSession, async (req, res) => {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.ruleId)) return res.status(404).json({ error: 'not_found' });
   const { rows: deleted } = await pool.query(
     `DELETE FROM notification_rules nr WHERE nr.id = $1

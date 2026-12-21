@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import { api } from '../lib/api';
 import { getToken, setToken } from '../lib/auth';
+import { useAuth } from '../lib/auth-context';
 
 /** Only allow same-origin relative paths (e.g. "/deployments"), never "//host" or absolute URLs. */
 function safeNext(raw: string | null): string {
@@ -14,6 +15,7 @@ function safeNext(raw: string | null): string {
 
 export function LoginPage() {
   const navigate = useNavigate();
+  const { refresh: refreshAuth } = useAuth();
   const [searchParams] = useSearchParams();
   const next = safeNext(searchParams.get('next'));
   const [username, setUsername] = useState('');
@@ -37,6 +39,8 @@ export function LoginPage() {
     try {
       const r = await api.login(username, password);
       setToken(r.token);
+      // Load the new user's roles before the next page renders (the provider would only notice the token later).
+      refreshAuth();
       navigate(next, { replace: true });
     } catch (e: any) {
       setError(String(e?.message ?? e));

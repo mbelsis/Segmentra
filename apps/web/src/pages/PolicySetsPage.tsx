@@ -197,8 +197,7 @@ export function PolicySetsPage() {
   // "Edit rules": opens the draft, making it from the newest approved version when there is none (lib/edit-policy.ts).
   async function editRules(policySetId: string) {
     try {
-      const loaded = versionsBySet[policySetId];
-      const { versionId } = await editableVersionId(policySetId, Array.isArray(loaded) ? loaded : undefined);
+      const { versionId } = await editableVersionId(policySetId);
       navigate(`/policy-version/${versionId}`);
     } catch (e: any) {
       setError(errorMessage(e));

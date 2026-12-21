@@ -107,6 +107,8 @@ interface ExpiringHost {
   mgmt_ip: string | null;
   ssh_port: number | null;
   firewall_backend: string | null;
+  /** false: disabled in the inventory; REMOVE does not connect to it. */
+  enabled?: boolean;
   superseded_by: string | null;
 }
 
@@ -144,7 +146,7 @@ async function heartbeat(deploymentId: string) {
  */
 async function loadHosts(dep: any): Promise<ExpiringHost[]> {
   const { rows } = await pool.query(
-    `SELECT dh.host_id, dh.status, dh.may_be_applied, dh.expiry_status, dh.expiry_message, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend,
+    `SELECT dh.host_id, dh.status, dh.may_be_applied, dh.expiry_status, dh.expiry_message, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend, h.enabled,
             (${SUPERSEDING_SQL}) AS superseded_by
      FROM deployment_hosts dh
      JOIN deployments d ON d.id = dh.deployment_id
@@ -240,10 +242,30 @@ export function summarizeRemove(c: { removed: number; failed: number; skipped: n
   };
 }
 
+/** REMOVE never connects to a host that is disabled in the inventory; the leftover rules are reported as a failure. */
+export const REMOVE_HOST_DISABLED_MESSAGE = 'host is disabled; temporary rules were not removed';
+
 export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ outcome: ExpiryOutcome; details: Record<string, unknown> }> {
   const counts = { removed: 0, failed: 0, skipped: 0, unverified: 0 };
   const failures: string[] = [];
   const unverifiedHosts: string[] = [];
+  // Disabled means Segmentra leaves the host alone (deployments and the REVERT deployment skip it too). FAILED, not
+  // SKIPPED: the expired rules may still be enforced there, and the notification must say so.
+  const failDisabled = async (h: ExpiringHost) => {
+    counts.failed++;
+    failures.push(`${h.hostname}: ${REMOVE_HOST_DISABLED_MESSAGE}`);
+    await setHostExpiry(dep.id, h.host_id, 'FAILED', REMOVE_HOST_DISABLED_MESSAGE);
+    await createAuditEvent({
+      actorUserId: null,
+      action: 'POLICY_EXPIRY_REMOVE_FAILED',
+      entityType: 'DEPLOYMENT',
+      entityId: dep.id,
+      metadata: {
+        automatic: true, reason: 'host_disabled', hostId: h.host_id, hostname: h.hostname,
+        policySetName: dep.policy_set_name, versionNumber: dep.version_number, exitCode: null, message: REMOVE_HOST_DISABLED_MESSAGE,
+      },
+    });
+  };
 
   // Hosts on which this deployment never SUCCEEDED (only may_be_applied: timeout, restart, lost connection): whether its
   // rules or the previous deployment's are on the host is not known. REMOVE deletes Segmentra's whole table / chains, so
@@ -296,6 +318,7 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
       });
       continue;
     }
+    if (h.enabled === false) { await failDisabled(h); continue; }
 
     // Serialize with deployments and learning/test sessions on this host (see host-lock.ts), and look again for a
     // deployment that replaced these rules while we waited: removing the table would then remove the newer policy.
@@ -326,6 +349,9 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
       await setHostExpiry(dep.id, h.host_id, 'SKIPPED', `Rules were replaced by later deployment ${supersedingNow}; not removed`);
       continue;
     }
+    // Disabled while this run waited for the lock.
+    const enabledNow = (await pool.query(`SELECT enabled FROM hosts WHERE id = $1`, [h.host_id])).rows[0]?.enabled;
+    if (enabledNow === false) { await failDisabled(h); continue; }
 
     let cred: MaterializedSshCredential | null = null;
     let success = false;

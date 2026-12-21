@@ -4,7 +4,7 @@ import { updateSchema } from '../../lib/zod-update.js';
 
 import { pool } from '../../db/pool.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
-import { PolicySetNameTakenError, assertPolicySetNameAvailable } from '../../lib/policy-editors.js';
+import { PolicySetNameTakenError, assertPolicySetNameAvailable, recordPolicySetChangeEditor } from '../../lib/policy-editors.js';
 import { ScopeError, readPolicySetScope, replaceHostList, resolveScope, type ScopeType } from '../../lib/policy-scope.js';
 import { auditRequest } from '../../services/audit.js';
 import { PolicyLayerError, assertBaseAllowed } from '../../services/policy-layers.js';
@@ -151,6 +151,22 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
     const addonTouched = newIsAddon !== (current.is_addon === true);
     if (newIsAddon && (addonTouched || baseTouched)) await assertAddonAllowed(client, current.id, newBaseId);
 
+    // Add-on rules are added to a host in the order of the add-on sets' names (policy-addons.ts sortVersions), and the
+    // name is not part of the approval hash. Renaming an add-on that is in use is therefore an admin matter.
+    if (b.name !== undefined && b.name !== current.name && (current.is_addon === true || newIsAddon) && !req.auth!.roles.includes('admin')) {
+      const approved = await client.query(
+        `SELECT 1 FROM policy_versions WHERE policy_set_id = $1 AND status IN ('APPROVED', 'DEPLOYED') LIMIT 1`,
+        [current.id]
+      );
+      if (approved.rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: 'addon_rename_requires_admin',
+          message: 'Only an admin can rename an add-on policy that has an approved version: when several add-on policies apply to a host, their names decide the order of their rules there.'
+        });
+      }
+    }
+
     // Scope changes need a deployment approval afterwards (deployments.ts hostsOutsideScope): a changed type / tag /
     // VLAN stamps policy_sets.scope_changed_at (trigger, migration 051), and hosts added to a HOST_LIST get a fresh
     // policy_set_hosts.assigned_at (replaceHostList keeps the rows of hosts that stay).
@@ -179,6 +195,11 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
     const newScope = await readPolicySetScope(client, rows[0]);
     const sameHosts = oldScope.hostIds.join(',') === newScope.hostIds.join(',');
     const scopeChanged = oldScope.type !== newScope.type || oldScope.tagId !== newScope.tagId || oldScope.vlanId !== newScope.vlanId || !sameHosts;
+    // Separation of duties: the base, the add-on switch and the scope are part of what the approver of this set's
+    // open versions approves, so whoever changes one of them may not approve those versions.
+    const editorOfVersions = baseTouched || addonTouched || scopeChanged
+      ? await recordPolicySetChangeEditor(client, req.params.id, req.auth!.userId)
+      : [];
     await auditRequest(req, {
       action: 'POLICY_SET_UPDATE', entityType: 'policy_set', entityId: req.params.id,
       metadata: {
@@ -188,6 +209,7 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
         ...(scopeChanged ? { oldScope, newScope } : {}),
         ...(baseTouched ? { basePolicySetChanged: true, oldBasePolicySetId: current.base_policy_set_id ?? null, newBasePolicySetId: newBaseId } : {}),
         ...(addonTouched ? { addonChanged: true, isAddon: newIsAddon } : {}),
+        ...(editorOfVersions.length ? { recordedAsEditorOfVersions: editorOfVersions } : {}),
         ...(rows[0].name !== current.name ? { oldName: current.name, newName: rows[0].name } : {}),
         ...((rows[0].description ?? null) !== (current.description ?? null) ? { descriptionChanged: true } : {})
       }

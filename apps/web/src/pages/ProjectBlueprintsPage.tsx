@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api, ApiError, errorMessage, type BlueprintLine, type BlueprintOverview } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
@@ -98,13 +98,28 @@ export function ProjectBlueprintsPage() {
     setBaseCandidates(o.baseCandidates);
   }
 
+  // Only the answer for the template opened last may fill the form: Save writes what is on screen to `selectedId`.
+  const openSeq = useRef(0);
+
   async function open(id: string) {
+    const seq = ++openSeq.current;
     setError(null); setNotice(null); setResults([]); setCreating(false); setSelectedId(id);
     setSearchParams({ id }, { replace: true });
-    try { fill(await api.projectBlueprints.get(id)); } catch (e) { setError(errorMessage(e)); }
+    try {
+      const o = await api.projectBlueprints.get(id);
+      if (seq === openSeq.current) fill(o);
+    } catch (e) { if (seq === openSeq.current) setError(errorMessage(e)); }
+  }
+
+  /** A click in the list: opening another template replaces what is in the form. */
+  function openFromList(id: string) {
+    const typed = creating ? !!(name.trim() || description.trim() || filledLines.length) : dirty;
+    if (typed && !confirm('Discard unsaved changes?')) return;
+    open(id);
   }
 
   async function startNew() {
+    openSeq.current++; // a template still loading must not fill the new form
     setError(null); setNotice(null); setResults([]);
     setCreating(true); setSelectedId(null); setData(null);
     setSearchParams({}, { replace: true });
@@ -347,7 +362,7 @@ export function ProjectBlueprintsPage() {
           {list.length === 0 && <p style={{ color: '#78644e', fontSize: '13px' }}>No project templates yet.</p>}
           {list.length > 0 && <p style={{ color: '#97846c', fontSize: '12px', margin: '0 0 8px' }}>Click a project template to open it.</p>}
           {list.map((b) => (
-            <div key={b.id} onClick={() => open(b.id)} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter') open(b.id); }}
+            <div key={b.id} onClick={() => openFromList(b.id)} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter') openFromList(b.id); }}
               style={{ padding: '8px 10px', borderRadius: 6, cursor: 'pointer', marginBottom: 4, background: selectedId === b.id ? '#f0e8d6' : 'transparent', border: '1px solid #e6dcc8' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
@@ -688,8 +703,8 @@ export function ProjectBlueprintsPage() {
                       )}
                     </div>
                     <p style={{ fontSize: '12.5px', color: '#78644e', margin: '6px 0 0' }}>
-                      When on, Segmentra does the click above by itself every few minutes, but only for <strong>new servers</strong> and <strong>out-of-date address lists</strong>.
-                      A newer policy version is never deployed automatically. Approvals still apply: a deployment that needs one (new servers, high-risk policies) is created and waits.
+                      When on, Segmentra does the click above by itself every few minutes, but only for <strong>new servers</strong> and <strong>servers that are out of date</strong>: a server joined, left or changed address, or a setting the rules depend on changed (management VLAN, a server's own settings, a Segmentra upgrade).
+                      Rule changes are never deployed automatically: a newer policy version, a new baseline version and a new add-on version are left to you, and so is a server that runs a policy from outside this project template. Approvals still apply: a deployment that needs one (new servers, high-risk policies) is created and waits.
                       Nothing is deployed when more servers than the limit would change in one run, and a server whose last deployment failed or was cancelled is left to you.
                       {!isAdmin && ' Only an admin can turn this on or off.'}
                     </p>

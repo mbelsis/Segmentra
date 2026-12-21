@@ -428,7 +428,7 @@ test('notifications: pruneOperationalLogs deletes old rows in batches, keeps the
     return { rows: [], rowCount: 0 };
   }, async (seen) => {
     const out = await notifications.pruneOperationalLogs({ retentionDays: 10, batchSize: 2 });
-    assert.deepEqual(out, { notification_log: 3, integration_events: 0, security_audit_results: 0 });
+    assert.deepEqual(out, { notification_log: 3, integration_events: 0, security_audit_results: 0, discovery_runs: 0 });
     assert.ok(seen.every((q) => !/audit_events|compliance_reports/.test(q.sql)));
     assert.match(seen.find((q) => /security_audit_results/.test(q.sql)).sql, /id <> \(SELECT id FROM security_audit_results ORDER BY created_at DESC/);
     assert.equal(seen[0].params[0], 10);

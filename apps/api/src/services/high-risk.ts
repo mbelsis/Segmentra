@@ -10,6 +10,7 @@ import { pool } from '../db/pool.js';
  * - Big "any/any" style rules
  * - FORWARD allows from a very broad source to devices behind a gateway (IoT/OT)
  * - FORWARD between two broad networks, the destination resolved when it is a VLAN / TAG / HOST / IoT asset
+ * - Several ALLOW rules from the same very broad source that together cover a wide port range (splitWidePortRules)
  * Sensitive ports are SENSITIVE_PORTS plus the SSH ports hosts are managed on (`extraSensitivePorts`).
  */
 export async function isPolicyVersionHighRisk(params: {
@@ -98,7 +99,10 @@ export async function isPolicyVersionHighRisk(params: {
     });
   }
 
-  // 3) Scan rules for various high-risk patterns
+  // 3) The port thresholds below are per rule; rules that only together open "every port" count the same.
+  if (splitWidePortRules(rules)) return true;
+
+  // 4) Scan rules for various high-risk patterns
   for (const r of rules) {
     const action: string = r.action;
     const proto: string = r.protocol;
@@ -178,6 +182,77 @@ export async function isPolicyVersionHighRisk(params: {
 }
 
 type RiskDb = { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> };
+
+/**
+ * High-risk for a DEPLOYMENT: the deployed version, or the base version or an add-on version recorded with it
+ * (services/policy-layers.ts, policy-addons.ts). Their rules reach the same hosts, so they are judged with the same
+ * target count and SSH ports. `main` is the deployed version alone (the only one whose is_high_risk flag the caller
+ * may set); `reasons` is the text for deployments.approval_reason, naming the layer.
+ */
+export async function isDeploymentHighRisk(params: {
+  policyVersionId: string;
+  basePolicyVersionId?: string | null;
+  addonPolicyVersionIds?: string[] | null;
+  targetCount?: number;
+  extraSensitivePorts?: number[];
+  db?: RiskDb;
+}): Promise<{ highRisk: boolean; main: boolean; reasons: string[] }> {
+  const db = params.db ?? pool;
+  const judge = (policyVersionId: string) =>
+    isPolicyVersionHighRisk({ policyVersionId, targetCount: params.targetCount, extraSensitivePorts: params.extraSensitivePorts, db });
+  const reasons: string[] = [];
+  const main = await judge(params.policyVersionId);
+  if (main) reasons.push('High-risk policy version or target count');
+  const layers = [
+    ...(params.basePolicyVersionId ? [{ id: String(params.basePolicyVersionId), kind: 'base policy' }] : []),
+    ...(params.addonPolicyVersionIds ?? []).map((id) => ({ id: String(id), kind: 'add-on policy' })),
+  ];
+  for (const layer of layers) {
+    if (!(await judge(layer.id))) continue;
+    const { rows } = await db.query(
+      `SELECT ps.name, pv.version_number FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id = $1`,
+      [layer.id]
+    );
+    reasons.push(`High-risk rules or target count in ${layer.kind} "${rows[0]?.name ?? layer.id}"${rows[0] ? ` v${rows[0].version_number}` : ''}`);
+  }
+  return { highRisk: reasons.length > 0, main, reasons };
+}
+
+/**
+ * True when ALLOW rules from one very broad CIDR source, same direction and protocol (tcp / udp), together list more
+ * than WIDE_PORT_COUNT ports: one rule with those ports would be high-risk, so the same ports split over several
+ * rules are too. A BOTH rule counts for IN and for OUT. Rules without a port list are judged per rule.
+ */
+export function splitWidePortRules(
+  rules: Array<{ action?: string | null; protocol?: string | null; ports?: string | null; source_type?: string | null; source_value?: string | null; direction?: string | null }>
+): boolean {
+  const groups = new Map<string, string[]>();
+  for (const r of rules) {
+    if (r.action !== 'ALLOW' || r.source_type !== 'CIDR') continue;
+    if (r.protocol !== 'tcp' && r.protocol !== 'udp') continue;
+    const ports = String(r.ports ?? '').trim();
+    const source = String(r.source_value ?? '');
+    if (!ports || !isVeryBroadSource(source)) continue;
+    const direction = r.direction ?? 'IN';
+    for (const d of direction === 'BOTH' ? ['IN', 'OUT'] : [direction]) {
+      const key = `${d}|${r.protocol}|${broadSourceKey(source)}`;
+      const list = groups.get(key);
+      if (list) list.push(ports);
+      else groups.set(key, [ports]);
+    }
+  }
+  for (const list of groups.values()) {
+    if (list.length > 1 && isWidePortRange(list.join(','))) return true;
+  }
+  return false;
+}
+
+/** One key for the same source however it is written: any / *, or the sorted normalised CIDRs. */
+function broadSourceKey(value: string): string {
+  const parts = String(value).split(',').map((c) => c.trim()).filter(Boolean);
+  if (parts.some((c) => /^(any|\*)$/i.test(c))) return 'any';
+  return [...new Set(parts.map((c) => cidrKey(c) ?? c.toLowerCase()))].sort().join(',');
+}
 
 /** Ports whose exposure beyond the management VLAN makes a version high-risk (SSH, databases, RDP). */
 export const SENSITIVE_PORTS = [22, 5432, 3306, 1433, 3389];

@@ -3,7 +3,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 
 import { pool } from '../db/pool.js';
-import { MAX_ORDER_INDEX, RULE_ORDER_SQL, containsNul, recordPolicyVersionEditor } from '../lib/policy-editors.js';
+import { MAX_ORDER_INDEX, RULE_ORDER_SQL, containsNul, recordPolicySetChangeEditor, recordPolicyVersionEditor } from '../lib/policy-editors.js';
 import {
   INTERFACE_NAME_REGEX,
   INTERFACE_ROLE_REGEX,
@@ -564,7 +564,13 @@ export async function applyPolicy(
   const changes: string[] = [];
   if (scopeChanged) {
     const what = `scope: ${describeScope(currentScope, refs)} -> ${describeScope(policy.scope, refs)}`;
-    if (opts.updateScope) { await writeScope(client, set.id, policy.scope); scopeUpdated = true; changes.push(what); }
+    if (opts.updateScope) {
+      await writeScope(client, set.id, policy.scope);
+      // Whoever changes the scope may not approve the set's open versions (same rule as PUT /policy-sets/:id).
+      await recordPolicySetChangeEditor(client, set.id, opts.userId);
+      scopeUpdated = true;
+      changes.push(what);
+    }
     else {
       changes.push(`${what} (not applied: needs updateScope)`);
       warnings.push('The scope in the document differs from the policy set\'s current scope and was NOT changed (it decides which hosts a deployment targets). Apply with updateScope to change it.');

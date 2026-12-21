@@ -333,8 +333,14 @@ test('5: systemd: a retry after a cancel whose result was lost reports cancelled
 test('5: systemd: the cancelled marker is written BEFORE the timer is stopped; without it a gone timer is no success', { skip: !posix }, () => {
   const s = revertCancelScript('systemd:seg-u', '/m');
   assert.ok(s.indexOf("touch '/m.cancelled' || exit 1") < s.indexOf("systemctl stop 'seg-u.timer'"));
-  // timer gone, never cancelled by us, revert never fired -> not "cancelled" (the stop fails -> 1)
-  assert.equal(withFakeSystemctl((m) => revertCancelScript('systemd:seg-u', m), { stopFails: true }).run().status, 1);
+  // timer gone, never cancelled by us, revert never fired -> not "cancelled": lost (10), also on a retry
+  // (review 2026-12, 07-3: was 1, and the retry then answered 0 because the first attempt had written the marker)
+  const lost = withFakeSystemctl((m) => revertCancelScript('systemd:seg-u', m), { stopFails: true });
+  assert.equal(lost.run().status, REVERT_CANCEL_GONE_EXIT);
+  assert.equal(lost.run().status, REVERT_CANCEL_GONE_EXIT);
+  assert.ok(!fs.existsSync(revertCancelledFile(lost.marker)));
+  // a pending timer whose stop fails is a failed cancel
+  assert.equal(withFakeSystemctl((m) => revertCancelScript('systemd:seg-u', m), { units: { 'seg-u.timer': 'active' }, stopFails: true }).run().status, 1);
   // cancelled marker present but the timer is still pending (an earlier stop failed): stop again
   const f = withFakeSystemctl((m) => revertCancelScript('systemd:seg-u', m), { units: { 'seg-u.timer': 'active' }, pre: 'touch $M.cancelled' });
   assert.equal(f.run().status, 0);

@@ -237,6 +237,11 @@ function fakeDb(users) {
         updates.push('rotate');
         return { rowCount: u ? 1 : 0 };
       }
+      if (/to_regclass\('public\.api_tokens'\)/.test(sql)) return { rows: [{ present: true }] };
+      if (/UPDATE api_tokens SET revoked_at = now\(\) WHERE user_id = ANY/.test(sql)) {
+        updates.push(`revoke-tokens:${params[0].join(',')}`);
+        return { rowCount: 2 };
+      }
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -275,6 +280,9 @@ test('7: production start disables demo users and refuses or replaces admin123; 
   r = await checkProductionAccounts(db, { env: { SEGMENTRA_ADMIN_PASSWORD: 'a-long-production-password' }, enforce: true, bcrypt: fastBcrypt, log: quiet });
   assert.equal(r.ok, true);
   assert.deepEqual(r.adminsRotated, ['admin']);
+  // API tokens minted under the published password are revoked with it, for the rotated admin only.
+  assert.equal(r.apiTokensRevoked, 2);
+  assert.ok(db.updates.includes('revoke-tokens:22222222-0000-4000-8000-000000000001'), db.updates.join(' | '));
   assert.equal(await bcrypt.compare('a-long-production-password', db.users.find((u) => u.username === 'admin').hash), true);
   assert.equal(db.users.find((u) => u.username === 'ops').hash, other, 'a changed password is never touched');
 

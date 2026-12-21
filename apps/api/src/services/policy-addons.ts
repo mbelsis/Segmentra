@@ -3,7 +3,8 @@
  * approved version are ADDED to the ruleset of every host in its scope (TAG / VLAN / HOST_LIST), whatever policy that
  * host is deployed with: a project template's generated policy, or an ordinary one. A host still gets ONE Segmentra
  * ruleset per deployment: base rules, the deployed version's own rules, then the add-on rules (order indexes from
- * ADDON_ORDER_BASE, add-on sets in name order), so an add-on cannot override the policy it is added to.
+ * ADDON_ORDER_BASE or from after the highest own index, add-on sets in name order), so an add-on cannot override the
+ * policy it is added to.
  *
  * - Which add-on VERSIONS a deployment uses is fixed when it is created (deployments.addon_policy_version_ids: the
  *   newest approved version of every add-on set that has a target host in its scope) and checked again at run start
@@ -204,11 +205,24 @@ export function addonVersionsOfHost(ctx: AddonContext, hostId: string): AddonVer
   return mine ? ctx.versions.filter((v) => mine.has(v.versionId)) : [];
 }
 
-/** The add-on rule rows of one host: every applicable add-on's rules, numbered from ADDON_ORDER_BASE. */
-export function addonRowsForHost(ctx: AddonContext, hostId: string): any[] {
+/**
+ * The add-on rule rows of one host: every applicable add-on's rules, numbered from ADDON_ORDER_BASE, or from just
+ * after the highest order index of `ownRows` (the base and own rules the host is compiled with) when that is higher:
+ * rule order indexes go up to the int maximum and the compiler sorts by index alone, so add-on rules must be numbered
+ * after them to come after them. Every caller passes the rows it compiles with; for the usual policy (indexes below
+ * ADDON_ORDER_BASE) the numbering is what it always was.
+ */
+export function addonRowsForHost(ctx: AddonContext, hostId: string, ownRows: any[] = []): any[] {
+  const versions = addonVersionsOfHost(ctx, hostId);
+  if (versions.length === 0) return [];
+  let start = ADDON_ORDER_BASE;
+  for (const r of ownRows) {
+    const n = Number(r?.order_index);
+    if (Number.isFinite(n) && n + 1 > start) start = n + 1;
+  }
   const out: any[] = [];
-  for (const v of addonVersionsOfHost(ctx, hostId)) {
-    for (const r of ctx.rulesByVersion.get(v.versionId) ?? []) out.push({ ...r, order_index: ADDON_ORDER_BASE + out.length });
+  for (const v of versions) {
+    for (const r of ctx.rulesByVersion.get(v.versionId) ?? []) out.push({ ...r, order_index: start + out.length });
   }
   return out;
 }
@@ -268,7 +282,7 @@ async function sharedSetsOf(db: Queryable, ctx: AddonContext, rows: any[]): Prom
 export async function withAddons(
   db: Queryable, ctx: AddonContext, hostId: string, rows: any[], sharedSets: Record<string, string[]>
 ): Promise<{ rows: any[]; sets: Record<string, string[]>; addonRows: any[] }> {
-  const addonRows = addonRowsForHost(ctx, hostId);
+  const addonRows = addonRowsForHost(ctx, hostId, rows);
   if (addonRows.length === 0) {
     return { rows, sets: { ...sharedSets, ...(await sameProjectSets(db, rows, hostId)) }, addonRows };
   }

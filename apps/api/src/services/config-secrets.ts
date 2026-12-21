@@ -12,7 +12,7 @@ import type { PoolClient } from 'pg';
 
 import { pool } from '../db/pool.js';
 import { decryptBlob, encryptBlob } from './crypto.js';
-import { MASK_PREFIX, isMaskedValue, isSensitiveKey, maskConfigSecrets, maskUrlSecrets, mergeConfigSecrets } from './secret-mask.js';
+import { MASK_PREFIX, isMaskedValue, isSensitiveKey, maskConfigSecrets, maskSecret, maskUrlSecrets, mergeConfigSecrets } from './secret-mask.js';
 
 export type ConfigKind = 'integration' | 'notification_channel';
 
@@ -26,6 +26,32 @@ const TABLE: Record<ConfigKind, string> = {
 };
 
 type Queryable = Pick<PoolClient, 'query'>;
+
+/** Returned by an inTransaction callback to roll back without an error (for example: the row is gone, answer 404). */
+export const ROLLBACK = Symbol('rollback');
+
+/**
+ * Run `fn` in one transaction on its own connection. Used where an encrypted secret, the row that points to it and
+ * the audit event of the change must be stored together or not at all: a failure after the secret was replaced must
+ * not leave a new destination behind the old display copy with no audit event. Never do network I/O inside.
+ */
+export async function inTransaction<T>(fn: (db: PoolClient) => Promise<T | typeof ROLLBACK>): Promise<T | typeof ROLLBACK> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query(result === ROLLBACK ? 'ROLLBACK' : 'COMMIT');
+    return result;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/** No control characters (names are shown in lists, audit events and syslog; PostgreSQL text cannot store NUL). */
+export const NO_CONTROL_CHARS = /^[^\u0000-\u001f\u007f]*$/;
 
 export function parseConfigValue(raw: unknown): Record<string, any> {
   if (!raw) return {};
@@ -65,6 +91,20 @@ function keepMaskedUrls(merged: Record<string, any>, existing: Record<string, an
   }
 }
 
+/**
+ * URL keys of an incoming config that carry the mask marker without being the masked form of the stored URL: the
+ * masked display value was edited (for example its host). Saving it would store the marker as the path and leave a
+ * channel that silently fails, so the update is refused (400 masked_url_edited) and the full URL must be typed.
+ */
+function editedMaskedUrlKeys(existing: Record<string, any>, incoming: Record<string, any>, keys: readonly string[]): string[] {
+  return keys.filter((k) => typeof incoming[k] === 'string' && incoming[k].includes(MASK_PREFIX)
+    && !(typeof existing[k] === 'string' && (incoming[k] === existing[k] || incoming[k] === maskUrlSecrets(existing[k]))));
+}
+
+export function editedMaskedUrls(kind: ConfigKind, existing: Record<string, any>, incoming: Record<string, any>): string[] {
+  return editedMaskedUrlKeys(existing, incoming, kind === 'integration' ? INTEGRATION_URL_KEYS : CHANNEL_URL_KEYS);
+}
+
 /** Display copy of an integration config: sensitive keys and everything after the authority of URL keys masked. */
 export function maskIntegrationConfig(config: unknown): Record<string, any> {
   return maskUrlKeys(maskConfigSecrets(parseConfigValue(config)), INTEGRATION_URL_KEYS);
@@ -78,7 +118,8 @@ export function maskChannelConfig(config: unknown): Record<string, any> {
   }
   if (c.customHeaders && typeof c.customHeaders === 'object') {
     c.customHeaders = Object.fromEntries(
-      Object.entries(c.customHeaders).map(([k, v]) => [k, typeof v === 'string' && v.length > 0 && !v.startsWith(MASK_PREFIX) ? `${MASK_PREFIX}${v.slice(-4)}` : v])
+      // maskSecret: a short value (8 characters or fewer) is hidden entirely, never shown as its own "last 4".
+      Object.entries(c.customHeaders).map(([k, v]) => [k, typeof v === 'string' && v.length > 0 ? maskSecret(v) : v])
     );
   }
   return c;
@@ -151,9 +192,9 @@ export async function storeFullConfig(
   return { secretId: rows[0].id, displayConfig: maskConfigFor(kind, config) };
 }
 
-export async function deleteConfigSecret(secretId: string | null | undefined): Promise<void> {
+export async function deleteConfigSecret(secretId: string | null | undefined, db: Queryable = pool): Promise<void> {
   if (!secretId) return;
-  await pool.query(`DELETE FROM secret_store WHERE id = $1 AND type IN ('INTEGRATION_CONFIG', 'NOTIFICATION_CONFIG')`, [secretId]);
+  await db.query(`DELETE FROM secret_store WHERE id = $1 AND type IN ('INTEGRATION_CONFIG', 'NOTIFICATION_CONFIG')`, [secretId]);
 }
 
 /**
@@ -279,6 +320,19 @@ function keptSensitivePaths(existing: unknown, incoming: unknown, merged: unknow
     if (isSensitiveKey(k) && (typeof v === 'string' || typeof v === 'number') && v !== '') {
       const reEntered = inc !== null && k in inc && !isMaskedValue(inc[k]);
       if (!reEntered && ex[k] === v) out.push(path);
+    } else if (isSensitiveKey(k) && Array.isArray(v)) {
+      // A list of secrets: an element is kept when it is a stored one that was not typed again (it came back masked,
+      // or the list was omitted).
+      const exList: unknown[] = Array.isArray(ex[k]) ? ex[k] : [];
+      const incList: unknown[] | null = inc !== null && Array.isArray(inc[k]) ? inc[k] : null;
+      v.forEach((el, i) => {
+        if ((typeof el === 'string' || typeof el === 'number') && el !== '') {
+          const reEntered = incList !== null && incList.includes(el);
+          if (!reEntered && exList.includes(el)) out.push(`${path}[${i}]`);
+        } else if (el && typeof el === 'object') {
+          keptSensitivePaths(exList[i], incList ? incList[i] : undefined, el, `${path}[${i}]`, out);
+        }
+      });
     } else if (v && typeof v === 'object') {
       keptSensitivePaths(ex[k], inc ? inc[k] : undefined, v, path, out);
     }

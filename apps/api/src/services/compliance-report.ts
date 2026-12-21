@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
+import { ALLOW_SELF_APPROVAL_KEY } from './approval-setting.js';
 import { computeIotCoverage } from './iot-coverage.js';
 
 /**
@@ -63,7 +64,7 @@ export const PRIVILEGED_ACTION_PREFIX_RE = '^(USER_|SSH_CREDENTIAL_|K8S_CLUSTER_
 export const PRIVILEGED_ACTIONS = [
   'PASSWORD_CHANGE', 'BOOTSTRAP_ADMIN_CREATED', 'LDAP_USER_PROVISIONED', 'LDAP_ROLES_SYNCED', 'LDAP_SETTINGS_UPDATE',
   'AD_GROUP_ROLE_MAP_ADD', 'AD_GROUP_ROLE_MAP_DELETE', 'EXECUTOR_SETTING_UPDATE', 'MANAGEMENT_VLAN_UPDATE',
-  'MANAGEMENT_VLAN_SUBNET_CHANGE',
+  'MANAGEMENT_VLAN_SUBNET_CHANGE', 'APPROVAL_SETTING_UPDATE',
 ];
 const cap = <T>(rows: T[]): { rows: T[]; truncated: boolean } => ({ rows: rows.slice(0, LIST_LIMIT), truncated: rows.length > LIST_LIMIT });
 
@@ -166,6 +167,16 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
   const authByAction: Record<string, number> = Object.fromEntries(authEvents.map((r) => [r.action, r.n]));
   const authTotal = authEvents.reduce((n, r) => n + r.n, 0);
 
+  // Separation of duties (services/approval-setting.ts): whether authors may approve their own changes now, how many
+  // approvals in the period were recorded as self-approved, and how often the setting was changed in the period.
+  const selfApprovalSetting = (await q(`SELECT value FROM system_settings WHERE key = $1`, [ALLOW_SELF_APPROVAL_KEY]))[0]?.value === 'true';
+  const selfApprovalCounts = (await q(
+    `SELECT count(*) FILTER (WHERE action IN ('POLICY_APPROVE', 'DEPLOYMENT_APPROVED') AND metadata->>'selfApproved' = 'true')::int AS self_approved,
+            count(*) FILTER (WHERE action = 'APPROVAL_SETTING_UPDATE')::int AS setting_changes
+       FROM audit_events
+      WHERE timestamp >= $1 AND timestamp <= $2 AND action IN ('POLICY_APPROVE', 'DEPLOYMENT_APPROVED', 'APPROVAL_SETTING_UPDATE')`,
+    [p.from, p.to]))[0] ?? { self_approved: 0, setting_changes: 0 };
+
   // Access
   const users = await q(
     `SELECT u.username, u.is_active, u.last_login_at, u.created_at, COALESCE((SELECT array_agg(r.name ORDER BY r.name) FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = u.id), '{}') AS roles
@@ -256,6 +267,7 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
       requiringApproval: deps.filter((d) => d.requires_approval).length,
       failures: cap(depFailures.map((d) => ({ id: d.id, at: d.created_at, policySet: d.policy_set, version: d.version_number, status: d.status, failedHosts: d.failed_hosts, rollbacks: d.rollbacks, by: d.created_by }))),
     },
+    selfApproval: { allowed: selfApprovalSetting, approvalsInPeriod: selfApprovalCounts.self_approved ?? 0, settingChangesInPeriod: selfApprovalCounts.setting_changes ?? 0 },
     posture: { lastScanAt: scan?.created_at ?? null, scanAgeDays: scan ? days(now.getTime() - new Date(scan.created_at).getTime()) : null, summary: scanSummary },
     audit: { events: auditTotals.events, actors: auditTotals.actors, firstAt: auditTotals.first_at, lastAt: auditTotals.last_at, privilegedEvents: privileged, authEvents: authTotal, authByAction, byAction: auditByAction.map((r) => ({ action: r.action, count: r.n })) },
     access: { users: users.length, active: activeUsers.length, roleCounts, admins: roleCounts['admin'] ?? 0, ldapEnabled: !!ldap?.enabled, inactiveDays: p.inactiveUserDays, inactive: cap(inactiveUsers) },
@@ -268,6 +280,18 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
 }
 
 type Evidence = Awaited<ReturnType<typeof collectEvidence>>;
+
+/** Detail sentence of the self_approval metric (counts only, no names; exported for tests). */
+export function selfApprovalDetail(sa: { allowed: boolean; approvalsInPeriod: number; settingChangesInPeriod: number }): string {
+  const n = sa.approvalsInPeriod;
+  const approvals = `${n === 0 ? 'no' : n} self-approved ${n === 1 ? 'approval' : 'approvals'} in the period`;
+  const changes = sa.settingChangesInPeriod > 0 ? `; the setting was changed ${sa.settingChangesInPeriod} ${sa.settingChangesInPeriod === 1 ? 'time' : 'times'} in the period` : '';
+  return sa.allowed
+    ? `Users may approve their own changes (setting on); ${approvals}${changes}`
+    : n === 0
+      ? `Separation of duties is enforced; no self-approved changes in the period${changes}`
+      : `Separation of duties is enforced now (setting off); ${approvals}${changes}`;
+}
 
 // ---- metrics ----------------------------------------------------------------------------------------------------
 
@@ -285,7 +309,11 @@ export function buildMetrics(e: Evidence, p: ReportParams): Record<string, Metri
     e.policy.policySets === 0 ? 'no_data' : e.policy.notReviewed.rows.length === 0 ? 'ok' : 'attention',
     e.policy.policySets === 0 ? 'no policy sets defined' : `${e.policy.notReviewed.rows.length}${e.policy.notReviewed.truncated ? '+' : ''} of ${e.policy.policySets} policy sets have no approval in that time`);
   add('changes_approved', 'Policy versions approved in the period', e.changes.approvedInPeriod, 'info');
-  add('self_approvals', 'Versions approved by someone who edited or submitted them', e.changes.selfApproved, e.changes.selfApproved === 0 ? 'ok' : 'attention', 'Segmentra refuses these; any number above zero needs explaining');
+  add('self_approvals', 'Versions approved by someone who edited or submitted them', e.changes.selfApproved, e.changes.selfApproved === 0 ? 'ok' : 'attention',
+    e.selfApproval?.allowed ? 'allowed by the self-approval setting; see the measurement on separation of duties' : 'Segmentra refuses these while the self-approval setting is off; any number above zero needs explaining');
+  // Evidence without this part (older callers) is read as "setting off, nothing recorded".
+  const sa = e.selfApproval ?? { allowed: false, approvalsInPeriod: 0, settingChangesInPeriod: 0 };
+  add('self_approval', 'Separation of duties: self-approved policy versions and deployments in the period', sa.approvalsInPeriod, !sa.allowed && sa.approvalsInPeriod === 0 ? 'ok' : 'attention', selfApprovalDetail(sa));
   add('pending_old', 'Approvals waiting more than 7 days', e.changes.pendingOlderThan7d, e.changes.pendingOlderThan7d === 0 ? 'ok' : 'attention');
   add('high_risk_approved', 'High-risk versions approved in the period', e.changes.highRiskApproved, 'info');
   add('deployments_failed', 'Deployments with failed hosts in the period', e.deployments.withFailedHosts, e.deployments.withFailedHosts === 0 ? 'ok' : 'attention', `${e.deployments.total} deployments, ${e.deployments.rollbacks} automatic rollbacks`);
@@ -343,11 +371,11 @@ export const FRAMEWORKS: FrameworkDef[] = [
     id: 'pci-dss-4', name: 'PCI DSS', version: 'v4.0',
     controls: [
       { id: '1.2.1', title: 'Configuration standards for network security controls are defined and maintained', note: 'Approved, versioned policy sets deployed to the hosts', metrics: ['coverage', 'policy_sets_reviewed'], requires: ['coverage', 'policy_sets_reviewed'] },
-      { id: '1.2.2', title: 'Changes to network connections and security control configurations are approved and managed', note: 'Approval workflow with separation of duties; deployments and rollbacks recorded', metrics: ['changes_approved', 'self_approvals', 'pending_old', 'high_risk_approved'] },
+      { id: '1.2.2', title: 'Changes to network connections and security control configurations are approved and managed', note: 'Approval workflow with separation of duties; deployments and rollbacks recorded', metrics: ['changes_approved', 'self_approvals', 'self_approval', 'pending_old', 'high_risk_approved'] },
       { id: '1.2.7', title: 'Network security control configurations are reviewed at least once every six months', note: 'Policy sets without a recent approval are listed', metrics: ['policy_sets_reviewed'] },
       { id: '1.3.1', title: 'Inbound traffic to the cardholder data environment is restricted', note: 'Segmentra policies recorded as deployed to the managed hosts; whether they are in force is only verified by the live drift check', metrics: ['coverage', 'stale_hosts', 'drift'], requires: ['coverage', 'drift'] },
       { id: '1.3.2', title: 'Outbound traffic from the cardholder data environment is restricted', note: '', metrics: [], gap: 'Segmentra enforces inbound default-deny. Outbound traffic is allowed unless explicit OUT rules exist, and there is no outbound default-deny.' },
-      { id: '6.5.1', title: 'Changes to system components follow change-control procedures', note: 'Same evidence as 1.2.2', metrics: ['changes_approved', 'self_approvals', 'deployments_failed'] },
+      { id: '6.5.1', title: 'Changes to system components follow change-control procedures', note: 'Same evidence as 1.2.2', metrics: ['changes_approved', 'self_approvals', 'self_approval', 'deployments_failed'] },
       { id: '8.2.6', title: 'Inactive user accounts are removed or disabled', note: 'Accounts without a recent login are listed', metrics: ['inactive_users'] },
       { id: '10.2.1', title: 'Audit logs capture user access and administrative actions', note: 'Audit trail of logins, failed logins, changes, approvals, deployments and credential changes', metrics: ['audit_events', 'auth_events'], partialUnless: 'auth_events', partialGap: AUTH_LOGGING_GAP },
     ],
@@ -358,8 +386,8 @@ export const FRAMEWORKS: FrameworkDef[] = [
       { id: 'A.8.20', title: 'Networks security', note: 'Host firewall policies deployed and verified (live drift check)', metrics: ['coverage', 'stale_hosts', 'drift'], requires: ['coverage', 'drift'] },
       { id: 'A.8.22', title: 'Segregation of networks', note: 'Policies scoped by tag or VLAN; IoT/OT assets behind gateways; Kubernetes NetworkPolicies', metrics: ['coverage', 'iot_unprotected', 'iot_coverage', 'k8s_drift'], requires: ['coverage'] },
       { id: 'A.8.9', title: 'Configuration management', note: 'Versioned configuration, drift detection, staleness', metrics: ['stale_hosts', 'drift', 'k8s_drift'], requires: ['stale_hosts', 'drift'] },
-      { id: 'A.8.32', title: 'Change management', note: 'Approvals, separation of duties, deployment outcomes', metrics: ['changes_approved', 'self_approvals', 'pending_old', 'deployments_failed'] },
-      { id: 'A.5.3', title: 'Segregation of duties', note: 'The author of a version cannot approve it', metrics: ['self_approvals'] },
+      { id: 'A.8.32', title: 'Change management', note: 'Approvals, separation of duties, deployment outcomes', metrics: ['changes_approved', 'self_approvals', 'self_approval', 'pending_old', 'deployments_failed'] },
+      { id: 'A.5.3', title: 'Segregation of duties', note: 'Whether the author of a change may approve it (a setting, off by default) and how often that happened', metrics: ['self_approvals', 'self_approval'] },
       { id: 'A.8.2', title: 'Privileged access rights', note: 'Administrator accounts and credential rotation', metrics: ['admins', 'old_credentials', 'inactive_users'] },
       { id: 'A.8.15', title: 'Logging', note: 'Audit trail of user access and administrative actions', metrics: ['audit_events', 'auth_events'], partialUnless: 'auth_events', partialGap: AUTH_LOGGING_GAP },
       { id: 'A.8.16', title: 'Monitoring activities', note: '', metrics: [], gap: 'Segmentra records changes, not network traffic. Continuous monitoring of allowed and blocked connections is not provided (firewall learning runs on demand only).' },
@@ -372,7 +400,7 @@ export const FRAMEWORKS: FrameworkDef[] = [
       { id: 'CC6.3', title: 'Access is granted, modified and removed using role-based, least-privilege principles', note: 'Roles viewer, operator, approver, admin; inactive accounts listed', metrics: ['active_users', 'inactive_users'] },
       { id: 'CC6.6', title: 'Boundary protection against threats from outside the system', note: 'Host firewall policies deployed by Segmentra; IoT and Kubernetes segmentation', metrics: ['coverage', 'iot_unprotected', 'iot_coverage', 'iot_cleartext', 'k8s_tls'], requires: ['coverage'] },
       { id: 'CC7.2', title: 'Components are monitored for anomalies and security events', note: 'Security audit scans of the policy set and drift detection (not traffic monitoring)', metrics: ['security_scan_age', 'security_critical', 'drift'] },
-      { id: 'CC8.1', title: 'Changes are authorised, designed, tested, approved and implemented', note: 'Approval workflow, impact analysis, canary deployments, rollbacks', metrics: ['changes_approved', 'self_approvals', 'high_risk_approved', 'deployments_failed'] },
+      { id: 'CC8.1', title: 'Changes are authorised, designed, tested, approved and implemented', note: 'Approval workflow, impact analysis, canary deployments, rollbacks', metrics: ['changes_approved', 'self_approvals', 'self_approval', 'high_risk_approved', 'deployments_failed'] },
     ],
   },
   {
@@ -382,7 +410,7 @@ export const FRAMEWORKS: FrameworkDef[] = [
       { id: '164.312(b)', title: 'Audit controls: record and examine activity in systems', note: 'Audit trail with actor, time, source address and details, including logins', metrics: ['audit_events', 'auth_events'], partialUnless: 'auth_events', partialGap: AUTH_LOGGING_GAP },
       { id: '164.312(c)(1)', title: 'Integrity: protect information from improper alteration', note: 'Configuration integrity of the firewall rules (drift detection)', metrics: ['drift', 'stale_hosts'], requires: ['drift'] },
       { id: '164.308(a)(1)(ii)(D)', title: 'Information system activity review', note: 'Security audit scans and audit events (including logins) can be reviewed', metrics: ['security_scan_age', 'audit_events', 'auth_events'], partialUnless: 'auth_events', partialGap: AUTH_LOGGING_GAP },
-      { id: '164.308(a)(4)', title: 'Information access management', note: 'Roles, approvals, separation of duties', metrics: ['active_users', 'self_approvals', 'inactive_users'] },
+      { id: '164.308(a)(4)', title: 'Information access management', note: 'Roles, approvals, separation of duties', metrics: ['active_users', 'self_approvals', 'self_approval', 'inactive_users'] },
       { id: '164.312(e)(1)', title: 'Transmission security', note: '', metrics: [], gap: 'Segmentra restricts who can connect, it does not encrypt or inspect traffic. Transmission security needs other controls.' },
     ],
   },
@@ -438,12 +466,23 @@ export async function buildReport(p: ReportParams, who: { username: string }, no
     frameworks,
     evidence,
   };
-  const summary = {
-    frameworks: frameworks.map((f) => ({ id: f.id, name: f.name, ...f.summary })),
-    attentionMetrics: Object.values(metrics).filter((x) => x.status === 'attention').length,
-    hosts: { enabled: evidence.inventory.hostsEnabled, managed: evidence.inventory.managed, unmanaged: evidence.inventory.unmanaged, stale: evidence.inventory.stale },
-  };
+  const summary = summaryFromContent(content)!;
   return { content, summary, sha256: contentHash(content), hmac: contentHmac(content) };
+}
+
+/**
+ * The summary shown in the report list and detail, derived from the report content. The detail route uses it on the
+ * stored snapshot, so the summary it returns is covered by the integrity check (the `summary` column is not).
+ * null when the content does not have the expected parts.
+ */
+export function summaryFromContent(content: any): { frameworks: any[]; attentionMetrics: number; hosts: { enabled: number; managed: number; unmanaged: number; stale: number } } | null {
+  const inv = content?.evidence?.inventory;
+  if (!Array.isArray(content?.frameworks) || !Array.isArray(content?.metrics) || !inv) return null;
+  return {
+    frameworks: content.frameworks.map((f: any) => ({ id: f.id, name: f.name, ...f.summary })),
+    attentionMetrics: content.metrics.filter((x: any) => x?.status === 'attention').length,
+    hosts: { enabled: inv.hostsEnabled, managed: inv.managed, unmanaged: inv.unmanaged, stale: inv.stale },
+  };
 }
 
 // ---- integrity ----------------------------------------------------------------------------------------------------
@@ -500,6 +539,7 @@ export type ReportIntegrity = {
  */
 export const INTEGRITY_SCOPE =
   'The SHA-256 and HMAC cover the stored report content (the JSON snapshot: metrics, controls and evidence). They do not cover the title, '
+  + 'not the summary, period and author shown in the list of reports (an opened report takes them from the content), '
   + 'and not the audit_events CSV dataset, which is regenerated from the audit log at download time.';
 
 const hexEqual = (a: string, b: string) => {
@@ -568,6 +608,9 @@ export const CSV_DATASETS = ['controls', 'metrics', 'hosts', 'changes', 'deploym
 /** Datasets with account and SSH credential details: admins only (the metrics and control statuses stay visible to all). */
 export const ADMIN_ONLY_DATASETS: readonly string[] = ['users_inactive', 'credentials'];
 
+/** Metrics whose detail text lists the accounts per role (admins only). */
+const ROLE_COUNT_METRICS: readonly string[] = ['active_users'];
+
 /** Placeholder for a detail section that is shown to admins only. */
 const REDACTED_ROWS = { rows: [] as unknown[], truncated: false, redacted: true };
 
@@ -590,6 +633,16 @@ export function redactReportContent(content: any, isAdmin: boolean): any {
     ev.credentials.older = { ...REDACTED_ROWS };
     ev.credentials.all = { ...REDACTED_ROWS };
     ev.credentials.redacted = true;
+  }
+  // The role counts are also the detail text of the active_users metric, which is copied into every control using it.
+  const blank = (m: any) => {
+    if (m && ROLE_COUNT_METRICS.includes(m.id)) delete m.detail;
+  };
+  for (const m of Array.isArray(copy.metrics) ? copy.metrics : []) blank(m);
+  for (const f of Array.isArray(copy.frameworks) ? copy.frameworks : []) {
+    for (const c of Array.isArray(f?.controls) ? f.controls : []) {
+      for (const m of Array.isArray(c?.metrics) ? c.metrics : []) blank(m);
+    }
   }
   return copy;
 }
@@ -640,6 +693,13 @@ export async function csvDataset(content: any, dataset: string, reportRow: { per
 
 // ---- HTML ---------------------------------------------------------------------------------------------------------
 
+/**
+ * Policy of the printable report: no scripts, no external resources, no forms, no <base>. Sent as the response header
+ * and repeated as the first element of <head>, because the UI opens the page as a blob: URL, which does not get the
+ * response header (it inherits the application's policy where there is one; the development server has none).
+ */
+export const REPORT_HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+
 const esc = (v: unknown) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 const fmtDate = (v: unknown) => (v ? esc(new Date(String(v)).toISOString().replace('T', ' ').slice(0, 16) + ' UTC') : '-');
 
@@ -651,17 +711,17 @@ export function renderHtml(r: { id: string; title: string; content_sha256: strin
   const table = (cols: Array<[string, (row: any) => unknown]>, rows: any[], max = 50, emptyText = 'None') =>
     rows.length === 0
       ? `<p class="muted">${esc(emptyText)}</p>`
-      : `<table><thead><tr>${cols.map(([h]) => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.slice(0, max).map((row) => `<tr>${cols.map(([, f]) => `<td>${esc(f(row))}</td>`).join('')}</tr>`).join('')}</tbody></table>${rows.length > max ? `<p class="muted">${rows.length - max} more rows: see the CSV dataset.</p>` : ''}`;
+      : `<table><thead><tr>${cols.map(([h]) => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.slice(0, max).map((row) => `<tr>${cols.map(([, f]) => `<td>${esc(f(row))}</td>`).join('')}</tr>`).join('')}</tbody></table>${rows.length > max ? `<p class="muted">${esc(rows.length - max)} more rows: see the CSV dataset.</p>` : ''}`;
   const ev = content.evidence;
   const badge = (s: string) => `<span class="b ${esc(s)}">${esc(({ evidence: 'Evidence', attention: 'Attention', gap: 'Not covered', ok: 'OK', info: 'Info', partial: 'Partial', not_assessed: 'Not assessed', no_data: 'No data' } as Record<string, string>)[s] ?? s)}</span>`;
   const fw = content.frameworks.map((f: any) => `
     <h2>${esc(f.name)} <small>${esc(f.version)}</small></h2>
-    <p class="muted">${f.summary.evidence} with supporting evidence, ${f.summary.partial ?? 0} partly evidenced, ${f.summary.attention} need attention, ${(f.summary.notAssessed ?? 0) + (f.summary.noData ?? 0)} not assessed or without data, ${f.summary.gap} not covered by Segmentra.</p>
+    <p class="muted">${esc(f.summary.evidence)} with supporting evidence, ${esc(f.summary.partial ?? 0)} partly evidenced, ${esc(f.summary.attention)} need attention, ${esc((f.summary.notAssessed ?? 0) + (f.summary.noData ?? 0))} not assessed or without data, ${esc(f.summary.gap)} not covered by Segmentra.</p>
     <table><thead><tr><th>Control</th><th>Requirement (summary)</th><th>Status</th><th>Segmentra evidence</th></tr></thead><tbody>
     ${f.controls.map((c: any) => `<tr><td class="nowrap">${esc(c.id)}</td><td>${esc(c.title)}</td><td>${badge(c.status)}</td><td>${
       c.status === 'gap' ? esc(c.gap) : `${c.gap ? `<p class="muted">${esc(c.gap)}</p>` : ''}${esc(c.note)}<ul>${c.metrics.map((m: Metric) => `<li>${badge(m.status)} ${esc(m.label)}: <strong>${esc(m.value ?? 'n/a')}</strong>${m.detail ? ` <span class="muted">(${esc(m.detail)})</span>` : ''}</li>`).join('')}</ul>`}</td></tr>`).join('')}
     </tbody></table>`).join('');
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  return `<!doctype html><html lang="en"><head><meta http-equiv="Content-Security-Policy" content="${esc(REPORT_HTML_CSP)}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(r.title)}</title>
 <style>
  :root{color-scheme:light dark;--bg:#fdfcf9;--fg:#2b2118;--mut:#78644e;--line:#e0d6c6;--ok:#3f5a26;--att:#a63d2f;--gap:#6b5a45;--card:#f7f4ef}
@@ -681,11 +741,11 @@ SHA-256 <code>${esc(r.content_sha256)}</code> · integrity ${intact ? `<span cla
 <span class="muted">${esc(INTEGRITY_SCOPE)}</span></p>
 <div class="note">${esc(content.disclaimer)}</div>
 <div class="cards">
- <div class="card"><strong>${ev.inventory.managed}/${ev.inventory.hostsEnabled}</strong>hosts under a deployed policy</div>
- <div class="card"><strong>${ev.changes.approvedInPeriod}</strong>versions approved in the period</div>
- <div class="card"><strong>${ev.changes.selfApproved}</strong>self-approvals</div>
- <div class="card"><strong>${ev.audit.events}</strong>audit events</div>
- <div class="card"><strong>${ev.iot.unprotected.rows.length}/${ev.iot.assets}</strong>IoT assets without a gateway</div>
+ <div class="card"><strong>${esc(ev.inventory.managed)}/${esc(ev.inventory.hostsEnabled)}</strong>hosts under a deployed policy</div>
+ <div class="card"><strong>${esc(ev.changes.approvedInPeriod)}</strong>versions approved in the period</div>
+ <div class="card"><strong>${esc(ev.changes.selfApproved)}</strong>self-approvals</div>
+ <div class="card"><strong>${esc(ev.audit.events)}</strong>audit events</div>
+ <div class="card"><strong>${esc(ev.iot.unprotected.rows.length)}/${esc(ev.iot.assets)}</strong>IoT assets without a gateway</div>
 </div>
 ${fw}
 <h2>Measurements</h2>
@@ -697,26 +757,26 @@ ${table([['Host', (h) => h.hostname], ['Last deployed', (h) => fmtDate(h.lastDep
 <h2>Policy sets not approved recently</h2>
 ${table([['Policy set', (s) => s.name], ['Last approved', (s) => fmtDate(s.lastApprovedAt)], ['Days', (s) => s.ageDays ?? 'never']], ev.policy.notReviewed.rows, 50, `All policy sets were approved within ${content.parameters.reviewDays} days.`)}
 <h2>Changes in the period</h2>
-<p class="muted">${ev.changes.versionsTouched} versions submitted, approved or rejected; ${ev.changes.approvedInPeriod} approved (average ${ev.changes.avgApprovalHours ?? 'n/a'} h from submission); ${ev.changes.highRiskApproved} high-risk; ${ev.changes.pendingNow} waiting now.</p>
+<p class="muted">${esc(ev.changes.versionsTouched)} versions submitted, approved or rejected; ${esc(ev.changes.approvedInPeriod)} approved (average ${esc(ev.changes.avgApprovalHours ?? 'n/a')} h from submission); ${esc(ev.changes.highRiskApproved)} high-risk; ${esc(ev.changes.pendingNow)} waiting now.${ev.selfApproval ? ` ${esc(selfApprovalDetail(ev.selfApproval))}.` : ''}</p>
 ${table([['Policy set', (c) => c.policySet], ['Ver.', (c) => c.version], ['Status', (c) => c.status], ['Submitted by', (c) => c.submittedBy], ['Approved by', (c) => c.approvedBy], ['Approved', (c) => fmtDate(c.approvedAt)], ['High risk', (c) => (c.highRisk ? 'yes' : '')], ['Self-approved', (c) => (c.selfApproved ? 'YES' : '')]], ev.changes.rows.rows, 40)}
 <h2>Deployments with failures</h2>
-<p class="muted">${ev.deployments.total} deployments in the period (${Object.entries(ev.deployments.byStatus).map(([k, v]) => `${esc(k)}: ${v}`).join(', ') || 'none'}); ${ev.deployments.rollbacks} automatic rollbacks.</p>
+<p class="muted">${esc(ev.deployments.total)} deployments in the period (${Object.entries(ev.deployments.byStatus).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(', ') || 'none'}); ${esc(ev.deployments.rollbacks)} automatic rollbacks.</p>
 ${table([['When', (d) => fmtDate(d.at)], ['Policy', (d) => `${d.policySet} v${d.version}`], ['Status', (d) => d.status], ['Failed hosts', (d) => d.failedHosts], ['Rollbacks', (d) => d.rollbacks], ['By', (d) => d.by]], ev.deployments.failures.rows, 40, 'No failed deployments in the period.')}
 <h2>IoT / OT protection</h2>
-<p class="muted">${ev.iot.assets} enabled assets and ${ev.iot.gateways} gateways. Protected = every assigned gateway was deployed after the assignment (derived from Segmentra's records, not a live check). ${Object.entries(ev.iot.coverage.summary).map(([k, v]) => `${esc(k)}: ${v}`).join(', ')}.</p>
+<p class="muted">${esc(ev.iot.assets)} enabled assets and ${esc(ev.iot.gateways)} gateways. Protected = every assigned gateway was deployed after the assignment (derived from Segmentra's records, not a live check). ${Object.entries(ev.iot.coverage.summary).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(', ')}.</p>
 ${table([['Zone', (z) => z.zone], ['Assets', (z) => z.assets], ['Protected', (z) => z.PROTECTED], ['Deploy pending', (z) => z.PENDING_DEPLOY], ['Gateway not deployed', (z) => z.GATEWAY_NOT_DEPLOYED], ['No IP', (z) => z.NO_IP], ['No gateway', (z) => z.NO_GATEWAY]], ev.iot.coverage.zones, 50, 'No IoT assets are registered.')}
 ${table([['Asset', (a) => a.name], ['Type', (a) => a.type], ['Criticality', (a) => a.criticality], ['Zone', (a) => a.zone], ['IP', (a) => a.ip], ['State', (a) => a.state], ['Gateways', (a) => a.gateways]], ev.iot.coverageRows.rows.filter((a: any) => a.state !== 'PROTECTED'), 50, ev.iot.assets === 0 ? '' : 'Every enabled IoT asset is protected.')}
 ${ev.iot.coverageRows.rows.some((a: any) => a.cleartext) ? `<p class="muted">Assets that allow cleartext protocols (no encryption or authentication by design):</p>${table([['Asset', (a) => a.name], ['Zone', (a) => a.zone], ['Cleartext protocols allowed', (a) => a.cleartext]], ev.iot.coverageRows.rows.filter((a: any) => a.cleartext), 50)}` : ''}
 <h2>Access and credentials</h2>
-<p class="muted">${ev.access.active} active accounts${ev.access.redacted ? '' : ` (${Object.entries(ev.access.roleCounts).map(([k, v]) => `${esc(k)}: ${v}`).join(', ')})`}; directory login ${ev.access.ldapEnabled ? 'enabled' : 'not enabled'}; ${ev.credentials.ssh} SSH credentials.</p>
+<p class="muted">${esc(ev.access.active)} active accounts${ev.access.redacted ? '' : ` (${Object.entries(ev.access.roleCounts).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(', ')})`}; directory login ${ev.access.ldapEnabled ? 'enabled' : 'not enabled'}; ${esc(ev.credentials.ssh)} SSH credentials.</p>
 ${ev.access.redacted || ev.credentials.redacted ? '<p class="muted">Account and SSH credential details are shown to administrators only; the counts are in the measurements above.</p>' : `${table([['Account', (u) => u.username], ['Roles', (u) => (u.roles ?? []).join(', ')], ['Last login', (u) => (u.neverLoggedIn ? 'never' : fmtDate(u.lastLoginAt))], ['Days', (u) => u.ageDays]], ev.access.inactive.rows, 30, `No active account is inactive for more than ${content.parameters.inactiveUserDays} days.`)}
 ${table([['SSH credential', (c) => c.name], ['Method', (c) => c.auth], ['Scope', (c) => c.scope], ['Secret age (days)', (c) => c.ageDays]], ev.credentials.older.rows, 30, `No SSH credential is older than ${content.parameters.credentialMaxAgeDays} days.`)}`}
 <h2>Kubernetes and Docker Swarm</h2>
-<p class="muted">${ev.kubernetes.clusters} Kubernetes clusters (${ev.kubernetes.withCredentials} with stored credentials, ${ev.kubernetes.tlsNotVerified} with TLS verification disabled, ${ev.kubernetes.cniUnknown} with an unknown CNI); policies: ${Object.entries(ev.kubernetes.policiesByStatus).map(([k, v]) => `${esc(k)} ${v}`).join(', ') || 'none'}; ${ev.kubernetes.driftedPolicies} drifted at the last check.<br>
-${ev.swarm.nodes} Docker Swarm nodes${ev.swarm.nodes ? ` (${ev.swarm.withPublishedPortEnforcement} enforcing policy on published ports)` : ''}.</p>
-${ev.drift ? `<h2>Live drift check</h2><p class="muted">${esc(ev.drift.checked)} hosts read over SSH: ${Object.entries(ev.drift.counts).map(([k, v]) => `${esc(k)} ${v}`).join(', ')}.</p>${table([['Host', (d) => d.hostname], ['Status', (d) => d.status], ['Message', (d) => d.message ?? d.error ?? '']], ev.drift.hosts.filter((d: any) => d.status !== 'compliant'), 50, 'Every checked host matches its last deployment.')}` : ''}
+<p class="muted">${esc(ev.kubernetes.clusters)} Kubernetes clusters (${esc(ev.kubernetes.withCredentials)} with stored credentials, ${esc(ev.kubernetes.tlsNotVerified)} with TLS verification disabled, ${esc(ev.kubernetes.cniUnknown)} with an unknown CNI); policies: ${Object.entries(ev.kubernetes.policiesByStatus).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(', ') || 'none'}; ${esc(ev.kubernetes.driftedPolicies)} drifted at the last check.<br>
+${esc(ev.swarm.nodes)} Docker Swarm nodes${ev.swarm.nodes ? ` (${esc(ev.swarm.withPublishedPortEnforcement)} enforcing policy on published ports)` : ''}.</p>
+${ev.drift ? `<h2>Live drift check</h2><p class="muted">${esc(ev.drift.checked)} hosts read over SSH: ${Object.entries(ev.drift.counts).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(', ')}.</p>${table([['Host', (d) => d.hostname], ['Status', (d) => d.status], ['Message', (d) => d.message ?? d.error ?? '']], ev.drift.hosts.filter((d: any) => d.status !== 'compliant'), 50, 'Every checked host matches its last deployment.')}` : ''}
 <h2>Audit trail</h2>
-<p class="muted">${ev.audit.events} events by ${ev.audit.actors} users between ${fmtDate(ev.audit.firstAt)} and ${fmtDate(ev.audit.lastAt)}; ${ev.audit.privilegedEvents} administrative or credential events; ${esc(ev.audit.authEvents ?? 'n/a')} authentication events. The full list is the <code>audit_events</code> CSV dataset (regenerated at download, at most ${AUDIT_CSV_MAX_ROWS} events, not covered by the integrity values).</p>
+<p class="muted">${esc(ev.audit.events)} events by ${esc(ev.audit.actors)} users between ${fmtDate(ev.audit.firstAt)} and ${fmtDate(ev.audit.lastAt)}; ${esc(ev.audit.privilegedEvents)} administrative or credential events; ${esc(ev.audit.authEvents ?? 'n/a')} authentication events. The full list is the <code>audit_events</code> CSV dataset (regenerated at download, at most ${AUDIT_CSV_MAX_ROWS} events, not covered by the integrity values).</p>
 ${table([['Action', (a) => a.action], ['Events', (a) => a.count]], ev.audit.byAction, 30)}
 <p class="muted">Generated by Segmentra. Save as PDF from the browser's print dialog.</p>
 </body></html>`;

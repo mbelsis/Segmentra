@@ -2,13 +2,25 @@
  * Project template auto-update (migration 068). A project template with `auto_update` on lets Segmentra create, by
  * itself, the deployments that only bring firewalls in line with today's inventory:
  *
- *   - `outdated` hosts: their address lists changed because a server joined, left or changed address;
- *   - `new` hosts: a server joined a selected project and has no rules from the template yet.
+ *   - `outdated` hosts: the version they run compiles differently today. Usually their address lists changed because
+ *     a server joined, left or changed address. The out-of-date check cannot tell the cause, so this also covers a
+ *     changed management VLAN, a changed setting of the host itself (SSH port, interfaces, Docker) and a Segmentra
+ *     upgrade that changes compiler output. Those are redeployed too, bounded only by `auto_update_max_hosts`: after
+ *     an upgrade that changes the output for more hosts than the limit, nothing is deployed and a person decides;
+ *   - `new` hosts: a server joined a selected project and has no policy at all, or its current policy comes from
+ *     another generated set of this same project template.
  *
- * It never deploys a newer policy version (rule changes stay a person's click), and it bypasses nothing: every
- * deployment goes through `createDeploymentRecord`, the code behind POST /deployments. One that needs no approval is
- * handed to the scheduler, which starts it with its usual checks; one that needs an approval (new servers joined after
- * the policy was approved, high-risk policies) is only created and waits.
+ * It never rolls out rule changes. Left to a person's click, always:
+ *   - a newer version of the generated policy set (`newer_version`);
+ *   - a new baseline (base) version or a new add-on version: a host whose current deployment recorded another base
+ *     version or other add-on versions than a deployment created today would use (`rulesChanged`);
+ *   - a host whose current policy comes from a policy set outside this project template (`runsOtherPolicy`), for
+ *     example a temporary incident policy or the set of another project template. That also keeps two templates that
+ *     cover the same server from redeploying it in turns.
+ *
+ * It bypasses nothing: every deployment goes through `createDeploymentRecord`, the code behind POST /deployments. One
+ * that needs no approval is handed to the scheduler, which starts it with its usual checks; one that needs an approval
+ * (new servers joined after the policy was approved, high-risk policies) is only created and waits.
  *
  * Guards: off by default; only an admin turns it on and deployments are created on that admin's behalf (the run stops
  * when that user is no longer an active admin); more hosts than `auto_update_max_hosts` in one run means nothing is
@@ -46,19 +58,29 @@ export interface AutoUpdatePlan {
   overLimit: boolean;
   /** hosts left to a person: their last deployment of this version failed or was cancelled */
   notRetried: string[];
+  /** hosts left to a person: redeploying them would roll out a new baseline or add-on version */
+  rulesChanged: string[];
+  /** hosts left to a person: their current policy comes from a policy set outside this project template */
+  otherPolicy: string[];
 }
 
 /** What one run would deploy (pure, for tests). `serverNames` is the overview's list. */
 export function planAutoUpdate(serverNames: any[], maxHosts: number): AutoUpdatePlan {
   const jobs: AutoUpdateJob[] = [];
   const notRetried: string[] = [];
+  const rulesChanged: string[] = [];
+  const otherPolicy: string[] = [];
   let total = 0;
   for (const n of serverNames) {
     if (!n.deployable || !n.policySet) continue;
     const byKind: Record<'update' | 'new', any[]> = { update: [], new: [] };
     for (const h of n.hosts ?? []) {
       const kind = h.rollout === 'outdated' ? 'update' : h.rollout === 'new' ? 'new' : null;
-      if (!kind || h.openDeployment) continue;
+      if (!kind) continue;
+      // Never a rule change, never over a policy from elsewhere: both stay a person's click (see the header).
+      if (kind === 'update' && h.rulesChanged) { rulesChanged.push(h.hostname); continue; }
+      if (kind === 'new' && h.runsOtherPolicy) { otherPolicy.push(h.hostname); continue; }
+      if (h.openDeployment) continue;
       if (h.lastAttemptFailed) { notRetried.push(h.hostname); continue; }
       byKind[kind].push(h);
     }
@@ -71,7 +93,7 @@ export function planAutoUpdate(serverNames: any[], maxHosts: number): AutoUpdate
       });
     }
   }
-  return { jobs, total, overLimit: total > maxHosts, notRetried };
+  return { jobs, total, overLimit: total > maxHosts, notRetried, rulesChanged, otherPolicy };
 }
 
 export interface AutoUpdateRunResult {
@@ -102,9 +124,11 @@ export async function runBlueprintAutoUpdate(blueprintId: string): Promise<AutoU
   } else {
     const overview = await blueprintOverview(pool, row.id);
     const plan = planAutoUpdate(overview?.serverNames ?? [], Number(row.auto_update_max_hosts));
-    const left = plan.notRetried.length
-      ? ` Left to a person, because their last deployment failed or was cancelled: ${short(plan.notRetried)}.`
-      : '';
+    const left = [
+      plan.notRetried.length ? ` Left to a person, because their last deployment failed or was cancelled: ${short(plan.notRetried)}.` : '',
+      plan.rulesChanged.length ? ` Left to a person, because the baseline or an add-on policy changed (rule changes are never deployed automatically): ${short(plan.rulesChanged)}.` : '',
+      plan.otherPolicy.length ? ` Left to a person, because they run a policy that is not from this project template: ${short(plan.otherPolicy)}.` : ''
+    ].join('');
     if (plan.total === 0) {
       result = `Nothing to deploy.${left}`;
     } else if (plan.overLimit) {
@@ -113,7 +137,7 @@ export async function runBlueprintAutoUpdate(blueprintId: string): Promise<AutoU
       const { createDeploymentRecord } = await import('../routes/deployments.js');
       const parts: string[] = [];
       for (const job of plan.jobs) {
-        const label = `${job.policySetName} v${job.versionNumber} (${job.kind === 'new' ? 'new servers' : 'address lists'}: ${short(job.hostnames)})`;
+        const label = `${job.policySetName} v${job.versionNumber} (${job.kind === 'new' ? 'new servers' : 'out of date'}: ${short(job.hostnames)})`;
         try {
           const r = await createDeploymentRecord(
             { policyVersionId: job.policyVersionId, mode: 'FULL', targetQuery: { hosts: job.hostIds, tags: [], vlans: [] }, expiryAction: 'NOTIFY_ONLY' },

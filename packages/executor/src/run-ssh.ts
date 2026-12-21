@@ -267,8 +267,9 @@ export function revertCancelledFile(marker: string): string {
  * again after an earlier run whose result was lost (SSH session dropped) gives the same answer.
  * Exit 0 = cancelled before it fired (now, or by an earlier run: the cancelled marker exists and the revert is
  * neither scheduled nor fired); 9 = it already fired or is firing (the revert's own marker is present, or the
- * transient .service is active); 10 (REVERT_CANCEL_GONE_EXIT, watchdog only) = the watchdog is gone without having fired
- * and no cancel of ours ran (e.g. lost in a reboot); anything else = cancel failed.
+ * transient .service is active); 10 (REVERT_CANCEL_GONE_EXIT) = the timer / watchdog is gone without having fired and
+ * no cancel of ours ran (lost, e.g. in a reboot: a transient systemd timer does not survive one); anything else =
+ * cancel failed.
  * Watchdog: a pid is only signalled while its command line (/proc/<pid>/cmdline, else `ps -o args=`) names `marker` (the
  * watchdog runs `<marker>.sh`): after a reboot or once the watchdog ended, the pid may belong to an unrelated process,
  * which is then treated like a vanished watchdog and never killed.
@@ -293,6 +294,13 @@ export function revertCancelScript(token: string, marker: string): string {
       `    systemctl reset-failed ${tmr} ${svc} >/dev/null 2>&1`,
       `    rm -f ${shq(revertScriptFile(marker))}; exit 0`,
       '  fi',
+      'fi',
+      // Never cancelled by us and the timer is not pending: it fired (9), or it is lost (10). Checked before the
+      // cancelled marker is written, or a retry would take the lost timer for one an earlier run cancelled (0).
+      `if ! systemctl is-active --quiet ${tmr} 2>/dev/null; then`,
+      `  case "$(systemctl is-active ${svc} 2>/dev/null)" in ${ACTIVE_SERVICE_STATES}) exit 9 ;; esac`,
+      `  if [ -e ${m} ]; then exit 9; fi`,
+      `  exit ${REVERT_CANCEL_GONE_EXIT}`,
       'fi',
       `touch ${cancelled} || exit 1`,
       // A failed stop (unit already elapsed and unloaded) is only fatal when the revert did not run.

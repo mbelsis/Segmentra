@@ -109,6 +109,9 @@ const policySetSchema = z.object({
     hosts: z.array(z.string()).default([])
   }),
   sourceTemplate: z.string().nullable().optional(),
+  // Exported so the import can warn; not restored (see docs/backup-restore.md). Absent in older backups.
+  isAddon: z.boolean().optional(),
+  basePolicySet: z.string().nullable().optional(),
   createdBy: z.string().nullable().optional(),
   createdAt: z.string().nullable().optional(),
   versions: z.array(versionSchema).default([])
@@ -128,6 +131,8 @@ const hostSchema = z.object({
   hostname: z.string().min(1),
   mgmtIp: z.string().nullable().optional(),
   sshPort: z.number().int().min(1).max(65535).default(22),
+  // Port sshd listens on when the host is reached through a port forward (absent or null = the SSH port)
+  sshListenPort: z.number().int().min(1).max(65535).nullable().optional(),
   environment: z.string().nullable().optional(),
   osFamily: z.string().nullable().optional(),
   firewallBackend: z.string().nullable().optional(),
@@ -503,6 +508,7 @@ export async function buildBackup(exportedBy: string | null, db: Db = pool): Pro
     hostname: h.hostname,
     mgmtIp: h.mgmt_ip ? String(h.mgmt_ip).split('/')[0] : null,
     sshPort: Number(h.ssh_port) || 22,
+    ...(h.ssh_listen_port !== null && h.ssh_listen_port !== undefined ? { sshListenPort: Number(h.ssh_listen_port) } : {}),
     environment: h.environment ?? null,
     osFamily: h.os_family ?? null,
     firewallBackend: h.firewall_backend ?? null,
@@ -602,6 +608,9 @@ export async function buildBackup(exportedBy: string | null, db: Db = pool): Pro
         hosts: setHosts.filter((x: any) => x.policy_set_id === s.id).map((x: any) => x.hostname)
       },
       sourceTemplate: s.source_template_id ? (maps.template.get(s.source_template_id) ?? null) : null,
+      // Not restored by an import (it warns instead): the add-on switch and the set this one builds on.
+      ...(s.is_addon ? { isAddon: true } : {}),
+      ...(s.base_policy_set_id ? { basePolicySet: setRows.find((x: any) => x.id === s.base_policy_set_id)?.name ?? null } : {}),
       createdBy: s.created_by ? (maps.user.get(s.created_by) ?? null) : null,
       createdAt: iso(s.created_at),
       versions: versionRows
@@ -968,8 +977,8 @@ export async function importBackup(
       const { rows } = await client.query(
         `INSERT INTO hosts (hostname, mgmt_ip, ssh_port, environment, os_family, firewall_backend, vlan_id, enabled,
                             swarm_cluster, swarm_role, swarm_addr, swarm_encrypted_overlay, docker_published_ports,
-                            project_override)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+                            project_override, ssh_listen_port)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
         [
           h.hostname,
           h.mgmtIp ?? null,
@@ -984,7 +993,9 @@ export async function importBackup(
           h.swarm?.addr ?? null,
           h.swarm?.encryptedOverlay ?? false,
           h.dockerPublishedPorts,
-          h.projectOverride ?? null
+          h.projectOverride ?? null,
+          // Without it the management SSH baseline would open the forwarded port instead of the one sshd listens on.
+          h.sshListenPort ?? null
         ]
       );
       const hostId = rows[0].id;
@@ -1137,6 +1148,13 @@ export async function importBackup(
           }
         }
         count(counts, 'policySets', 'created');
+        // Both change which rules a host gets, and neither is restored: say so per set instead of dropping them silently.
+        if (s.isAddon) {
+          warnings.push(`${where}: it was an add-on policy in the backup and is imported as an ordinary policy set. Turn "Add-on policy" on again before approving its versions.`);
+        }
+        if (s.basePolicySet) {
+          warnings.push(`${where}: it built on policy set "${s.basePolicySet}" in the backup; this link is not restored. Set "Builds on" again, or the set deploys without its baseline.`);
+        }
       }
 
       for (const v of s.versions) {
@@ -1246,9 +1264,12 @@ export async function importBackup(
         warnings.push(`management VLAN ${settings.managementVlanTag} does not exist; setting not applied`);
       } else if (isAllAddressesCidr((await client.query(`SELECT subnet FROM vlans WHERE id = $1`, [id])).rows[0]?.subnet ?? null)) {
         warnings.push(`management VLAN ${settings.managementVlanTag} covers every address (/0); setting not applied`);
+      } else if (!(await client.query(`SELECT subnet FROM vlans WHERE id = $1`, [id])).rows[0]?.subnet) {
+        // A management VLAN without a subnet makes every deployment refuse (management_vlan_invalid).
+        warnings.push(`management VLAN ${settings.managementVlanTag} has no subnet; setting not applied`);
       } else {
         await client.query(
-          `INSERT INTO system_settings (key, value, description) VALUES ('management_vlan_id', $1, 'Management VLAN for baseline SSH access')
+          `INSERT INTO system_settings (key, value, description) VALUES ('management_vlan_id', $1, 'Management VLAN: SSH to managed hosts is allowed only from its subnet (unset = from any source)')
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
           [id]
         );

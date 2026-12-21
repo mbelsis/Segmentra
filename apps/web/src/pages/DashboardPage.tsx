@@ -25,6 +25,8 @@ import { api } from '../lib/api';
 interface DashboardStats {
   totalDeployments: number;
   runningDeployments: number;
+  queuedDeployments?: number;
+  awaitingApprovalDeployments?: number;
   /** SUCCEEDED / (SUCCEEDED + FAILED + PARTIAL + CANCELLED); EXPIRED and unfinished runs are not counted. */
   successRate: number;
   deploymentOutcomes?: { succeeded: number; failed: number; partial: number; cancelled: number; finished: number };
@@ -43,6 +45,8 @@ interface DashboardStats {
     totalHosts: number;
     succeededHosts: number;
     failedHosts: number;
+    skippedHosts?: number;
+    awaitingApproval?: boolean;
     runningHosts: number;
     progressPercent: number;
   }>;
@@ -166,8 +170,14 @@ export function DashboardPage() {
           <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.2, color: '#8b6914' }}>{stats.totalDeployments}</div>
         </div>
         <div className="card stat-card">
-          <div style={{ fontSize: 10.5, color: '#97846c', marginBottom: 2, textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Running</div>
+          <div style={{ fontSize: 10.5, color: '#97846c', marginBottom: 2, textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Running or queued</div>
           <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.2, color: stats.runningDeployments > 0 ? '#c47a1a' : '#b8a890' }}>{stats.runningDeployments}</div>
+          {(stats.queuedDeployments ?? 0) > 0 && (
+            <div style={{ fontSize: 10.5, color: '#97846c' }}>
+              {stats.queuedDeployments} queued
+              {(stats.awaitingApprovalDeployments ?? 0) > 0 ? `, ${stats.awaitingApprovalDeployments} waiting for approval` : ''}
+            </div>
+          )}
         </div>
         <div className="card stat-card">
           <div style={{ fontSize: 10.5, color: '#97846c', marginBottom: 2, textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Success Rate</div>
@@ -290,7 +300,7 @@ export function DashboardPage() {
                       fontWeight: 'bold'
                     }}
                   >
-                    {dep.status}
+                    {dep.status === 'QUEUED' ? (dep.awaitingApproval ? 'WAITING FOR APPROVAL' : 'QUEUED (not started)') : dep.status}
                   </span>
                 </div>
 
@@ -299,7 +309,7 @@ export function DashboardPage() {
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
                     <span>Progress: {dep.progressPercent}%</span>
                     <span>
-                      {dep.succeededHosts + dep.failedHosts} / {dep.totalHosts} hosts
+                      {dep.succeededHosts + dep.failedHosts + (dep.skippedHosts ?? 0)} / {dep.totalHosts} hosts
                     </span>
                   </div>
                   <div
@@ -327,6 +337,7 @@ export function DashboardPage() {
                   <span style={{ color: '#4CAF50' }}>✓ {dep.succeededHosts} succeeded</span>
                   {dep.failedHosts > 0 && <span style={{ color: '#f44336' }}>✗ {dep.failedHosts} failed</span>}
                   {dep.runningHosts > 0 && <span style={{ color: '#2196F3' }}>⟳ {dep.runningHosts} running</span>}
+                  {(dep.skippedHosts ?? 0) > 0 && <span style={{ color: '#666' }}>{dep.skippedHosts} skipped</span>}
                 </div>
 
                 <div style={{ marginTop: 12 }}>
