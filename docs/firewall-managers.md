@@ -6,7 +6,7 @@ All backends use the same Segmentra policy rules and address resolution. Native-
 
 ## Requirements
 
-Both native-manager backends require Python 3, systemd, usable sudo, and an already running/enabled firewall manager. Segmentra enables the selected native boot service when applying an enforced policy and verifies enablement. It does not install packages or activate a previously disabled firewall manager.
+Both native-manager backends require Python 3.6 or later as `python3` on the host (RHEL, AlmaLinux and Rocky Linux 8 and Ubuntu 18.04 ship 3.6; an older Python is refused with a clear message before anything changes), systemd, usable sudo, and an already running/enabled firewall manager. Segmentra enables the selected native boot service when applying an enforced policy and verifies enablement. It does not install packages or activate a previously disabled firewall manager.
 
 Firewalld needs its native policy API (`firewall-cmd --get-policies`) and its nftables backend, plus the `nft` binary for live enforcement readback. Older releases without policy support fail readiness. Segmentra does not use firewalld's deprecated direct interface. UFW requires `IPV6=yes` in `/etc/default/ufw` and both IPv4/IPv6 save/restore tools; it refuses to silently skip IPv6.
 

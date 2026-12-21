@@ -22,7 +22,7 @@ import { updateSchema } from '../lib/zod-update.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import {
   BlueprintError, blueprintOverview, generateFromBlueprint, lineProblems, listBlueprints, loadBlueprint,
-  MAX_BLUEPRINT_LINES, normalizeLines, replaceProjects, replaceLines, blueprintBaseProblem
+  MAX_BLUEPRINT_LINES, normalizeLines, replaceProjects, replaceLines, blueprintBaseProblem, linesHash
 } from '../services/project-blueprints.js';
 import { evaluateAllRules } from '../services/tag-rule-engine.js';
 
@@ -128,11 +128,15 @@ projectBlueprintsRouter.put('/:id', WRITE, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const existing = (await client.query(`SELECT id, name FROM project_blueprints WHERE id::text = $1 FOR UPDATE`, [req.params.id])).rows[0];
+    const existing = (await client.query(`SELECT id, name, base_policy_set_id FROM project_blueprints WHERE id::text = $1 FOR UPDATE`, [req.params.id])).rows[0];
     if (!existing) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
     }
+    // Who changed the lines or the baseline may not approve the versions generated from them
+    // (blueprintAuthorsSinceApproval reads these two flags from the audit event; the page sends the whole form).
+    const linesChanged = !!lines && linesHash(lines) !== linesHash((await loadBlueprint(client, existing.id))?.lines ?? []);
+    const baselineChanged = b.basePolicySetId !== undefined && (b.basePolicySetId ?? null) !== (existing.base_policy_set_id ?? null);
     if (b.basePolicySetId) {
       const problem = await blueprintBaseProblem(client, existing.id, b.basePolicySetId);
       if (problem) throw new BlueprintError(400, 'base_policy_set_invalid', problem);
@@ -152,7 +156,7 @@ projectBlueprintsRouter.put('/:id', WRITE, async (req, res) => {
     if (b.projects) await replaceProjects(client, existing.id, b.projects);
     await client.query(
       `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata) VALUES ($1, 'PROJECT_BLUEPRINT_UPDATE', 'project_blueprint', $2, $3)`,
-      [req.auth!.userId ?? null, existing.id, JSON.stringify({ name: b.name ?? existing.name, changed: Object.keys(req.body ?? {}), lines: lines?.length })]
+      [req.auth!.userId ?? null, existing.id, JSON.stringify({ name: b.name ?? existing.name, changed: Object.keys(req.body ?? {}), lines: lines?.length, linesChanged, baselineChanged })]
     );
     await client.query('COMMIT');
     res.json(await blueprintOverview(pool, existing.id));

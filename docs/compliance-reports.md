@@ -55,10 +55,10 @@ It is **evidence, not a verdict.** The mapping shows which of Segmentra's data s
 
 | Request | Role | Purpose |
 |---|---|---|
-| `POST /` | operator, approver, admin | Generate and store. Body (all optional): `title`, `frameworks` (`pci-dss-4`, `iso-27001-2022`, `soc2`, `hipaa`), `from`, `to` (ISO timestamps), `staleDays`, `reviewDays`, `credentialMaxAgeDays`, `inactiveUserDays`, `liveDrift`. `liveDrift` needs operator or admin. Returns `{ id, sha256, summary }` |
-| `GET /` | every role | List the stored reports |
-| `GET /:id?format=json` | every role | The report with `integrity: { sha256, verified, algorithm, legacy, sha256Matches, hmacMatches, message }` (`algorithm` is `hmac-sha256`, or `sha256` for legacy reports) |
-| `GET /:id?format=html` | every role | Stand-alone printable page (served with `Content-Security-Policy: default-src 'none'`, no scripts) |
+| `POST /` | operator, approver, admin | Generate and store. Body (all optional): `title`, `frameworks` (`pci-dss-4`, `iso-27001-2022`, `soc2`, `hipaa`), `from`, `to` (ISO timestamps), `staleDays`, `reviewDays`, `credentialMaxAgeDays`, `inactiveUserDays`, `liveDrift`. `liveDrift` needs operator or admin, and only one live drift check runs at a time (`409 live_drift_in_progress`). Returns `{ id, sha256, summary }` |
+| `GET /?limit=&before=` | every role | List the stored reports, newest first: `limit` 1 to 500 (default 200), `before` = the `nextCursor` of the previous page. The list shows the title, period, summary and author from table columns, which the integrity values do not cover; open a report to have it checked |
+| `GET /:id?format=json` | every role | The report with `integrity: { sha256, verified, algorithm, legacy, sha256Matches, hmacMatches, message }` (`algorithm` is `hmac-sha256`, or `sha256` for legacy reports). `summary`, `period` and `generatedBy` are taken from the checked content. For non-admins the role counts are removed as well, including the detail text of the *Active user accounts* measurement |
+| `GET /:id?format=html` | every role | Stand-alone printable page (served with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`, and the page repeats that policy in a `<meta>` element, because the UI opens it as a `blob:` URL where the header does not apply; no scripts) |
 | `GET /:id?format=csv&dataset=controls\|metrics\|hosts\|changes\|deployment_failures\|users_inactive\|credentials\|iot_assets\|audit_events` | every role | One CSV table. Cells that start with `=`, `+`, `-` or `@` are prefixed so spreadsheets do not evaluate them |
 
 The period is limited to three years. `audit_events` is rebuilt from the append-only audit log for the report's period (the report itself stores aggregates and the lists below, not every event), and a report's own generation event is written after its period ends, so it is not in its own list. The `audit_events` CSV holds at most 20000 rows and ends with a `NOTE` row that states the cap (or the truncation) and that the dataset is regenerated from the audit log and not covered by the report's SHA-256/HMAC. The HTML page states the same hash scope.
@@ -73,7 +73,8 @@ The period is limited to three years. `audit_events` is rebuilt from the append-
 | Hosts not deployed for more than *staleDays* (default 90) | any |
 | Policy sets approved within *reviewDays* (default 180) | any policy set has no approval in that time |
 | Versions approved in the period; high-risk versions approved | information only |
-| Versions approved by someone who edited or submitted them | any (Segmentra refuses these, so a non-zero value needs explaining) |
+| Versions approved by someone who edited or submitted them | any (Segmentra refuses these while the self-approval setting is off, so a non-zero value needs explaining) |
+| Separation of duties: self-approved policy versions and deployments in the period | the self-approval setting (Admin) is on now, or any approval in the period was recorded as self-approved (`POLICY_APPROVE` / `DEPLOYMENT_APPROVED` audit events with `selfApproved: true`). The detail also says how often the setting was changed in the period (`APPROVAL_SETTING_UPDATE`). Counts only, so it is shown to every role. It is attached to the same controls as the measurement above (PCI 1.2.2 and 6.5.1, ISO A.8.32 and A.5.3, SOC 2 CC8.1, HIPAA 164.308(a)(4)). Reports generated before this measurement existed do not have it and still verify |
 | Approvals waiting more than 7 days | any |
 | Deployments with failed hosts in the period | any; also shows total deployments and automatic rollbacks |
 | Days since the last security audit scan; critical or high findings in it | no scan, older than 30 days, or any critical/high finding |
@@ -87,7 +88,7 @@ The period is limited to three years. `audit_events` is rebuilt from the append-
 | Docker Swarm nodes managed | information |
 | Live drift check | any host differs from its last deployment or cannot be read; *Not assessed* when not run, *No data* when no host with a deployed policy was checked |
 
-"Under a deployed policy" means Segmentra recorded a successful deployment for the host. It is **not verified against the host** unless the live drift check is enabled, which reads every managed host over SSH (a few at a time, so it is slow on large inventories) and compares its live rules with the last deployment, exactly like the Compliance check on the Inventory page.
+"Under a deployed policy" means Segmentra recorded a successful deployment for the host. It is **not verified against the host** unless the live drift check is enabled, which reads every managed host over SSH (a few at a time, so it is slow on large inventories) and compares its live rules with the last deployment, exactly like the Compliance check on the Inventory page. Each host is read under its firewall lock: a host with a deployment or a log-only session in progress is not read and is recorded as `unknown` ("busy"), never as drifted. An `unknown` host makes the drift measurement *Attention*.
 
 ## Limitations
 

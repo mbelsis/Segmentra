@@ -238,9 +238,27 @@ export async function markSiemForwardingStarted(db: { query: (sql: string, param
 const ENABLED_CACHE_MS = 10_000;
 let enabledCache: { at: number; configs: Partial<SyslogConfig>[] } | null = null;
 
-/** Drop the cached list of enabled SIEM integrations (call after integrations change). */
+/**
+ * How long a collector that failed is left out while another collector still takes the events. Without it one
+ * collector that silently drops TCP connections costs the 5 s connect timeout for every event, for all collectors.
+ */
+export const SIEM_COLLECTOR_COOLDOWN_MS = 60_000;
+/** Collector ("protocol:host:port") -> time until which it is skipped. */
+const collectorDownUntil = new Map<string, number>();
+
+function collectorKey(config: Partial<SyslogConfig>): string {
+  return `${siemProtocol(config)}:${String(config.host).trim().toLowerCase()}:${config.port}`;
+}
+
+/** Drop the cached list of enabled SIEM integrations and the collector cooldowns (call after integrations change). */
 export function invalidateSiemIntegrationCache(): void {
   enabledCache = null;
+  collectorDownUntil.clear();
+}
+
+/** For tests: forget which collectors are cooling down. */
+export function resetSiemCollectorCooldownForTests(): void {
+  collectorDownUntil.clear();
 }
 
 /** Enabled SIEM integration configs (decrypted), cached for 10 seconds. */
@@ -264,8 +282,14 @@ export async function getEnabledSiemConfigs(): Promise<Partial<SyslogConfig>[]> 
 }
 
 /**
- * Send a syslog message (RFC 5424 format) to every enabled SIEM collector.
+ * Send a syslog message (RFC 5424 format) to every enabled SIEM collector, in parallel.
  * Never throws; returns how many collectors accepted the message and how many there were.
+ *
+ * A collector whose send failed is skipped for SIEM_COLLECTOR_COOLDOWN_MS, but only while another collector takes
+ * the event: when none did, the skipped ones are tried as well, so a single collector and "all down" behave as
+ * before (the listener's collectorsDownSince handling and the sweep decide when to retry). A skipped collector
+ * still counts in `targets`. It does not get the events it missed: delivery is at-least-once to the
+ * collector set, not per collector (see siem-audit-listener.ts).
  *
  * Do not call this for audit events: every audit_events row is forwarded by siem-audit-listener.ts
  * (DB trigger + LISTEN, two-phase claim). Calling it as well would send duplicates.
@@ -276,15 +300,29 @@ export async function forwardAuditToSiem(event: SiemAuditEvent): Promise<{ sent:
   try {
     const configs = await getEnabledSiemConfigs();
     targets = configs.length;
-    for (const config of configs) {
-      try {
-        await sendEventToSiem(config, event);
-        sent++;
-      } catch (e: any) {
-        // eslint-disable-next-line no-console
-        console.error(`[SIEM] Failed to send syslog to ${config.host}:${config.port}: ${e.message}`);
-      }
-    }
+    const now = Date.now();
+    const ready = configs.filter((c) => (collectorDownUntil.get(collectorKey(c)) ?? 0) <= now);
+    const cooling = configs.filter((c) => !ready.includes(c));
+    const sendTo = async (list: Partial<SyslogConfig>[]): Promise<number> => {
+      const results = await Promise.all(list.map(async (config) => {
+        const key = collectorKey(config);
+        try {
+          await sendEventToSiem(config, event);
+          collectorDownUntil.delete(key);
+          return true;
+        } catch (e: any) {
+          if (configs.length > 1) collectorDownUntil.set(key, Date.now() + SIEM_COLLECTOR_COOLDOWN_MS);
+          // eslint-disable-next-line no-console
+          console.error(`[SIEM] Failed to send syslog to ${config.host}:${config.port}: ${e.message}`);
+          return false;
+        }
+      }));
+      return results.filter(Boolean).length;
+    };
+    sent = await sendTo(ready);
+    // Nobody took the event: the collectors that are cooling down are tried too, so "no collector accepted it"
+    // always means every collector was tried.
+    if (sent === 0 && cooling.length > 0) sent = await sendTo(cooling);
   } catch (e) {
     // eslint-disable-next-line no-console
     console.error('[SIEM] Error in forwardAuditToSiem:', e);

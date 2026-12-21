@@ -71,14 +71,36 @@ The response lists `counts` per entity (`created`, `skipped`), `warnings`, and o
 ## Full database dump (Docker install)
 
 ```bash
-./scripts/segmentra-backup.sh dump                 # -> backups/segmentra-<timestamp>.sql.gz
+./scripts/segmentra-backup.sh dump                 # -> backups/segmentra-<timestamp>.sql.gz (+ .known_hosts)
 ./scripts/segmentra-backup.sh list
 docker compose stop segmentra-app
 ./scripts/segmentra-backup.sh restore backups/segmentra-20261020T120000Z.sql.gz --yes
 docker compose up -d segmentra-app                 # runs pending migrations
 ```
 
-`dump` runs `pg_dump` inside the `segmentra-db` container with `umask 077`: the backup directory is created `0700`, the dump is written to a temporary `*.partial.*` file (mode 600) and only renamed to its final name when `pg_dump` finished, so a failed dump never leaves a truncated file that looks valid. `restore` first validates the file without touching the database (`gunzip -t`, the `-- PostgreSQL database dump` header and the `-- PostgreSQL database dump complete` trailer that a truncated dump lacks), then asks you to type the database name (or takes `--yes` for scripts; without a terminal it refuses unless `--yes` is given), refuses to run while the API container is up, and finally drops and recreates the `public` schema and loads the dump in **one transaction** (`psql --single-transaction -v ON_ERROR_STOP=1`). If any statement fails, PostgreSQL rolls everything back, including the `DROP SCHEMA`, and the previous database is left exactly as it was. The script honours `COMPOSE_FILE` (written to `.env` by `install.sh --production --hardened`), so it works the same with the hardened override. Rebuilding the installation on another server: install Segmentra, copy the original `.env` over the generated one, start only the database (`docker compose up -d segmentra-db`), restore, then start the rest.
+`dump` runs `pg_dump` inside the `segmentra-db` container with `umask 077`: the backup directory is created `0700`, the dump is written to a temporary `*.partial.*` file (mode 600) and only renamed to its final name when `pg_dump` finished, so a failed dump never leaves a truncated file that looks valid. `restore` first validates the file without touching the database (`gunzip -t`, the `-- PostgreSQL database dump` header and the `-- PostgreSQL database dump complete` trailer that a truncated dump lacks), then asks you to type the database name (or takes `--yes` for scripts; without a terminal it refuses unless `--yes` is given), refuses to run while the API container is up, and finally drops and recreates the `public` schema and loads the dump in **one transaction** (`psql --single-transaction -v ON_ERROR_STOP=1`). If any statement fails, PostgreSQL rolls everything back, including the `DROP SCHEMA`, and the previous database is left exactly as it was. The script honours `COMPOSE_FILE` (written to `.env` by `install.sh --production --hardened`), so it works the same with the hardened override, and reads `DB_USER` / `DB_NAME` from the shell or, like Docker Compose, from `.env`. A relative file name is taken from the directory you call the script from.
+
+`dump` also copies the **pinned SSH host keys** (the `known_hosts` file of `segmentra-app`, which lives in the `segmentra_ssh_known_hosts` volume, not in the database) to `<same name>.known_hosts` next to the SQL file. When the API container does not exist the dump still succeeds and says that the keys were not saved. `restore` does not touch the keys; it prints the command that puts them back.
+
+### Rebuilding the installation on another server
+
+The order matters: the database must be **created** with the password that is in the original `.env`.
+
+1. Copy the original `.env` into the new Segmentra folder **before** anything else. It holds the database password, `JWT_SECRET` and `SEGMENTRA_KEK_B64`; without the same key the stored credentials cannot be decrypted.
+2. Run `./install.sh --production` (add `--hardened` if `.env` has no `COMPOSE_FILE` line and you want the override). It keeps every value that is already in `.env` and creates the database with that password. The original `.env` of an install made before the installer wrote `WEB_BIND` has no such line: the installer then adds `WEB_BIND=127.0.0.1`, as for any first install. Add `--listen-all`, or put `WEB_BIND=0.0.0.0` into `.env` first, if the UI should be published on every interface as before.
+3. `docker compose stop segmentra-app`
+4. `./scripts/segmentra-backup.sh restore /path/to/segmentra-<timestamp>.sql.gz`
+5. `docker compose up -d segmentra-app` (it runs any pending migrations).
+6. Put the pinned SSH host keys back: `docker compose exec -T segmentra-app sh -c 'cat > /home/node/.ssh/known_hosts' < /path/to/segmentra-<timestamp>.known_hosts`. Without this step every managed host is trusted again on first contact, see [What is not backed up anywhere](#what-is-not-backed-up-anywhere).
+
+**If the installer ran before the original `.env` was copied in,** the database volume was created with a newly generated password, and after the copy the API cannot log in (`password authentication failed for user "segmentra"` in `docker compose logs segmentra-app`, in a restart loop). The dump carries no passwords, so the restore itself does not fix it. Do not delete the volume: set the database role's password to the one in the `.env` that is now in place, then start the API.
+
+```bash
+docker compose exec segmentra-db psql -U segmentra -d segmentra -c "ALTER ROLE segmentra PASSWORD '<POSTGRES_PASSWORD from .env>'"
+docker compose up -d segmentra-app
+```
+
+(Use your `DB_USER` / `DB_NAME` if `.env` sets them. See also [Changing the database password](installation.md#changing-the-database-password).)
 
 For a development install use the same commands against the dev database, or `pg_dump`/`psql` directly with `DATABASE_URL`.
 
@@ -88,12 +110,13 @@ For a development install use the same commands against the dev database, or `pg
 15 2 * * * cd /opt/segmentra && ./scripts/segmentra-backup.sh dump >> /var/log/segmentra-backup.log 2>&1
 ```
 
-and prune old files with `find backups -name 'segmentra-*.sql.gz' -mtime +30 -delete`.
+and prune old files with `find backups -name 'segmentra-*' -mtime +30 -delete` (the dumps and their `.known_hosts` files).
 
 ## What is not backed up anywhere
 
-- In the configuration backup (not the full database dump): the **Builds on** link between policy sets (set it again after an import; until then a dependent set deploys without its baseline), the **Add-on policy** switch of a policy set (set it again after an import, before approving its versions; until then it is an ordinary policy set and its rules are not added to other policies) and a host's **SSH listen port**. Projects are carried: the **Same project only** flag of rules, a host's group set by hand, and the hostname pattern (applied on import only while the installation still has the default pattern). API tokens are never exported.
+- In the configuration backup (not the full database dump): the **Builds on** link between policy sets (set it again after an import; until then a dependent set deploys without its baseline) and the **Add-on policy** switch of a policy set (set it again after an import, before approving its versions; until then it is an ordinary policy set and its rules are not added to other policies). Backups made from this release on record both (`basePolicySet`, `isAddon`), and the import writes one warning per affected policy set; it still does not restore them. A host's **SSH listen port** is carried (`sshListenPort`; backups made by earlier releases do not have it, so check such hosts after an import). A management VLAN without a subnet is not applied on import (warning). Projects are carried: the **Same project only** flag of rules, a host's group set by hand, and the hostname pattern (applied on import only while the installation still has the default pattern). API tokens are never exported.
 - The **firewall state on the managed hosts** themselves. It is reproduced by redeploying the policies; Segmentra's per-host backups under `/var/backups/segmentra/` on each host are for rollback, not for Segmentra's own recovery.
+- **Pinned SSH host keys** are not in the database. `scripts/segmentra-backup.sh dump` saves them next to the SQL file (`*.known_hosts`) when the API container exists; a dump taken any other way (plain `pg_dump`, a volume snapshot of the database only) and the configuration backup do not have them. To copy them by hand: `docker compose cp segmentra-app:/home/node/.ssh/known_hosts backups/known_hosts`. Without them a rebuilt Segmentra accepts whatever key each managed host presents on the first connection (`accept-new`), and then sends that host its SSH login and sudo password. A host key that changed, or a machine answering in a host's place during the recovery, would go unnoticed. Restore the file as described under [Rebuilding the installation on another server](#rebuilding-the-installation-on-another-server), or check the first connections after a rebuild with care.
 - **Deployment bundles** in `BUNDLES_DIR` (`/bundles` volume in Docker). They are the rendered artifacts of past deployments and can be regenerated by deploying again; include the volume in your backup if you want to keep them as evidence.
 
 ## Tested, and not tested yet

@@ -3,11 +3,16 @@ import { z } from 'zod';
 import { updateSchema } from '../lib/zod-update.js';
 
 import { pool } from '../db/pool.js';
-import { requireAuth, requireRole } from '../middleware/auth.js';
+import { requireAuth, requireRole, requireSession } from '../middleware/auth.js';
+import { rejectNulBodies } from '../lib/policy-editors.js';
 import { auditRequest } from '../services/audit.js';
 import {
+  NO_CONTROL_CHARS,
+  ROLLBACK,
   configDestination,
   deleteConfigSecret,
+  editedMaskedUrls,
+  inTransaction,
   loadFullConfig,
   maskIntegrationConfig,
   mergeIntegrationConfig,
@@ -91,6 +96,8 @@ function redactIntegration<T extends { config?: unknown; config_secret_id?: unkn
 
 export const integrationsRouter = Router();
 integrationsRouter.use(requireAuth);
+// A NUL anywhere in the body is refused up front: jsonb and text columns reject it only when the row is written.
+integrationsRouter.use(rejectNulBodies);
 
 // List integrations
 integrationsRouter.get('/', requireRole('admin'), async (_req, res) => {
@@ -145,8 +152,8 @@ integrationsRouter.get('/:id', requireRole('admin'), async (req, res) => {
 
 const integrationSchema = z.object({
   type: z.enum(['siem', 'soar', 'vulnerability_db', 'threat_intel']),
-  provider: z.string().min(1),
-  name: z.string().min(1),
+  provider: z.string().min(1).regex(NO_CONTROL_CHARS, 'must not contain control characters'),
+  name: z.string().min(1).regex(NO_CONTROL_CHARS, 'must not contain control characters'),
   description: z.string().optional(),
   enabled: z.boolean().default(false),
   config: z.record(z.string(), z.any()).default({}),
@@ -154,7 +161,7 @@ const integrationSchema = z.object({
 });
 
 // Create integration
-integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
+integrationsRouter.post('/', requireRole('admin'), requireSession, async (req, res) => {
   const parsed = integrationSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
@@ -167,28 +174,25 @@ integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
   const userRes = await pool.query(`SELECT id FROM users WHERE username=$1 LIMIT 1`, [req.auth!.username]);
   const userId = userRes.rows[0]?.id ?? null;
 
-  // Full config encrypted in secret_store; only a masked copy goes to the plain column.
-  const stored = await storeFullConfig('integration', b.name, b.config, null);
-  let rows;
-  try {
-    ({ rows } = await pool.query(
+  // Full config encrypted in secret_store; only a masked copy goes to the plain column. Secret, row and audit
+  // event are one transaction.
+  const rows = await inTransaction(async (db) => {
+    const stored = await storeFullConfig('integration', b.name, b.config, null, db);
+    const created = await db.query(
       `INSERT INTO integrations (type, provider, name, description, enabled, config, config_secret_id, credentials_secret_id, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
       [b.type, b.provider, b.name, b.description ?? null, b.enabled,
        JSON.stringify(stored.displayConfig), stored.secretId, b.credentialsSecretId ?? null, userId]
-    ));
-  } catch (e) {
-    await deleteConfigSecret(stored.secretId);
-    throw e;
-  }
-
-  await auditRequest(req, {
-    actorUserId: userId,
-    action: 'INTEGRATION_CREATE',
-    entityType: 'integration',
-    entityId: rows[0].id,
-    metadata: { type: b.type, provider: b.provider, name: b.name, enabled: b.enabled, destination: configDestination('integration', b.config) },
-  });
+    );
+    await auditRequest(req, {
+      actorUserId: userId,
+      action: 'INTEGRATION_CREATE',
+      entityType: 'integration',
+      entityId: created.rows[0].id,
+      metadata: { type: b.type, provider: b.provider, name: b.name, enabled: b.enabled, destination: configDestination('integration', b.config) },
+    }, db);
+    return created.rows as any[];
+  }) as any[];
 
   if (b.type === 'siem' && b.enabled) await markSiemForwardingStarted();
   invalidateSiemIntegrationCache();
@@ -196,7 +200,7 @@ integrationsRouter.post('/', requireRole('admin'), async (req, res) => {
 });
 
 // Update integration
-integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
+integrationsRouter.put('/:id', requireRole('admin'), requireSession, async (req, res) => {
   const parsed = updateSchema(integrationSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body', details: parsed.error.issues });
   const b = parsed.data;
@@ -214,6 +218,14 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
   if (b.config) {
     const existingConfig = await loadFullConfig(existing.rows[0]);
     previousConfig = existingConfig;
+    const editedUrls = editedMaskedUrls('integration', existingConfig, b.config);
+    if (editedUrls.length > 0) {
+      return res.status(400).json({
+        error: 'masked_url_edited',
+        message: `${editedUrls.join(', ')}: the masked URL was changed. Enter the full URL, or send the masked value back unchanged to keep the stored one.`,
+        fields: editedUrls,
+      });
+    }
     const merged = mergeIntegrationConfig(existingConfig, b.config);
     effectiveConfig = merged;
     const configError = integrationConfigError(b.type ?? before.type, merged);
@@ -238,13 +250,17 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
     ? await siemFarewell(before, previousConfig, req, req.params.id, farewellChange, destination?.changed ? destination.to : null)
     : null;
 
+  // The encrypted config, the row (display copy) and the audit event are one transaction: a failure in between must
+  // not leave a new destination in use behind the old display copy, with no audit event. The farewell above is
+  // network I/O and stays outside.
+  const updated = await inTransaction(async (db) => {
   if (b.config && effectiveConfig) {
-    const stored = await storeFullConfig('integration', b.name ?? existing.rows[0].name, effectiveConfig, existing.rows[0].config_secret_id);
+    const stored = await storeFullConfig('integration', b.name ?? existing.rows[0].name, effectiveConfig, existing.rows[0].config_secret_id, db);
     displayConfig = stored.displayConfig;
     configSecretId = stored.secretId;
   }
 
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE integrations
      SET type = COALESCE($2, type),
          provider = COALESCE($3, provider),
@@ -260,7 +276,7 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
      b.description ?? null, b.enabled ?? null, displayConfig ? JSON.stringify(displayConfig) : null,
      b.credentialsSecretId ?? null, configSecretId]
   );
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+  if (!rows[0]) return ROLLBACK;
 
   const changes: Record<string, { old: unknown; new: unknown }> = {};
   for (const col of ['type', 'provider', 'name', 'enabled'] as const) {
@@ -277,7 +293,11 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
       ...(destination?.changed ? { destinationChanged: true, oldDestination: destination.from, newDestination: destination.to } : {}),
       ...(farewell ? { previousSiemNotified: farewell.sent, ...(farewell.error ? { previousSiemError: farewell.error } : {}) } : {}),
     },
+  }, db);
+  return rows as any[];
   });
+  if (updated === ROLLBACK) return res.status(404).json({ error: 'not_found' });
+  const rows = updated;
 
   if (rows[0].type === 'siem' && rows[0].enabled) await markSiemForwardingStarted();
   invalidateSiemIntegrationCache();
@@ -285,28 +305,31 @@ integrationsRouter.put('/:id', requireRole('admin'), async (req, res) => {
 });
 
 // Delete integration
-integrationsRouter.delete('/:id', requireRole('admin'), async (req, res) => {
+integrationsRouter.delete('/:id', requireRole('admin'), requireSession, async (req, res) => {
   // An enabled SIEM integration gets a farewell event at its destination before it is deleted (siemFarewell).
   const current = await pool.query(`SELECT type, name, enabled, config, config_secret_id FROM integrations WHERE id = $1`, [req.params.id]);
   if (!current.rows[0]) return res.status(404).json({ error: 'not_found' });
   const farewell = await siemFarewell(current.rows[0], null, req, req.params.id, 'deleted', null);
-  const { rows: deleted } = await pool.query(
-    `DELETE FROM integrations WHERE id = $1 RETURNING type, provider, name, config, config_secret_id`, [req.params.id]
-  );
-  if (!deleted[0]) return res.status(404).json({ error: 'not_found' });
-  await deleteConfigSecret(deleted[0].config_secret_id);
-  invalidateSiemIntegrationCache();
-
-  await auditRequest(req, {
-    action: 'INTEGRATION_DELETE',
-    entityType: 'integration',
-    entityId: req.params.id,
-    metadata: {
-      integrationId: req.params.id, type: deleted[0].type, provider: deleted[0].provider, name: deleted[0].name,
-      destination: configDestination('integration', maskIntegrationConfig(deleted[0].config)),
-      ...(farewell ? { previousSiemNotified: farewell.sent, ...(farewell.error ? { previousSiemError: farewell.error } : {}) } : {}),
-    },
+  const gone = await inTransaction(async (db) => {
+    const { rows: deleted } = await db.query(
+      `DELETE FROM integrations WHERE id = $1 RETURNING type, provider, name, config, config_secret_id`, [req.params.id]
+    );
+    if (!deleted[0]) return ROLLBACK;
+    await deleteConfigSecret(deleted[0].config_secret_id, db);
+    await auditRequest(req, {
+      action: 'INTEGRATION_DELETE',
+      entityType: 'integration',
+      entityId: req.params.id,
+      metadata: {
+        integrationId: req.params.id, type: deleted[0].type, provider: deleted[0].provider, name: deleted[0].name,
+        destination: configDestination('integration', maskIntegrationConfig(deleted[0].config)),
+        ...(farewell ? { previousSiemNotified: farewell.sent, ...(farewell.error ? { previousSiemError: farewell.error } : {}) } : {}),
+      },
+    }, db);
+    return true;
   });
+  invalidateSiemIntegrationCache();
+  if (gone === ROLLBACK) return res.status(404).json({ error: 'not_found' });
 
   res.json({ ok: true });
 });

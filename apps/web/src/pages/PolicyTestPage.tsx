@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
 import { Pagination } from '../components/Pagination';
@@ -23,6 +23,9 @@ export function PolicyTestPage() {
   const canTestUnreviewed = hasRole(roles, 'approver', 'admin');
   const [sessions, setSessions] = useState<any[]>([]);
   const [selectedSession, setSelectedSession] = useState<any>(null);
+  // What is open right now, for the refresh that runs from a timer.
+  const selectedRef = useRef<{ id: string; status: string } | null>(null);
+  selectedRef.current = selectedSession;
   const [hosts, setHosts] = useState<any[]>([]);
   const [policyVersions, setPolicyVersions] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -51,6 +54,15 @@ export function PolicyTestPage() {
       setSessions(sessRes.sessions);
       setSessionTotal(sessRes.total ?? sessRes.sessions.length);
       setHosts(hostRes.hosts);
+      // The open session is separate state (the list rows carry no logs): read it again when the list shows that
+      // its status moved on, so the panel and its buttons follow the refresh.
+      const open = selectedRef.current;
+      const row = open ? sessRes.sessions.find((x) => x.id === open.id) : null;
+      if (open && row && row.status !== open.status) {
+        api.policyTest.getSession(open.id)
+          .then((r) => { if (selectedRef.current?.id === open.id) setSelectedSession(r.session); })
+          .catch(() => { /* the next refresh tries again */ });
+      }
     } catch (e: any) { setError(errorMessage(e)); }
     if (opts.background) setRefreshing(false);
     else setLoading(false);
@@ -343,6 +355,11 @@ export function PolicyTestPage() {
                           <button onClick={() => stopSession(s.id)} disabled={actionLoading} className="btn-small btn-secondary" style={{ marginLeft: 4 }}>Stop & Collect</button>
                         </>
                       )}
+                      {/* A test whose start was interrupted stays DEPLOYING: Stop restores the host. While the start
+                          is still running the API answers "try again when it is RUNNING". */}
+                      {canRunTests && (s.status === 'DEPLOYING' || s.status === 'PENDING') && (
+                        <button onClick={() => stopSession(s.id)} disabled={actionLoading} className="btn-small btn-secondary">Stop</button>
+                      )}
                       {canRunTests && s.status === 'COLLECTING' && (
                         <button onClick={() => analyzeSession(s.id)} disabled={actionLoading} className="btn-small" style={{ background: '#5a7a3a', color: '#fdfcf9', border: 'none' }}>
                           Analyze
@@ -405,6 +422,11 @@ export function PolicyTestPage() {
                     Stop Test & Collect Logs
                   </button>
                 </>
+              )}
+              {canRunTests && (selectedSession.status === 'DEPLOYING' || selectedSession.status === 'PENDING') && (
+                <button onClick={() => stopSession(selectedSession.id)} disabled={actionLoading}>
+                  Stop Test (restore the original rules)
+                </button>
               )}
               {canRunTests && selectedSession.status === 'COLLECTING' && (
                 <button onClick={() => analyzeSession(selectedSession.id)} disabled={actionLoading}

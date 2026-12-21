@@ -42,7 +42,7 @@ Three ways to use it: the web UI (Policy Sets → **Import YAML/JSON**, and **Ex
 1. Paste a document, or pick a `.yaml`, `.yml` or `.json` file: its content appears in the text box.
 2. Press **Check (dry run)**. A green panel says what would happen (`Would create "web-servers" with a DRAFT v1`, `Would add DRAFT version v3`, or `No change: ... already matches v2 (APPROVED)`) and lists every rule that would be added (`+`) or removed (`-`), or `~ rules reordered`. A red panel lists every problem with its path (for example `spec.rules[1].source: tag "x" does not exist`), and **Import as DRAFT** stays disabled until the document is valid.
 3. Press **Import as DRAFT**. The panel now says `Created ...` or `Added DRAFT version ...` and the policy set appears in (or updates in) the list.
-4. Open the policy set, **Submit for Approval** on the new version, and let a different user approve it under **Approvals**. The importer is refused with "You cannot approve a policy version that you created, edited or submitted".
+4. Open the policy set, **Submit for Approval** on the new version, and let a different user approve it under **Approvals**. The importer is refused with "You cannot approve a policy version that you created, edited or submitted", unless an admin turned on **Allow users to approve their own changes** (Admin → Approvals).
 
 Tick *Also change the scope* only when the document's scope (tag, VLAN or host list) should replace the existing policy set's scope; otherwise a different scope is only reported as a warning.
 

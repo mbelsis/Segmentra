@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api, errorMessage } from '../lib/api';
+import { useBusy } from '../lib/use-busy';
 
 /** Parse a JSON object from a textarea. Returns an error message instead of silently falling back to {}. */
 /** SIEM transport as the API uses it: a config without "protocol" is UDP (integrations created before TCP became the default). */
@@ -43,6 +44,8 @@ export function IntegrationsPage() {
   const [tab, setTab] = useState<'list' | 'threat'>('list');
   const [form, setForm] = useState({ type: 'siem', provider: '', name: '', description: '', enabled: false, config: '{}' });
   const [configError, setConfigError] = useState('');
+  const [creating, runCreate] = useBusy();
+  const selectSeq = useRef(0);
 
   const load = async () => {
     setLoading(true);
@@ -56,11 +59,15 @@ export function IntegrationsPage() {
   useEffect(() => { load(); }, []);
 
   const selectIntegration = async (i: any) => {
+    // A slower answer for the row clicked before must not fill the panel of this one.
+    const seq = ++selectSeq.current;
     setSelected(i);
+    setEvents([]);
     try {
       const res = await api.integrations.get(i.id);
+      if (seq !== selectSeq.current) return;
       setEvents(res.recentEvents);
-    } catch (e: any) { setError(e.message); }
+    } catch (e: any) { if (seq === selectSeq.current) setError(e.message); }
   };
 
   const loadThreatIntel = async () => {
@@ -71,18 +78,18 @@ export function IntegrationsPage() {
     } catch (e: any) { setError(e.message); }
   };
 
-  const createIntegration = async () => {
+  const createIntegration = () => runCreate(async () => {
     setError(''); // clear any stale error from an earlier action
     try {
       const parsed = parseConfigJson(form.config);
       if (!parsed.ok) { setConfigError(parsed.error); return; }
       setConfigError('');
-      await api.integrations.create({ type: form.type, provider: form.provider, name: form.name, description: form.description || undefined, enabled: form.enabled, config: parsed.value });
+      await api.integrations.create({ type: form.type, provider: form.provider.trim(), name: form.name, description: form.description || undefined, enabled: form.enabled, config: parsed.value });
       setShowCreate(false);
       setForm({ type: 'siem', provider: '', name: '', description: '', enabled: false, config: '{}' });
       load();
     } catch (e: any) { setError(errorMessage(e)); }
-  };
+  });
 
   const testIntegration = async (id: string) => {
     setError(''); // clear any stale error from an earlier action
@@ -151,7 +158,7 @@ export function IntegrationsPage() {
                 </optgroup>
               </select>
             </div>
-            <div className="form-group"><label>Provider</label>
+            <div className="form-group"><label>Provider *</label>
               <input placeholder={form.type === 'siem' ? 'e.g., Splunk, QRadar, Elastic, Graylog' : form.type === 'threat_intel' ? 'AbuseIPDB' : 'Provider name'} value={form.provider} onChange={e => setForm(f => ({ ...f, provider: e.target.value }))} />
             </div>
             <div className="form-group"><label>Name *</label>
@@ -198,7 +205,7 @@ export function IntegrationsPage() {
             </div>
           </div>
           <div className="form-actions" style={{ marginTop: 12 }}>
-            <button onClick={createIntegration} className="btn-primary" disabled={!form.name.trim() || !INTEGRATION_TYPES.find(t => t.value === form.type)?.active}>Create Integration</button>
+            <button onClick={createIntegration} className="btn-primary" disabled={creating || !form.name.trim() || !form.provider.trim() || !INTEGRATION_TYPES.find(t => t.value === form.type)?.active}>{creating ? 'Creating...' : 'Create Integration'}</button>
             <button onClick={() => setShowCreate(false)} className="btn-secondary">Cancel</button>
           </div>
         </div>
@@ -230,7 +237,8 @@ export function IntegrationsPage() {
                         <div style={{ display: 'flex', gap: 4 }}>
                           <button onClick={() => toggleEnabled(i)} className="btn-small btn-secondary">{i.enabled ? 'Disable' : 'Enable'}</button>
                           <button onClick={() => testIntegration(i.id)} className="btn-small btn-secondary">Test</button>
-                          <button onClick={() => syncIntegration(i.id)} className="btn-small btn-secondary">Sync</button>
+                          {/* Only threat intelligence has something to fetch; a SIEM forwards by itself. */}
+                          {i.type === 'threat_intel' && <button onClick={() => syncIntegration(i.id)} className="btn-small btn-secondary">Sync</button>}
                           <button onClick={() => deleteIntegration(i.id)} className="btn-small btn-danger">Del</button>
                         </div>
                       </td>

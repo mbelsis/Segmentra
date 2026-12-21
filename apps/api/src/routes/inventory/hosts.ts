@@ -169,6 +169,18 @@ async function credentialAssignmentProblem(req: any, body: any, value: string | 
   return null;
 }
 
+/** Published-port enforcement and the encrypted-overlay switch change what an approved policy compiles to. */
+export const DOCKER_SETTINGS_FORBIDDEN = {
+  error: 'forbidden',
+  message: "Only admins can change a host's Docker settings (rules on published ports, encrypted overlay): they change what the firewall enforces on the host."
+} as const;
+
+/** A rename that moves the host to another project changes which hosts "same project only" rules resolve to. */
+export const PROJECT_CHANGE_FORBIDDEN = {
+  error: 'project_change_requires_admin',
+  message: 'This new name would move the host to another project. Only an admin can do that. A new name inside the same project is fine.'
+} as const;
+
 export const SSH_TARGET_FORBIDDEN = {
   error: 'forbidden',
   message: "Only admins can set or change a host's SSH address/port"
@@ -393,6 +405,8 @@ hostsRouter.post('/', requireRole('operator', 'admin'), async (req, res) => {
   const swarmCols = swarmColumns(b);
   // Swarm membership opens the Swarm ports to the node's address on every other node: admin-only like mgmtIp.
   if (!isAdmin(req) && swarmCols.cluster !== null) return res.status(403).json(SWARM_FORBIDDEN);
+  // Same for the two Docker switches: the defaults (off) may be sent with the whole form.
+  if (!isAdmin(req) && (b.dockerPublishedPorts === true || b.swarmEncryptedOverlay === true)) return res.status(403).json(DOCKER_SETTINGS_FORBIDDEN);
   if (!isAdmin(req)) {
     const scopedTags = await credentialScopedIds('TAG', b.tagIds ?? []);
     const scopedVlan = await credentialScopedIds('VLAN', [b.vlanId]);
@@ -681,8 +695,9 @@ async function updateHost(req: any, res: any) {
   const credProblem = await credentialAssignmentProblem(req, req.body, b.sshCredentialId);
   if (credProblem) return res.status(credProblem.status).json(credProblem.body);
   // Swarm profile: sent as a group (swarmCluster/swarmRole/swarmAddr); an empty cluster clears it.
-  const setSwarm = ['swarmCluster', 'swarmRole', 'swarmAddr'].some((k) => Object.prototype.hasOwnProperty.call(req.body ?? {}, k));
-  const swarmCols = swarmColumns(b);
+  const sent = (k: string) => Object.prototype.hasOwnProperty.call(req.body ?? {}, k);
+  const setSwarm = ['swarmCluster', 'swarmRole', 'swarmAddr'].some(sent);
+  let swarmCols = swarmColumns(b);
   const clearMgmtIp = b.mgmtIp === null;
   const newMgmtIp = typeof b.mgmtIp === 'string' && b.mgmtIp !== '' ? b.mgmtIp : null;
 
@@ -731,6 +746,16 @@ async function updateHost(req: any, res: any) {
       ? b.tagIds.filter((id) => !currentTags.some((t) => String(t.tag_id) === id))
       : [];
 
+    // A partial Swarm update (role or address without the cluster name) keeps the stored values of the rest;
+    // without this the missing cluster name would clear the whole membership.
+    if (before && setSwarm && !sent('swarmCluster')) {
+      swarmCols = swarmColumns({
+        swarmCluster: before.swarm_cluster ?? null,
+        swarmRole: sent('swarmRole') && b.swarmRole ? b.swarmRole : (before.swarm_role ?? null),
+        swarmAddr: sent('swarmAddr') ? b.swarmAddr : (before.swarm_addr ?? null)
+      });
+    }
+
     if (before && !isAdmin(req)) {
       // Swarm membership is admin-only (like mgmtIp); the unchanged values may be resent with the whole form.
       if (setSwarm) {
@@ -740,6 +765,27 @@ async function updateHost(req: any, res: any) {
         if (!same) {
           await client.query('ROLLBACK');
           return res.status(403).json(SWARM_FORBIDDEN);
+        }
+      }
+      // Rules on Docker-published ports and the encrypted-overlay switch: admin-only, unchanged values may be resent.
+      const dockerChanged = (typeof b.dockerPublishedPorts === 'boolean' && b.dockerPublishedPorts !== Boolean(before.docker_published_ports))
+        || (typeof b.swarmEncryptedOverlay === 'boolean' && b.swarmEncryptedOverlay !== Boolean(before.swarm_encrypted_overlay));
+      if (dockerChanged) {
+        await client.query('ROLLBACK');
+        return res.status(403).json(DOCKER_SETTINGS_FORBIDDEN);
+      }
+      // A new hostname may not move the host to another project (the project is derived from the name unless set by
+      // hand, and decides which hosts "same project only" rules resolve to): admin-only, like projectOverride below.
+      // Compared by the SQL function itself on the locked row; a rename inside the project stays allowed.
+      if (b.hostname) {
+        const moved = (await client.query(
+          `SELECT (segmentra_host_project($2::text, project_override) IS DISTINCT FROM segmentra_host_project(hostname, project_override)) AS project_changes
+             FROM hosts WHERE id = $1`,
+          [req.params.id, b.hostname]
+        )).rows[0]?.project_changes === true;
+        if (moved) {
+          await client.query('ROLLBACK');
+          return res.status(403).json(PROJECT_CHANGE_FORBIDDEN);
         }
       }
       // Tags / VLANs an SSH credential is scoped to decide which credential the host gets: admin-only.

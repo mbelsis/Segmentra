@@ -214,6 +214,9 @@ export async function sendNotification(payload: NotificationPayload): Promise<vo
 /** Default retention of operational logs, in days (SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS). */
 export const OPERATIONAL_LOG_RETENTION_DEFAULT_DAYS = 180;
 
+/** Runs of a discovery profile that the retention never deletes, however old. */
+export const DISCOVERY_RUNS_KEPT_PER_PROFILE = 20;
+
 export function operationalLogRetentionDays(raw = process.env.SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS): number {
   const n = Number.parseInt(String(raw ?? ''), 10);
   if (!Number.isFinite(n) || n < 1) return OPERATIONAL_LOG_RETENTION_DEFAULT_DAYS;
@@ -222,8 +225,10 @@ export function operationalLogRetentionDays(raw = process.env.SEGMENTRA_OPERATIO
 
 /**
  * Delete operational log rows older than the retention (SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS, default 180
- * days): notification_log, integration_events and security_audit_results (the newest scan is always kept, the
- * compliance report reads it). The audit trail (audit_events) and compliance reports are never pruned.
+ * days): notification_log, integration_events, security_audit_results (the newest scan is always kept, the
+ * compliance report reads it) and finished discovery_runs (the newest DISCOVERY_RUNS_KEPT_PER_PROFILE of every
+ * profile are always kept, a RUNNING run is never deleted). The audit trail (audit_events) and compliance reports
+ * are never pruned.
  * Deletes in batches so a large backlog does not hold long locks. Meant to run daily.
  */
 export async function pruneOperationalLogs(opts: { retentionDays?: number; batchSize?: number } = {}): Promise<Record<string, number>> {
@@ -238,6 +243,19 @@ export async function pruneOperationalLogs(opts: { retentionDays?: number; batch
               SELECT id FROM security_audit_results
                WHERE created_at < now() - make_interval(days => $1)
                  AND id <> (SELECT id FROM security_audit_results ORDER BY created_at DESC, id DESC LIMIT 1)
+               LIMIT $2)`,
+    },
+    {
+      // A profile can run every minute and each run stores its per-address results.
+      name: 'discovery_runs',
+      sql: `DELETE FROM discovery_runs WHERE id IN (
+              SELECT r.id FROM (
+                SELECT id, status, started_at,
+                       row_number() OVER (PARTITION BY profile_id ORDER BY started_at DESC, id DESC) AS rn
+                  FROM discovery_runs
+              ) r
+               WHERE r.status <> 'RUNNING' AND r.rn > ${DISCOVERY_RUNS_KEPT_PER_PROFILE}
+                 AND r.started_at < now() - make_interval(days => $1)
                LIMIT $2)`,
     },
   ];

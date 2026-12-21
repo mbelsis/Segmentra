@@ -15,21 +15,34 @@
 # integrity, PostgreSQL dump header and completion marker) and the restore, including dropping
 # the old schema, runs as ONE transaction: if anything fails the old database is left intact.
 #
-# Environment: DB_USER / DB_NAME (default segmentra), COMPOSE_FILE / COMPOSE_PROFILES as for docker compose.
+# dump also saves the pinned SSH host keys (known_hosts of segmentra-app) next to the SQL file, as
+# <name>.known_hosts, when that container exists. restore does not put them back; see
+# docs/backup-restore.md. A relative FILE is taken from the directory the script is called from.
+#
+# Environment: DB_USER / DB_NAME (from the shell, else .env, else segmentra), COMPOSE_FILE / COMPOSE_PROFILES as for docker compose.
 set -euo pipefail
 # Dumps contain password hashes and encrypted secrets: never create them group/world-readable.
 umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CALLER_DIR="$PWD"
 cd "$ROOT_DIR"
 
-DB_USER="${DB_USER:-segmentra}"
-DB_NAME="${DB_NAME:-segmentra}"
+# A value the way docker compose resolves it: environment, then .env, then the default.
+env_value() {
+  local value="${!1:-}"
+  if [[ -z "$value" && -f .env ]]; then
+    value="$(sed -n "s/^$1=//p" .env | tail -n1 | tr -d "\r\"'")"
+  fi
+  echo "${value:-$2}"
+}
+DB_USER="$(env_value DB_USER segmentra)"
+DB_NAME="$(env_value DB_NAME segmentra)"
 SERVICE="segmentra-db"
 BACKUP_DIR="${SEGMENTRA_BACKUP_DIR:-$ROOT_DIR/backups}"
 
 usage() {
-  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 1
 }
 
@@ -48,13 +61,27 @@ cat_dump() {
   esac
 }
 
+# A relative FILE is meant from where the script was called, not from the repo root this script
+# changes into. A restore still finds a path that only exists under the repo root (the documented
+# "restore backups/<file>" from any directory).
+absolute_file() {
+  case "$1" in
+    ""|/*) echo "$1" ;;
+    *) if [[ "${2:-}" == "existing" && ! -e "$CALLER_DIR/$1" && -e "$ROOT_DIR/$1" ]]; then echo "$ROOT_DIR/$1"; else echo "$CALLER_DIR/$1"; fi ;;
+  esac
+}
+
 cmd="${1:-}"
 case "$cmd" in
   dump)
     need_db
     mkdir -p -m 700 "$BACKUP_DIR"
     chmod 700 "$BACKUP_DIR" 2>/dev/null || true
-    FILE="${2:-$BACKUP_DIR/segmentra-$(date -u +%Y%m%dT%H%M%SZ).sql.gz}"
+    if [[ -n "${2:-}" ]]; then
+      FILE="$(absolute_file "$2")"
+    else
+      FILE="$BACKUP_DIR/segmentra-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+    fi
     echo "[backup] Dumping database $DB_NAME to $FILE"
     # Write to a temporary file next to the target and rename only after a complete dump,
     # so a failed pg_dump never leaves a truncated file that looks like a valid backup.
@@ -65,10 +92,23 @@ case "$cmd" in
     mv -f "$TMP_FILE" "$FILE"
     trap - EXIT
     echo "[backup] Done: $(du -h "$FILE" | cut -f1)"
+    # The pinned SSH host keys live in a Docker volume, not in the database. Without them a rebuilt
+    # server trusts every managed host again on first contact. Never fails the dump.
+    KH_FILE="${FILE%.gz}"
+    KH_FILE="${KH_FILE%.sql}.known_hosts"
+    KH_TMP="$KH_FILE.partial.$$"
+    if docker compose cp segmentra-app:/home/node/.ssh/known_hosts "$KH_TMP" >/dev/null 2>&1 && [[ -f "$KH_TMP" ]]; then
+      chmod 600 "$KH_TMP"
+      mv -f "$KH_TMP" "$KH_FILE"
+      echo "[backup] Pinned SSH host keys: $KH_FILE"
+    else
+      rm -f "$KH_TMP"
+      echo "[backup] NOTE: the pinned SSH host keys were not saved (no segmentra-app container, or it has no known_hosts yet)."
+    fi
     echo "[backup] Keep a copy of .env (SEGMENTRA_KEK_B64, JWT_SECRET) with this file: stored secrets cannot be decrypted without it."
     ;;
   restore)
-    FILE="${2:-}"
+    FILE="$(absolute_file "${2:-}" existing)"
     [[ -n "$FILE" && -f "$FILE" ]] || { echo "[backup] ERROR: backup file not found: '$FILE'" >&2; usage; }
 
     # 1. Validate the file BEFORE touching the database.
@@ -122,6 +162,12 @@ case "$cmd" in
           psql -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 -q --single-transaction -f - >/dev/null \
       || { echo "[backup] ERROR: restore failed; the transaction was rolled back and the previous database is unchanged." >&2; exit 1; }
     echo "[backup] Restore complete. Start the API again: docker compose up -d segmentra-app (it runs any pending migrations)."
+    KH_FILE="${FILE%.gz}"
+    KH_FILE="${KH_FILE%.sql}.known_hosts"
+    if [[ -f "$KH_FILE" ]]; then
+      echo "[backup] On a rebuilt server also put the pinned SSH host keys back once the API runs:"
+      echo "[backup]   docker compose exec -T segmentra-app sh -c 'cat > /home/node/.ssh/known_hosts' < \"$KH_FILE\""
+    fi
     ;;
   list)
     ls -lh "$BACKUP_DIR"/segmentra-*.sql.gz 2>/dev/null || echo "[backup] No backups in $BACKUP_DIR"

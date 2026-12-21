@@ -142,10 +142,15 @@ test('run-ssh reports applyAttempted from the apply step on, in every failure af
   assert.match(src, /liveRulesHash, persistence, applyAttempted \}/);
 });
 
-test('ansibleFailureMayBeApplied: only a timed-out run, and only hosts without a known outcome (or recap ok)', () => {
+test('ansibleFailureMayBeApplied: a timed-out run for hosts without a known outcome (or recap ok); otherwise what the playbook reported', () => {
   const f = deployments.ansibleFailureMayBeApplied;
   assert.equal(f({ timedOut: false }), false);
   assert.equal(f({ timedOut: false, outcome: { ok: false } }), false);
+  // Review 2026-12 (02-1): no longer "never without a timeout". A host that failed after its revert was armed and whose
+  // previous state is not known to be back may carry the rules (details: tests/review-2026-12-deployments.test.mjs).
+  assert.equal(f({ timedOut: false, outcome: { ok: false, armed: true } }), true);
+  assert.equal(f({ timedOut: false, outcome: { ok: false, armed: true, failureOutcome: 'unknown' } }), true);
+  assert.equal(f({ timedOut: false, outcome: { ok: false, armed: true, failureOutcome: 'restored' } }), false);
   assert.equal(f({ timedOut: true }), true, 'killed before its recap line');
   assert.equal(f({ timedOut: true, outcome: { ok: true } }), true, 'applied, but the run is counted as failed');
   assert.equal(f({ timedOut: true, outcome: { ok: false } }), false, 'recap shows the failure (playbook rolled back)');

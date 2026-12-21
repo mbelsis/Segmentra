@@ -54,9 +54,9 @@ export function AuditPage() {
 
   function currentParams(): any {
     const params: any = {};
-    if (filterActor) params.actor = filterActor;
-    if (filterAction) params.action = filterAction;
-    if (filterEntityType) params.entityType = filterEntityType;
+    if (filterActor.trim()) params.actor = filterActor.trim();
+    if (filterAction.trim()) params.action = filterAction.trim();
+    if (filterEntityType.trim()) params.entityType = filterEntityType.trim();
     const fromIso = localToIso(filterFrom);
     const toIso = localToIso(filterTo);
     if (fromIso) params.from = fromIso;
@@ -324,45 +324,44 @@ export function AuditPage() {
         <div className="form-grid">
           <div className="form-group">
             <label>Actor (User)</label>
-            <select
+            {/* Free text with suggestions: the suggestions only know the events loaded so far, the filter itself
+                searches the whole log for the exact value typed. */}
+            <input
+              list="audit-actors"
+              placeholder="All users"
               value={filterActor}
               onChange={(e) => setFilterActor(e.target.value)}
-            >
-              <option value="">All Users</option>
-              {allActors.map((actor) => (
-                <option key={actor} value={actor}>
-                  {actor}
-                </option>
-              ))}
-            </select>
+            />
+            <datalist id="audit-actors">
+              {allActors.map((actor) => <option key={actor} value={actor} />)}
+            </datalist>
+            <small>Exact username.</small>
           </div>
           <div className="form-group">
             <label>Action</label>
-            <select
+            <input
+              list="audit-actions"
+              placeholder="All actions"
               value={filterAction}
               onChange={(e) => setFilterAction(e.target.value)}
-            >
-              <option value="">All Actions</option>
-              {allActions.map((action) => (
-                <option key={action} value={action}>
-                  {formatAction(action)}
-                </option>
-              ))}
-            </select>
+            />
+            <datalist id="audit-actions">
+              {allActions.map((action) => <option key={action} value={action}>{formatAction(action)}</option>)}
+            </datalist>
+            <small>Exact action, for example DEPLOYMENT_FINISHED.</small>
           </div>
           <div className="form-group">
             <label>Entity Type</label>
-            <select
+            <input
+              list="audit-entity-types"
+              placeholder="All types"
               value={filterEntityType}
               onChange={(e) => setFilterEntityType(e.target.value)}
-            >
-              <option value="">All Types</option>
-              {allEntityTypes.map((type) => (
-                <option key={type} value={type}>
-                  {formatEntityType(type)}
-                </option>
-              ))}
-            </select>
+            />
+            <datalist id="audit-entity-types">
+              {allEntityTypes.map((type) => <option key={type} value={type}>{formatEntityType(type)}</option>)}
+            </datalist>
+            <small>Exact type, for example deployment.</small>
           </div>
           <div className="form-group">
             <label>From Date</label>

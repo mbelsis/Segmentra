@@ -57,7 +57,10 @@ const runScan = async (req: Request, res: Response) => {
 
     res.json({ ...result, scanId: savedRows[0].id, scannedAt: savedRows[0].created_at });
   } catch (e: any) {
-    res.status(500).json({ error: 'scan_failed', message: e.message });
+    // The detail (it can be database error text) goes to the log, not to the client.
+    // eslint-disable-next-line no-console
+    console.error('[SecurityAudit] scan failed:', e?.message ?? e);
+    res.status(500).json({ error: 'scan_failed', message: 'The security scan failed. See the API log for details.' });
   }
 };
 securityAuditRouter.post('/scan', requireRole('operator', 'admin'), runScan);
@@ -85,7 +88,9 @@ const latestScan = async (_req: Request, res: Response) => {
       triggeredBy: rows[0].triggered_by_username,
     });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    // eslint-disable-next-line no-console
+    console.error('[SecurityAudit] read failed:', e?.message ?? e);
+    res.status(500).json({ error: 'internal_error' });
   }
 };
 securityAuditRouter.get('/latest', latestScan);
@@ -109,7 +114,9 @@ securityAuditRouter.get('/history', async (_req, res) => {
       })),
     });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    // eslint-disable-next-line no-console
+    console.error('[SecurityAudit] read failed:', e?.message ?? e);
+    res.status(500).json({ error: 'internal_error' });
   }
 });
 
@@ -125,6 +132,8 @@ securityAuditRouter.get('/summary', async (_req, res) => {
     const summary = typeof rows[0].summary === 'string' ? JSON.parse(rows[0].summary) : rows[0].summary;
     res.json({ summary });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    // eslint-disable-next-line no-console
+    console.error('[SecurityAudit] read failed:', e?.message ?? e);
+    res.status(500).json({ error: 'internal_error' });
   }
 });

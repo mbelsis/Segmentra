@@ -714,6 +714,11 @@ export function TroubleshootPage() {
             {simResults.allRules.length > 0 && simResults.reason && (
               <div style={{ marginTop: 8, fontSize: '0.9em' }}><strong>Reason:</strong> {simResults.reason}</div>
             )}
+            {simResults.uncertain && (
+              <div role="note" style={{ marginTop: 8, fontSize: '0.9em', color: '#6b5310' }}>
+                <strong>Not certain:</strong> the rules on a host may differ from the ones evaluated. See the notes below.
+              </div>
+            )}
             {Array.isArray(simResults.notes) && simResults.notes.length > 0 && (
               <ul style={{ marginTop: 8, marginBottom: 0, fontSize: '0.85em', color: '#555' }}>
                 {simResults.notes.map((n: string, i: number) => <li key={i}>{n}</li>)}
@@ -884,6 +889,11 @@ export function TroubleshootPage() {
         {results && searchType === 'ip' && (
         <div className="card">
           <h2>Policies Matching IP: {results.ip}</h2>
+          {Array.isArray(results.notes) && results.notes.length > 0 && (
+            <ul role="note" style={{ marginTop: 0, fontSize: '0.85em', color: results.uncertain ? '#6b5310' : '#555' }}>
+              {results.notes.map((n: string, i: number) => <li key={i}>{n}</li>)}
+            </ul>
+          )}
           {results.results.length === 0 ? (
             <p style={{ color: '#666', fontStyle: 'italic' }}>No policies found matching this IP address.</p>
           ) : (
@@ -925,7 +935,12 @@ export function TroubleshootPage() {
                       <tbody>
                         {result.deployedHosts.map((dh: any, i: number) => (
                           <tr key={i}>
-                            <td><strong>{dh.hostname}</strong></td>
+                            <td>
+                              <strong>{dh.hostname}</strong>
+                              {dh.layer === 'base' && ' (through its base policy)'}
+                              {dh.layer === 'addon' && ' (through an add-on policy)'}
+                              {dh.policyOutdated && ' (deployed rules out of date)'}
+                            </td>
                             <td>{dh.mgmtIp || '-'}</td>
                             <td><code>{dh.deploymentStatus}</code></td>
                             <td><code>{dh.hostDeploymentStatus}</code></td>

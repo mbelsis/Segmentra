@@ -1,7 +1,7 @@
 import { currentBaseVersionIdOrNull, layeredRuleRows } from './policy-layers.js';
 import net from 'node:net';
 
-import { compileHostPolicy, firewallBackend, type InterfaceScope, type PolicyRule } from '@segmentra/compiler';
+import { compileHostPolicy, firewallBackend, rulesetSizeWarning, type InterfaceScope, type PolicyRule } from '@segmentra/compiler';
 import { pool } from '../db/pool.js';
 import {
   cidrContains,
@@ -215,7 +215,7 @@ export async function checkDeploymentSafety(params: {
     // 1) The policy must compile for this host at all (incl. FORWARD rules and protected devices).
     try {
       const protectedDestinations = await getProtectedDestinations(host.id);
-      compileHostPolicy({
+      const compiled = compileHostPolicy({
         host: {
           id: host.id,
           hostname: host.hostname,
@@ -261,6 +261,9 @@ export async function checkDeploymentSafety(params: {
         protectedDestinations,
         ...(await getDockerCompileInput(host.id)),
       });
+      // iptables / UFW have no address sets: one rule between two large tags becomes sources x destinations lines.
+      const sizeWarning = rulesetSizeWarning(compiled, host.hostname);
+      if (sizeWarning) result.warnings.push(sizeWarning);
     } catch (e: any) {
       result.errors.push(`Host ${host.hostname}: policy does not compile: ${e?.message ?? String(e)}`);
       addKind('compile_error');

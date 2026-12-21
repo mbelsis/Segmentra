@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api, errorMessage } from '../lib/api';
+import { useBusy } from '../lib/use-busy';
 
 /** Parse a JSON object from a textarea. Returns an error message instead of silently falling back to {}. */
 function parseConfigJson(text: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
@@ -42,6 +43,9 @@ export function NotificationsPage() {
   const [form, setForm] = useState({ name: '', type: 'slack', config: '', enabled: true });
   const [configError, setConfigError] = useState('');
   const [ruleForm, setRuleForm] = useState({ eventType: 'DEPLOYMENT_COMPLETED', enabled: true });
+  const [creating, runCreate] = useBusy();
+  const [addingRule, runAddRule] = useBusy();
+  const selectSeq = useRef(0);
 
   const load = async () => {
     setLoading(true);
@@ -55,16 +59,21 @@ export function NotificationsPage() {
   useEffect(() => { load(); }, []);
 
   const selectChannel = async (ch: any) => {
+    // A slower answer for the channel clicked before must not list its rules under this one
+    // (the "x" next to a rule deletes the rule that is listed).
+    const seq = ++selectSeq.current;
+    if (selectedChannel?.id !== ch.id) { setRules([]); setLog([]); }
     setSelectedChannel(ch);
     setShowAddRule(false);
     try {
       const res = await api.notifications.channel(ch.id);
+      if (seq !== selectSeq.current) return;
       setRules(res.rules);
       setLog(res.recentLog);
-    } catch (e: any) { setError(e.message); }
+    } catch (e: any) { if (seq === selectSeq.current) setError(e.message); }
   };
 
-  const createChannel = async () => {
+  const createChannel = () => runCreate(async () => {
     setError(''); // clear any stale error from an earlier action
     try {
       const parsed = parseConfigJson(form.config);
@@ -75,14 +84,14 @@ export function NotificationsPage() {
       setForm({ name: '', type: 'slack', config: '', enabled: true });
       load();
     } catch (e: any) { setError(errorMessage(e)); }
-  };
+  });
 
   const deleteChannel = async (id: string) => {
     if (!confirm('Delete this notification channel and all its rules?')) return;
     setError(''); // clear any stale error from an earlier action
     try {
       await api.notifications.deleteChannel(id);
-      if (selectedChannel?.id === id) { setSelectedChannel(null); setRules([]); setLog([]); }
+      if (selectedChannel?.id === id) { selectSeq.current++; setSelectedChannel(null); setRules([]); setLog([]); }
       load();
     } catch (e: any) { setError(e.message); }
   };
@@ -95,7 +104,7 @@ export function NotificationsPage() {
     } catch (e: any) { setError(e.message); }
   };
 
-  const addRule = async () => {
+  const addRule = () => runAddRule(async () => {
     if (!selectedChannel) return;
     setError(''); // clear any stale error from an earlier action
     try {
@@ -103,17 +112,19 @@ export function NotificationsPage() {
       setShowAddRule(false);
       selectChannel(selectedChannel);
     } catch (e: any) { setError(e.message); }
-  };
+  });
 
-  const deleteRule = async (ruleId: string) => {
+  const deleteRule = async (rule: { id: string; event_type: string }) => {
+    if (!confirm(`Remove the rule "${rule.event_type}" from channel "${selectedChannel?.name ?? ''}"? The channel stops being notified of this event.`)) return;
     setError(''); // clear any stale error from an earlier action
     try {
-      await api.notifications.deleteRule(ruleId);
+      await api.notifications.deleteRule(rule.id);
       if (selectedChannel) selectChannel(selectedChannel);
     } catch (e: any) { setError(e.message); }
   };
 
   const loadLog = async () => {
+    selectSeq.current++; // the log tab shares `log` with the channel panel
     setTab('log');
     try {
       const res = await api.notifications.log();
@@ -190,7 +201,7 @@ export function NotificationsPage() {
             </div>
           </div>
           <div className="form-actions" style={{ marginTop: 12 }}>
-            <button onClick={createChannel} className="btn-primary" disabled={!form.name.trim() || !CHANNEL_TYPES.find(t => t.value === form.type)?.active}>Create Channel</button>
+            <button onClick={createChannel} className="btn-primary" disabled={creating || !form.name.trim() || !CHANNEL_TYPES.find(t => t.value === form.type)?.active}>{creating ? 'Creating...' : 'Create Channel'}</button>
             <button onClick={() => setShowCreate(false)} className="btn-secondary">Cancel</button>
           </div>
         </div>
@@ -242,7 +253,7 @@ export function NotificationsPage() {
                       <select value={ruleForm.eventType} onChange={e => setRuleForm(f => ({ ...f, eventType: e.target.value }))}>
                         {EVENT_TYPES.map(et => <option key={et} value={et}>{et.replace(/_/g, ' ')}</option>)}
                       </select>
-                      <button onClick={addRule} className="btn-small btn-primary">Add</button>
+                      <button onClick={addRule} disabled={addingRule} className="btn-small btn-primary">Add</button>
                       <button onClick={() => setShowAddRule(false)} className="btn-small btn-secondary">Cancel</button>
                     </div>
                   </div>
@@ -255,7 +266,7 @@ export function NotificationsPage() {
                       <tr key={r.id}>
                         <td>{r.event_type.replace(/_/g, ' ')}</td>
                         <td><span style={{ color: r.enabled ? '#5a7a3a' : '#97846c' }}>{r.enabled ? 'Enabled' : 'Disabled'}</span></td>
-                        <td><button onClick={() => deleteRule(r.id)} className="btn-small btn-danger" style={{ padding: '2px 8px', minHeight: 'auto' }}>x</button></td>
+                        <td><button onClick={() => deleteRule(r)} className="btn-small btn-danger" style={{ padding: '2px 8px', minHeight: 'auto' }}>x</button></td>
                       </tr>
                     ))}
                     {rules.length === 0 && <tr><td colSpan={3} className="empty-state">No event subscriptions. Add events to receive notifications on this channel.</td></tr>}

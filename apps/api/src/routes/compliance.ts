@@ -383,16 +383,21 @@ complianceRouter.get('/hosts/:hostId/firewall-logs', async (req, res) => {
 
 /**
  * Scheduled drift detection (services/drift-monitor.ts).
- * GET /compliance/drift: the stored result of the last automatic check per host and the schedule.
+ * GET /compliance/drift: the stored result of the last automatic check per host, the hosts it could not read
+ * (`unreadable`) and the schedule. A host's `checkedAt` is the time of its last conclusive result.
  * POST /compliance/drift/run: start a run now (in the background); 409 when one is already in progress.
  */
 complianceRouter.get('/drift', async (_req, res) => {
-  const { listDriftStatus, driftCheckIntervalMinutes, driftRunInProgress } = await import('../services/drift-monitor.js');
+  const { listDriftStatus, listUnreadableHosts, driftCheckIntervalMinutes, driftRunInProgress } = await import('../services/drift-monitor.js');
   const hosts = await listDriftStatus();
+  // Hosts the check should cover but could not read: their stored status (if any) is not a fresh result.
+  const unreadable = await listUnreadableHosts();
   return res.json({
     intervalMinutes: driftCheckIntervalMinutes(),
     running: driftRunInProgress(),
     drifted: hosts.filter((h: any) => h.status === 'drifted').length,
+    unreadableCount: unreadable.length,
+    unreadable,
     hosts,
   });
 });

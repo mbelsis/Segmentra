@@ -13,6 +13,12 @@ import { sendNotification } from './notifications.js';
  *
  * Each host is checked under its firewall lock (tryAcquireHostLock): a host with a deployment, learning session or
  * policy test in progress is skipped for this run instead of being reported as drifted while its rules are changing.
+ *
+ * A host the check could not read (SSH unreachable, broken credential, no comparable baseline) keeps its stored status,
+ * but it must not look freshly checked: checked_at is the time of the last CONCLUSIVE result and only last_error is
+ * written. listUnreadableHosts() returns those hosts (and the ones that never had a conclusive result, which have no
+ * row) for GET /api/compliance/drift, and a run records one COMPLIANCE_DRIFT_UNREADABLE audit event for the hosts
+ * that became unreadable in it and names them in the run's notification. They are never counted as drifted.
  */
 
 export const DRIFT_CHECK_MIN_MINUTES = 5;
@@ -62,6 +68,8 @@ export interface DriftRunSummary {
   inconclusive: number;
   newlyDrifted: string[];
   resolved: string[];
+  /** Hostnames that could be read (or had no failed check) before and could not be read in this run. */
+  newlyUnreadable: string[];
 }
 
 type CheckFn = (hostId: string) => Promise<DriftCheckResult>;
@@ -69,6 +77,31 @@ type LockFn = (hostId: string) => Promise<(() => Promise<void>) | null>;
 interface DriftRunOptions { check?: CheckFn; lock?: LockFn; triggeredBy?: string | null }
 
 let running: Promise<DriftRunSummary> | null = null;
+
+const SYSTEM_ENTITY_ID = '00000000-0000-0000-0000-000000000000';
+
+/**
+ * Hosts without a host_drift_status row that the last run of this process could not read, with the error. The table
+ * only takes conclusive statuses, so the error of a host that never had one lives here; after a restart the next run
+ * fills it again (until then such a host is listed without an error text).
+ */
+let unreadableWithoutRow = new Map<string, string>();
+/** When the last run of this process finished. */
+let lastRunFinishedAt: Date | null = null;
+
+/** Enabled hosts whose latest successful deployment is still in place (not removed by an expiry REMOVE). */
+const ELIGIBLE_HOSTS_FROM = `
+       FROM hosts h
+       JOIN LATERAL (
+         SELECT dh.expiry_status, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) AS deployed_at
+           FROM deployment_hosts dh
+           JOIN deployments d ON d.id = dh.deployment_id
+          WHERE dh.host_id = h.id AND dh.status = 'SUCCEEDED'
+          ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC
+          LIMIT 1
+       ) last ON true
+       LEFT JOIN host_drift_status s ON s.host_id = h.id
+      WHERE h.enabled = true AND h.mgmt_ip IS NOT NULL AND COALESCE(last.expiry_status, '') <> 'REMOVED'`;
 
 /** True while a drift run is in progress in this process. */
 export function driftRunInProgress(): boolean {
@@ -90,32 +123,39 @@ export function runDriftMonitor(opts: DriftRunOptions = {}): Promise<DriftRunSum
 async function doRun(opts: DriftRunOptions): Promise<DriftRunSummary> {
   const check: CheckFn = opts.check ?? (async (id) => (await import('../routes/compliance.js')).checkHostCompliance(id));
 
-  // Enabled hosts whose latest successful deployment is still in place (not removed by an expiry REMOVE).
   const { rows: hosts } = await pool.query(
-    `SELECT h.id, h.hostname, s.status AS previous_status
-       FROM hosts h
-       JOIN LATERAL (
-         SELECT dh.expiry_status
-           FROM deployment_hosts dh
-           JOIN deployments d ON d.id = dh.deployment_id
-          WHERE dh.host_id = h.id AND dh.status = 'SUCCEEDED'
-          ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC
-          LIMIT 1
-       ) last ON true
-       LEFT JOIN host_drift_status s ON s.host_id = h.id
-      WHERE h.enabled = true AND h.mgmt_ip IS NOT NULL AND COALESCE(last.expiry_status, '') <> 'REMOVED'
+    `SELECT h.id, h.hostname, s.status AS previous_status, s.last_error AS previous_error
+     ${ELIGIBLE_HOSTS_FROM}
       ORDER BY h.hostname, h.id`
   );
 
-  const summary: DriftRunSummary = { checked: 0, skippedBusy: 0, compliant: 0, drifted: 0, inconclusive: 0, newlyDrifted: [], resolved: [] };
+  const summary: DriftRunSummary = { checked: 0, skippedBusy: 0, compliant: 0, drifted: 0, inconclusive: 0, newlyDrifted: [], resolved: [], newlyUnreadable: [] };
   const detected: Array<{ hostId: string; hostname: string; reason: string | null; message: string | null }> = [];
+  const becameUnreadable: Array<{ hostId: string; hostname: string; error: string }> = [];
+  const previousWithoutRow = unreadableWithoutRow;
+  const nowWithoutRow = new Map<string, string>();
+
+  // The check of `host` did not conclude. `expected`: a log-only session is running, which is not a failure to report.
+  const recordUnreadable = async (host: any, note: string, expected: boolean) => {
+    const error = String(note).slice(0, 1000);
+    // checked_at stays: it is the time of the last conclusive result.
+    await pool.query(`UPDATE host_drift_status SET last_error = $2 WHERE host_id = $1`, [host.id, error]);
+    const hadRow = host.previous_status != null;
+    if (!hadRow) nowWithoutRow.set(String(host.id), error);
+    const knownBefore = hadRow ? host.previous_error != null : previousWithoutRow.has(String(host.id));
+    if (!knownBefore && !expected) becameUnreadable.push({ hostId: host.id, hostname: host.hostname, error });
+  };
 
   await runWithConcurrency(hosts, DRIFT_CHECK_CONCURRENCY, async (host: any) => {
     let release: (() => Promise<void>) | null = null;
+    let concluded = false;
     try {
       release = await (opts.lock ?? tryAcquireHostLock)(host.id);
       if (!release) {
         summary.skippedBusy++;
+        // Not read in this run: what the previous run found still stands.
+        const before = previousWithoutRow.get(String(host.id));
+        if (before !== undefined && host.previous_status == null) nowWithoutRow.set(String(host.id), before);
         return;
       }
       const result = await check(host.id);
@@ -123,8 +163,7 @@ async function doRun(opts: DriftRunOptions): Promise<DriftRunSummary> {
       const t = driftTransition(host.previous_status, result);
       if (t.store === null) {
         summary.inconclusive++;
-        const note = result.error ?? result.message ?? result.status;
-        await pool.query(`UPDATE host_drift_status SET checked_at = now(), last_error = $2 WHERE host_id = $1`, [host.id, String(note).slice(0, 1000)]);
+        await recordUnreadable(host, result.error ?? result.message ?? result.status, !!result.activeSession);
         return;
       }
       summary[t.store]++;
@@ -136,6 +175,7 @@ async function doRun(opts: DriftRunOptions): Promise<DriftRunSummary> {
            drifted_since = CASE WHEN EXCLUDED.status = 'drifted' THEN COALESCE(host_drift_status.drifted_since, now()) END`,
         [host.id, t.store, result.reason ?? null, result.message ? String(result.message).slice(0, 2000) : null]
       );
+      concluded = true;
       if (t.kind === 'none') return;
       const action = t.kind === 'detected' ? 'COMPLIANCE_DRIFT_DETECTED' : 'COMPLIANCE_DRIFT_RESOLVED';
       await createAuditEvent({
@@ -155,23 +195,57 @@ async function doRun(opts: DriftRunOptions): Promise<DriftRunSummary> {
       summary.inconclusive++;
       // eslint-disable-next-line no-console
       console.error(`[Drift Monitor] ${host.hostname}:`, e?.message ?? e);
+      // Not when the result was already stored and only the audit event failed.
+      if (!concluded) await recordUnreadable(host, e?.message ?? String(e), false).catch(() => undefined);
     } finally {
       await release?.().catch(() => undefined);
     }
   });
 
-  if (detected.length > 0) {
+  unreadableWithoutRow = nowWithoutRow;
+  lastRunFinishedAt = new Date();
+  summary.newlyUnreadable = becameUnreadable.map((u) => u.hostname);
+
+  if (becameUnreadable.length > 0) {
+    // One event per run, not one per host: an outage of the management network would otherwise write hundreds.
+    await createAuditEvent({
+      actorUserId: null,
+      action: 'COMPLIANCE_DRIFT_UNREADABLE',
+      entityType: 'system',
+      entityId: SYSTEM_ENTITY_ID,
+      metadata: {
+        source: opts.triggeredBy ? 'manual_run' : 'scheduled_check',
+        hostCount: becameUnreadable.length,
+        hosts: becameUnreadable.slice(0, NOTIFIED_HOSTS_MAX),
+        truncated: becameUnreadable.length > NOTIFIED_HOSTS_MAX,
+      },
+    }).catch((e) => {
+      // eslint-disable-next-line no-console
+      console.error('[Drift Monitor] audit event failed:', e?.message ?? e);
+    });
+  }
+
+  if (detected.length > 0 || becameUnreadable.length > 0) {
+    const unreadableText = `${becameUnreadable.length} host${becameUnreadable.length === 1 ? '' : 's'} could not be checked`;
     await sendNotification({
       eventType: 'COMPLIANCE_DRIFT',
-      subject: detected.length === 1
-        ? `Firewall drift detected on ${detected[0].hostname}`
-        : `Firewall drift detected on ${detected.length} hosts`,
+      subject: detected.length === 0
+        ? `Firewall drift check: ${unreadableText}`
+        : detected.length === 1
+          ? `Firewall drift detected on ${detected[0].hostname}`
+          : `Firewall drift detected on ${detected.length} hosts`,
       body: {
         hostCount: detected.length,
         hostnames: detected.slice(0, NOTIFIED_HOSTS_MAX).map((d) => d.hostname),
         hosts: detected.slice(0, NOTIFIED_HOSTS_MAX),
         truncated: detected.length > NOTIFIED_HOSTS_MAX,
-        message: 'The live Segmentra rules on these hosts no longer match the last deployment. Redeploy to repair, or open Inventory -> Active Rules to compare.',
+        // Hosts that could be read before and not in this run: their rules are no longer being verified.
+        unreadableCount: becameUnreadable.length,
+        unreadableHosts: becameUnreadable.slice(0, NOTIFIED_HOSTS_MAX).map((u) => ({ hostname: u.hostname, error: u.error })),
+        message: [
+          ...(detected.length > 0 ? ['The live Segmentra rules on these hosts no longer match the last deployment. Redeploy to repair, or open Inventory -> Active Rules to compare.'] : []),
+          ...(becameUnreadable.length > 0 ? [`${unreadableText}: their rules are not being verified until the check can read them again.`] : []),
+        ].join(' '),
       },
     }).catch((e) => {
       // eslint-disable-next-line no-console
@@ -179,6 +253,56 @@ async function doRun(opts: DriftRunOptions): Promise<DriftRunSummary> {
     });
   }
   return summary;
+}
+
+export interface UnreadableHost {
+  hostId: string;
+  hostname: string;
+  /** Why the last check did not conclude; null when no check of this host has finished yet. */
+  error: string | null;
+  /** The stored status, which is the last conclusive result and may be out of date; null when there never was one. */
+  status: 'compliant' | 'drifted' | null;
+  /** When that conclusive result was read. */
+  lastConclusiveAt: string | Date | null;
+}
+
+/**
+ * Which eligible hosts count as "could not be checked" (exported for tests). `rows`: eligible hosts with a failed last
+ * check or without a stored result. A host without a result is listed when the last run of this process could not
+ * read it, or when a run has finished since its policy was deployed (so the run saw it and stored nothing); a host
+ * deployed after the last run is simply waiting for the next one.
+ */
+export function selectUnreadable(
+  rows: Array<{ hostId: string; hostname: string; status: string | null; lastError: string | null; checkedAt: string | Date | null; deployedAt: string | Date | null }>,
+  ctx: { withoutRow: Map<string, string>; lastRunAt: Date | null }
+): UnreadableHost[] {
+  const out: UnreadableHost[] = [];
+  for (const r of rows) {
+    const status = r.status === 'compliant' || r.status === 'drifted' ? r.status : null;
+    if (status) {
+      if (r.lastError != null) out.push({ hostId: r.hostId, hostname: r.hostname, error: r.lastError, status, lastConclusiveAt: r.checkedAt });
+      continue;
+    }
+    const known = ctx.withoutRow.get(String(r.hostId));
+    const seenByARun = ctx.lastRunAt !== null && (r.deployedAt == null || new Date(r.deployedAt).getTime() < ctx.lastRunAt.getTime());
+    if (known !== undefined || seenByARun) out.push({ hostId: r.hostId, hostname: r.hostname, error: known ?? null, status: null, lastConclusiveAt: null });
+  }
+  return out;
+}
+
+/** Hosts the drift check should cover but could not read (GET /api/compliance/drift, `unreadable`). */
+export async function listUnreadableHosts(): Promise<UnreadableHost[]> {
+  const { rows } = await pool.query(
+    `SELECT h.id AS "hostId", h.hostname, s.status, s.last_error AS "lastError", s.checked_at AS "checkedAt", last.deployed_at AS "deployedAt",
+            (SELECT max(checked_at) FROM host_drift_status) AS "lastStoredAt"
+     ${ELIGIBLE_HOSTS_FROM}
+        AND (s.host_id IS NULL OR s.last_error IS NOT NULL)
+      ORDER BY h.hostname, h.id`
+  );
+  // After a restart nothing is known in memory: the newest stored result says when a run last got through.
+  const stored = rows[0]?.lastStoredAt ? new Date(rows[0].lastStoredAt) : null;
+  const lastRunAt = lastRunFinishedAt && stored ? (lastRunFinishedAt > stored ? lastRunFinishedAt : stored) : lastRunFinishedAt ?? stored;
+  return selectUnreadable(rows, { withoutRow: unreadableWithoutRow, lastRunAt });
 }
 
 /** Stored drift status of all hosts that have one, drifted first (GET /api/compliance/drift). */

@@ -2,6 +2,44 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## New setting: users may approve their own changes (December 2026)
+
+No migration. Off by default, so nothing changes on upgrade.
+
+- **Admin → Approvals → Allow users to approve their own changes (small teams).** When an admin turns it on, the person who created, edited or submitted a policy version may approve it, and the creator of a deployment that needs approval may approve it. The `approver` or `admin` role is still required: for one person to create, approve and deploy, give that user `operator` and `approver` (or `admin`).
+- Each such approval is recorded with `selfApproved: true` in the Audit Log (`POLICY_APPROVE`, `DEPLOYMENT_APPROVED`), changing the setting writes `APPROVAL_SETTING_UPDATE`, and new compliance reports show whether the setting is on and how many self-approvals fell in the period.
+- Turning it on removes the four-eyes control; see [Security](security.md). Turning it off again restores it, also for versions that are still waiting.
+- API: `GET` / `PUT /api/admin/approval-setting` (admin, signed-in session), read-only for every role at `GET /api/policy-versions/approval-setting`.
+
+## Installer, Docker and backup changes (December 2026 review)
+
+No migration. Nothing changes for a running install until you rebuild (`docker compose up -d --build`).
+
+- **Rebuild the Ansible runner together with the API** (`docker compose up -d --build` does both). The playbooks in the runner image now print per-host markers the API relies on; with an old runner image a host of a failed Ansible run is recorded as "outcome unknown" with a note to rebuild the runner.
+- **Old deployment bundles are deleted.** The directories under `BUNDLES_DIR` of deployments that ended more than `SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS` (default 180) ago are removed daily; those deployments then show no playbook log.
+
+- **A first production install publishes the UI on `127.0.0.1` only.** `./install.sh --production` (and `install.ps1`) writes `WEB_BIND=127.0.0.1` to `.env` on a first install, because the UI is plain HTTP; `--listen-all` writes `0.0.0.0` instead and the installer warns. **Existing installs are not changed**: an `.env` without `WEB_BIND` keeps the compose default (every interface), also when the installer is run again. See [Reaching the UI after a production install](installation.md#reaching-the-ui-after-a-production-install).
+- **Optional settings in `.env` now reach the API container.** Until now `docker-compose.yml` passed only a fixed list, so settings such as `SEGMENTRA_SMTP_URL`, `SEGMENTRA_METRICS_TOKEN`, `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES`, `SEGMENTRA_EXPIRY_REMOVE_ADMIN_ONLY`, `SEGMENTRA_K8S_PROTECTED_NAMESPACES`, `SEGMENTRA_SKIP_MIGRATIONS` and the pool, timeout and lock settings had no effect in a Docker install. **Check your `.env` before upgrading:** a line that was ignored so far takes effect at the next `docker compose up -d`, and a value the API rejects (for example `SEGMENTRA_LDAP_TOKEN_TTL_MINUTES` outside 5–720) stops it from starting, with the reason in `docker compose logs segmentra-app`.
+- **nginx request sizes.** The bundled nginx accepts 25 MB only for the backup import and the OUI vendor list upload, and 2 MB on every other API path (it was 25 MB everywhere; the API itself never took more than 1 MB there). A reverse proxy in front needs no change.
+- **nginx caching.** Only the hashed files under `/assets/` are cached for a year; the favicon and logos are cached for an hour, so a changed logo shows up.
+- **The Ansible runner runs with an init process** (`init: true`), so finished SSH connections of Ansible runs no longer pile up as zombie processes. It takes effect when the runner container is recreated.
+- **`scripts/segmentra-backup.sh`:** `dump` also saves the pinned SSH host keys next to the SQL file (`*.known_hosts`); a relative file name is now taken from the directory the script is called from (a `restore backups/<file>` that only exists under the Segmentra folder still works); `DB_USER` / `DB_NAME` are read from `.env` as well. The procedure for rebuilding on another server was wrong (the API could not log in to the database afterwards) and is corrected in [backup-restore.md](backup-restore.md#rebuilding-the-installation-on-another-server).
+- **Skipped unique indexes.** `npm run db:migrate` (and every API start in Docker) now reports each unique index that migrations 046, 047 and 053 skipped because of duplicates, with the statement that creates it. Running the migrations again never created them; see [Before you upgrade](#before-you-upgrade).
+- **`SEGMENTRA_RESET_DB=1 ./start.sh`** (and `start.bat`) refuses when the folder holds a production install (`.env` with `SEGMENTRA_KEK_B64`, or a `segmentra-app` container).
+- An admin password reset, and the production start that replaces a default admin password, now revoke that user's API tokens. Scripts using a token of a user whose password an admin resets need a new token.
+
+## Inventory and compiler changes (December 2026 review)
+
+No migration.
+
+- **Some servers show as out of date once.** A policy scoped by interface role now lists the matching interfaces in name order. Until now the order followed the database rows, so the same server and policy could give two different hashes. A server with two or more enabled interfaces of the same role, whose rows were not in name order, is listed as out of date once after the upgrade. The rules on the server are equivalent; redeploy to clear it. Where a project template has automatic updates on, those servers are redeployed once by it. Policies scoped by interface name, or to all interfaces, are not affected.
+- **More inventory changes need an admin** (operators get `403`): a new hostname that moves a server to another project (`project_change_requires_admin`); the switches *rules on Docker-published ports* and *encrypted overlay* of a server; and adding, deleting or changing the role, name or enabled state of a server's interface when an approved or pending policy that applies to the server uses that role or name as its interface scope (`interface_in_approved_policy`). Scripts that do these with an operator token need an admin token.
+- **IoT gateways need the `iot-gateway` tag** when an asset is assigned to them (`400 invalid_gateway`). Existing assignments are kept.
+- **firewalld and UFW servers need Python 3.6 or later** (`python3`). Python 3.6 and 3.7 (RHEL, AlmaLinux and Rocky Linux 8, Ubuntu 18.04) failed before with a Python error; they work now.
+- **Configuration backup:** a server's SSH listen port is exported and imported. The import warns for every policy set that was an add-on policy or built on another set in the backup (both are still not restored), and does not apply a management VLAN that has no subnet.
+- **IoT coverage:** a rule without ports, or with more than 2,000 ports, is shown as "all services" and counts as cleartext allowed. The "cleartext services allowed" figure of compliance reports can go up for such assets.
+- `PUT /api/hosts/:id` with only `swarmRole` or `swarmAddr` keeps the stored Swarm name (it used to clear the membership).
+
 ## Release with migration 069: add-on policies
 
 - Migration 069 adds `policy_sets.is_addon` (false) and `deployments.addon_policy_version_ids` (empty). Existing policy sets are not add-ons and behave as before. The rulesets and hashes of servers that no add-on covers are unchanged, so no server shows as out of date because of the upgrade.
@@ -96,7 +134,7 @@ What changes for operators when upgrading. Read it before running `docker compos
 
 ## Release with migrations 051–053 (audit round 7)
 
-**Migrations.** `051_scope_membership_times` records when a host joined a tag, a VLAN or a policy set's host list, and when a policy set's scope changed; all existing memberships count as old (`-infinity`), so nothing that deploys today starts needing an approval because of the upgrade. It also adds `deployment_hosts.may_be_applied`, filled from the messages of hosts whose outcome was unknown. `052_unique_mgmt_ip` and `053_unique_mgmt_ip_port` make the SSH target unique: one host row per management address **and SSH port** (053 replaces 052's address-only index, so several machines behind one NAT gateway or bastion can be managed through different SSH ports). If several hosts share an address and port, the migration prints a `WARNING` listing them and skips the index (give each machine one host row, then run the migrations again); the API refuses new duplicates either way (`409 mgmt_ip_taken`).
+**Migrations.** `051_scope_membership_times` records when a host joined a tag, a VLAN or a policy set's host list, and when a policy set's scope changed; all existing memberships count as old (`-infinity`), so nothing that deploys today starts needing an approval because of the upgrade. It also adds `deployment_hosts.may_be_applied`, filled from the messages of hosts whose outcome was unknown. `052_unique_mgmt_ip` and `053_unique_mgmt_ip_port` make the SSH target unique: one host row per management address **and SSH port** (053 replaces 052's address-only index, so several machines behind one NAT gateway or bastion can be managed through different SSH ports). If several hosts share an address and port, the migration prints a `WARNING` listing them and skips the index (give each machine one host row, then create the index with the `CREATE UNIQUE INDEX` statement that the migration run prints); the API refuses new duplicates either way (`409 mgmt_ip_taken`).
 
 **Compiled rules change on every host** (hosts show drift until the next deployment): the output chain always accepts ICMPv6 neighbour discovery, MLD and DHCPv6 client traffic, the input chain also accepts MLD, Swarm nodes always allow the cluster ports **to** their peers, and a CIDR covered by another one in the same rule is dropped.
 
@@ -134,7 +172,7 @@ New environment variables: `SEGMENTRA_LOGIN_USER_MAX_FAILURES`, `SEGMENTRA_SIEM_
 
 ## Database migrations
 
-Migrations run automatically when `segmentra-app` starts (or with `npm run db:migrate`). All of them are idempotent and safe on a populated database. Some only create a unique index when the existing data allows it and otherwise print a PostgreSQL `WARNING` and continue; the API enforces the same rule for new writes either way. To get the index, rename or remove the duplicates listed in the warning and run the migrations again.
+Migrations run automatically when `segmentra-app` starts (or with `npm run db:migrate`). All of them are idempotent and safe on a populated database. Some only create a unique index when the existing data allows it and otherwise print a PostgreSQL `WARNING` and continue; the API enforces the same rule for new writes either way. The migration run (`npm run db:migrate`, and every start of `segmentra-app`) ends with a banner for each such index that is still missing, listing the duplicates. To get the index, resolve the duplicates, then run the `CREATE UNIQUE INDEX` statement that `npm run db:migrate` prints for the missing index (in a Docker install the same banner is in `docker compose logs segmentra-app` at every start; run the statement with `docker compose exec segmentra-db psql -U segmentra -d segmentra`). Running the migrations again does not create it: a migration that has run is not run a second time.
 
 | Migration | What it does | What it may warn about |
 |---|---|---|

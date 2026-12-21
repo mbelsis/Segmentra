@@ -14,6 +14,26 @@ export async function recordPolicyVersionEditor(db: Queryable, policyVersionId: 
   );
 }
 
+/** Versions whose approval is still ahead: what a change to their policy set alters is what an approver will approve. */
+export const OPEN_VERSION_STATUSES = ['DRAFT', 'REJECTED', 'PENDING_APPROVAL'];
+
+/**
+ * Separation of duties for changes to the POLICY SET that a version's approval covers: its base set, the add-on
+ * switch (both in versionContentHash) and its scope (which hosts the approval is good for). Whoever makes such a
+ * change becomes an editor of the set's open versions and may not approve them. Returns the version ids.
+ */
+export async function recordPolicySetChangeEditor(db: Queryable, policySetId: string, userId: string | null | undefined): Promise<string[]> {
+  if (!userId) return [];
+  const { rows } = await db.query(
+    `INSERT INTO policy_version_editors (policy_version_id, user_id)
+     SELECT pv.id, $2::uuid FROM policy_versions pv WHERE pv.policy_set_id = $1 AND pv.status = ANY($3::text[])
+     ON CONFLICT DO NOTHING
+     RETURNING policy_version_id`,
+    [policySetId, userId, OPEN_VERSION_STATUSES]
+  );
+  return rows.map((r: any) => String(r.policy_version_id));
+}
+
 /**
  * Has this version's content been approved by a second person? APPROVED and DEPLOYED, and an ARCHIVED version that
  * was approved before it was archived (archiving a PENDING_APPROVAL version leaves approved_by empty).
@@ -135,6 +155,36 @@ export async function versionContentHash(db: Queryable, versionId: string): Prom
     // Add-on policy (services/policy-addons.ts): approving rules to be ADDED to other policies is not approving them
     // as a policy of their own. Added only when set, so every other hash is unchanged.
     ...(baseRes.rows[0]?.is_addon === true ? { addon: true } : {}),
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+/**
+ * What an approver was shown, as one value: the version's content hash plus the policy set's scope (type, tag or
+ * VLAN, host list). The approval queue and the version GET return it and approve accepts it back
+ * (`expectedReviewToken`), so an approve clicked on a page opened before the scope, base or add-on switch changed
+ * answers 409 instead of approving the new state. Never stored; approved_rules_hash stays versionContentHash.
+ */
+export async function versionReviewToken(db: Queryable, versionId: string): Promise<string | null> {
+  const contentHash = await versionContentHash(db, versionId);
+  if (!contentHash) return null;
+  const s = await db.query(
+    `SELECT ps.scope_type, ps.scope_tag_id, ps.scope_vlan_id,
+            ARRAY(SELECT psh.host_id::text FROM policy_set_hosts psh WHERE psh.policy_set_id = ps.id ORDER BY 1) AS host_ids
+       FROM policy_versions pv JOIN policy_sets ps ON ps.id = pv.policy_set_id WHERE pv.id = $1`,
+    [versionId]
+  );
+  const row = s.rows[0];
+  if (!row) return null;
+  const canonical = JSON.stringify({
+    contentHash,
+    scope: [
+      row.scope_type ?? null,
+      row.scope_tag_id ? String(row.scope_tag_id).toLowerCase() : null,
+      row.scope_vlan_id ? String(row.scope_vlan_id).toLowerCase() : null,
+      // The host list only counts for a HOST_LIST scope (rows of another type are removed on a scope change anyway).
+      row.scope_type === 'HOST_LIST' ? [...(row.host_ids ?? [])].map((x: unknown) => String(x).toLowerCase()).sort() : [],
+    ],
   });
   return createHash('sha256').update(canonical).digest('hex');
 }

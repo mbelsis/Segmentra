@@ -10,7 +10,7 @@ import { z } from 'zod';
 
 import { compileHostPolicy, firewallBackend, type FirewallBackend, type RuleDirection } from '@segmentra/compiler';
 import { DEFAULT_ANSIBLE_TIMEOUT_MS, SEGMENTRA_MANAGER_PY } from '@segmentra/executor';
-import { parseAnsibleRecap, runAnsiblePlaybook, runSshDeployment, checkHostReadiness, checkHostPersistence, checkPrivateKey, persistenceSummary, readHostFirewallRules, type AnsibleAgentKey, type PersistenceResult, type SshHost, type SshHostInfo } from '@segmentra/executor';
+import { ansibleRunPrintsMarkers, ansibleRunStarted, parseAnsibleHostMarkers, parseAnsibleRecap, runAnsiblePlaybook, runSshDeployment, checkHostReadiness, checkHostPersistence, checkPrivateKey, persistenceSummary, readHostFirewallRules, type AnsibleAgentKey, type AnsibleHostMarkers, type AnsibleHostOutcome, type PersistenceResult, type SshHost, type SshHostInfo } from '@segmentra/executor';
 
 import { PolicyLayerError, baseVersionProblem, currentBaseVersionId, layeredRuleRows } from '../services/policy-layers.js';
 import { isSameProjectRule, sourceSetName } from '../services/host-projects.js';
@@ -28,8 +28,9 @@ import { checkFirstDeploymentReadiness, FIRST_POLICY_HOST_SQL } from '../service
 import { REVERT_SUPERSEDED_PREFIX, revertSupersededMessage, supersededRevertHosts, UNKNOWN_OUTCOME_APPLIED_AT_SQL } from '../services/deployment-applied.js';
 import { getSshCredentialForHost, loadSshCredential, materializeSshCredential, sshAuthFields, type MaterializedSshCredential } from '../services/ssh-credentials.js';
 import { checkDeploymentSafety } from '../services/safety-check.js';
-import { hostSshPorts, isPolicyVersionHighRisk } from '../services/high-risk.js';
-import { notifyDeploymentEvent } from '../services/notifications.js';
+import { hostSshPorts, isDeploymentHighRisk } from '../services/high-risk.js';
+import { selfApprovalAllowed } from '../services/approval-setting.js';
+import { notifyDeploymentEvent, operationalLogRetentionDays } from '../services/notifications.js';
 import { getManagementVlanCidrs, isManagementVlanError } from '../services/management-vlan.js';
 import { claimOwnership, isOwnedElsewhere, isPrimaryInstance, releaseOwnership } from '../services/instance-lock.js';
 
@@ -577,20 +578,19 @@ export async function sweepStaleSecrets(opts: { onlyDeployments?: string[]; ownT
   for (const ent of entries) {
     if (!ent.isDirectory() || !/^[0-9a-f-]{36}$/i.test(ent.name)) continue;
     const id = ent.name;
+    const dir = path.join(base, id);
+    // Look first: the ownership check below costs two queries, and nearly every directory has nothing to remove.
+    let files: string[] = [];
+    try { files = fs.readdirSync(dir); } catch { /* gone */ }
+    const leftovers = files.filter((f) => f === '.secrets' || f === 'host_vars' || /^ssh_key_/.test(f));
+    if (leftovers.length === 0) continue;
     if (opts.onlyDeployments) {
       if (!opts.onlyDeployments.includes(id)) continue;
     } else {
       if (activeExecutions.has(id)) continue;
       if (await isOwnedElsewhere('deployment', id)) continue;
     }
-    const dir = path.join(base, id);
-    for (const sub of ['.secrets', 'host_vars']) {
-      const p = path.join(dir, sub);
-      if (fs.existsSync(p)) rm(p);
-    }
-    let files: string[] = [];
-    try { files = fs.readdirSync(dir); } catch { /* gone */ }
-    for (const f of files) if (/^ssh_key_/.test(f)) rm(path.join(dir, f));
+    for (const f of leftovers) rm(path.join(dir, f));
   }
 
   const tmp = os.tmpdir();
@@ -618,6 +618,45 @@ export async function sweepStaleSecrets(opts: { onlyDeployments?: string[]; ownT
       stale = st.mtimeMs < PROCESS_STARTED_AT;
     }
     if (stale) rm(dir);
+  }
+  return { removed };
+}
+
+/** Deployment statuses in which nothing runs or will run without a new start (retry-failed moves back to QUEUED). */
+const BUNDLE_PRUNE_STATUSES = ['SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'EXPIRED'];
+
+/**
+ * Daily retention (index.ts, with the operational logs): remove BUNDLES_DIR/<deployment> (rule files, inventory, run
+ * logs) of deployments that ended more than SEGMENTRA_OPERATIONAL_LOG_RETENTION_DAYS ago. Never the directory of a
+ * QUEUED, SCHEDULED, RUNNING or PAUSED deployment, of a run this or another live process executes, or one without a
+ * deployment row. A later retry writes a new bundle; the log route answers with empty logs for a removed one.
+ */
+export async function pruneOldBundles(opts: { retentionDays?: number } = {}): Promise<{ removed: number }> {
+  const days = opts.retentionDays ?? operationalLogRetentionDays();
+  const base = path.resolve(env.BUNDLES_DIR);
+  let entries: fs.Dirent[] = [];
+  try { entries = fs.readdirSync(base, { withFileTypes: true }); } catch { /* no bundles dir yet */ }
+  const ids = entries.filter((e) => e.isDirectory() && /^[0-9a-f-]{36}$/i.test(e.name)).map((e) => e.name);
+  let removed = 0;
+  for (let i = 0; i < ids.length; i += 500) {
+    const { rows } = await pool.query(
+      `SELECT id FROM deployments
+        WHERE id::text = ANY($1::text[]) AND status = ANY($2::text[])
+          AND COALESCE(finished_at, created_at) < now() - make_interval(days => $3::int)`,
+      [ids.slice(i, i + 500).map((id) => id.toLowerCase()), BUNDLE_PRUNE_STATUSES, days]
+    );
+    for (const r of rows as any[]) {
+      const id = String(r.id);
+      if (!/^[0-9a-f-]{36}$/i.test(id) || activeExecutions.has(id)) continue;
+      if (await isOwnedElsewhere('deployment', id)) continue;
+      // Retried since the list was read: it is in use again.
+      const still = await pool.query(`SELECT 1 FROM deployments WHERE id=$1 AND status = ANY($2::text[])`, [id, BUNDLE_PRUNE_STATUSES]);
+      if (!still.rows[0] || activeExecutions.has(id)) continue;
+      try {
+        fs.rmSync(path.join(base, id), { recursive: true, force: true });
+        removed++;
+      } catch { /* best effort; tried again tomorrow */ }
+    }
   }
   return { removed };
 }
@@ -672,8 +711,8 @@ const createDeploymentSchema = z.object({
     vlans: z.array(z.string().guid()).optional().default([]),
     hosts: z.array(z.string().guid()).optional().default([])
   }),
-  canarySize: z.number().int().min(1).optional(),
-  batchSize: z.number().int().min(1).optional(),
+  canarySize: z.number().int().min(1).max(100000).optional(),
+  batchSize: z.number().int().min(1).max(100000).optional(),
   // ISO 8601 date-times WITH a timezone offset ("2026-03-18T11:46:00Z", "...+01:00"); the UI sends UTC. A naive value
   // would be read in the server's local time, so it is refused (see parseZonedDate).
   scheduledAt: z.string().min(1).optional(),
@@ -708,7 +747,11 @@ export function scheduleMaxLatenessMs(envVars: Record<string, string | undefined
 /** ISO 8601 date-time with an explicit offset (Z or ±hh:mm / ±hhmm); null when missing an offset or invalid. */
 export function parseZonedDate(value: string): Date | null {
   const v = String(value).trim();
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$/i.test(v)) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$/i.exec(v);
+  if (!m) return null;
+  // Date() rolls an impossible day over (31 February becomes 3 March): refuse it instead.
+  const [year, month, day, hour] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate() || hour > 23) return null;
   const d = new Date(v);
   return Number.isNaN(d.getTime()) ? null : d;
 }
@@ -869,13 +912,39 @@ export function outOfScopeNotCoveredByApproval(outsideIds: string[], approvedIds
 }
 
 /**
+ * SQL ($1 = deployment, $2 = its add-on version ids, $3 = host ids): the hosts that came under an add-on policy AFTER
+ * the deployment was approved (they joined the add-on's scope, or its scope changed, after deployments.approved_at).
+ * The approval stores host ids only, so a host approved as outside the policy set's own scope would otherwise also be
+ * covered for an add-on it was tagged into afterwards. One row per host (its first add-on in rule order).
+ */
+export const ADDON_REASON_AFTER_DEPLOYMENT_APPROVAL_SQL = `
+  SELECT DISTINCT ON (h.id) h.id, h.hostname, ps.name AS addon_name,
+         (ps.scope_changed_at IS NOT NULL AND ps.scope_changed_at > d.approved_at) AS scope_changed
+    FROM deployments d
+    JOIN policy_versions pv ON pv.id = ANY($2::uuid[])
+    JOIN policy_sets ps ON ps.id = pv.policy_set_id
+    CROSS JOIN hosts h
+    CROSS JOIN LATERAL (
+      SELECT CASE ps.scope_type
+               WHEN 'TAG' THEN (SELECT ht.assigned_at FROM host_tags ht WHERE ht.host_id = h.id AND ht.tag_id = ps.scope_tag_id)
+               WHEN 'VLAN' THEN (CASE WHEN h.vlan_id = ps.scope_vlan_id THEN h.vlan_assigned_at END)
+               WHEN 'HOST_LIST' THEN (SELECT psh.assigned_at FROM policy_set_hosts psh WHERE psh.policy_set_id = ps.id AND psh.host_id = h.id)
+               ELSE NULL
+             END AS member_since
+    ) m
+   WHERE d.id = $1 AND d.approved_at IS NOT NULL AND h.id = ANY($3::uuid[]) AND m.member_since IS NOT NULL
+     AND (m.member_since > d.approved_at OR (ps.scope_changed_at IS NOT NULL AND ps.scope_changed_at > d.approved_at))
+   ORDER BY h.id, lower(ps.name), ps.id`;
+
+/**
  * Re-check, right before a deployment starts (start, the scheduled run, resume; retry-failed requeues and goes through
  * start), that its remaining hosts are still within the policy set scope (the scope or the hosts' tags/VLAN may have
  * changed since creation). Needs an approval (again):
  *   - an unapproved deployment that now has hosts outside the scope;
  *   - an approved one with hosts outside the scope that the approval did not cover (approved_out_of_scope_host_ids:
- *     the out-of-scope hosts at approval time; an approval given for another reason, e.g. high risk, covers none).
- *     The approval is withdrawn (audited) and a new one is needed.
+ *     the out-of-scope hosts at approval time; an approval given for another reason, e.g. high risk, covers none),
+ *     or with a covered host that came under an add-on policy after the approval
+ *     (ADDON_REASON_AFTER_DEPLOYMENT_APPROVAL_SQL). The approval is withdrawn (audited) and a new one is needed.
  * The deployment is switched to "requires approval" with the reason recorded; a PAUSED one (resume) goes back to QUEUED,
  * the only state an approval accepts: after the approval, Start deploys its remaining hosts. Automatic expiry reverts
  * are exempt (they put back what was deployed before). Returns the reason when the start must wait for an approval,
@@ -899,8 +968,25 @@ async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string 
   let reason: string;
   if (dep.approved_by) {
     const uncovered = new Set(outOfScopeNotCoveredByApproval(scope.outside.map((h) => h.id), dep.approved_out_of_scope_host_ids));
-    if (uncovered.size === 0) return null;
-    reason = `${outOfScopeReason({ ...scope, outside: scope.outside.filter((h) => uncovered.has(h.id)) })}\n` +
+    // Covered by id, but for another reason than the one that arose since: an add-on the host came under later.
+    const coveredIds = scope.outside.map((h) => h.id).filter((id) => !uncovered.has(id));
+    const addonIds = normalizeAddonIds(dep.addon_policy_version_ids);
+    const laterAddon = new Map<string, { reason: OutOfScopeReason; addonName: string }>();
+    if (coveredIds.length > 0 && addonIds.length > 0) {
+      const later = await pool.query(ADDON_REASON_AFTER_DEPLOYMENT_APPROVAL_SQL, [deploymentId, addonIds, coveredIds]);
+      for (const r of later.rows as any[]) {
+        laterAddon.set(String(r.id), {
+          reason: r.scope_changed === true ? 'addon_scope_changed_after_approval' : 'addon_joined_after_approval',
+          addonName: String(r.addon_name)
+        });
+      }
+    }
+    if (uncovered.size === 0 && laterAddon.size === 0) return null;
+    // One entry per host: a host covered for its own reason is listed with the add-on reason the approval did not see.
+    const needing = scope.outside
+      .filter((h) => uncovered.has(h.id) || laterAddon.has(h.id))
+      .map((h) => (uncovered.has(h.id) ? h : { ...h, ...laterAddon.get(h.id)! }));
+    reason = `${outOfScopeReason({ ...scope, outside: needing })}\n` +
       'The earlier approval did not cover these hosts; a new approval is needed.';
   } else {
     reason = outOfScopeReason(scope);
@@ -1094,15 +1180,19 @@ export async function createDeploymentRecord(
 
   // Evaluate high-risk status based on policy version and target count
   // Note: This re-evaluates in case target count changes the risk level
-  const isHighRisk = await isPolicyVersionHighRisk({
+  // The base version and the add-on versions put their rules on the same hosts, so they are judged too.
+  const risk = await isDeploymentHighRisk({
     policyVersionId: b.policyVersionId,
+    basePolicyVersionId,
+    addonPolicyVersionIds,
     targetCount: targetIds.length,
     // A rule opening the targets' own (custom) SSH port to any source is high-risk for this deployment.
     extraSensitivePorts: await hostSshPorts(targetIds)
   });
+  const isHighRisk = risk.highRisk;
   
-  // Update policy version's is_high_risk flag if it changed
-  if (isHighRisk) {
+  // Update policy version's is_high_risk flag if it changed (the deployed version's own rules only)
+  if (risk.main) {
     await pool.query(
       `UPDATE policy_versions SET is_high_risk=true WHERE id=$1`,
       [b.policyVersionId]
@@ -1111,6 +1201,9 @@ export async function createDeploymentRecord(
 
   // Safety check: verify SSH access will be preserved (with 10s timeout to avoid blocking)
   let safetyCheck: Awaited<ReturnType<typeof checkDeploymentSafety>> | null = null;
+  // The check did not finish (10 s limit) or failed: the deployment is still created (the unattended revert protects
+  // the hosts), but the response and the audit event say that the lockout analysis was not done.
+  let safetyCheckSkipped = false;
   try {
     safetyCheck = await Promise.race([
       checkDeploymentSafety({
@@ -1123,6 +1216,7 @@ export async function createDeploymentRecord(
   } catch (e: any) {
     // eslint-disable-next-line no-console
     console.warn(`[Safety Check] Skipped: ${e.message}`);
+    safetyCheckSkipped = true;
   }
 
   // For FULL mode deployments, require SSH access to be preserved (only if check completed)
@@ -1188,7 +1282,7 @@ export async function createDeploymentRecord(
   // High-risk deployments, and deployments to hosts outside the policy set scope, need a second person
   // (approver/admin) to approve before they can start.
   const approvalReasons: string[] = [];
-  if (isHighRisk) approvalReasons.push('High-risk policy version or target count');
+  approvalReasons.push(...risk.reasons);
   if (scope.outside.length > 0) approvalReasons.push(outOfScopeReason(scope));
   const requiresApproval = approvalReasons.length > 0;
   const approvalReason = requiresApproval ? approvalReasons.join('\n') : null;
@@ -1244,6 +1338,7 @@ export async function createDeploymentRecord(
       batchSize: b.batchSize || null,
       isHighRisk,
       requiresApproval,
+      ...(safetyCheckSkipped ? { safetyCheckSkipped: true } : {}),
       ...(opts.automatic ? { automatic: opts.automatic } : {}),
       ...(approvalReason ? { approvalReason } : {}),
       ...(scope.outside.length ? {
@@ -1258,7 +1353,7 @@ export async function createDeploymentRecord(
   });
 
   // The lockout analysis (warnings included) is returned so the UI can show it; FULL refuses on errors above.
-  return reply(201, { deployment, safetyCheck });
+  return reply(201, { deployment, safetyCheck, ...(safetyCheckSkipped ? { safetyCheckSkipped: true } : {}) });
 }
 
 // Who created deployments: feeds the "Created by" filter.
@@ -1474,6 +1569,21 @@ function yamlQuote(value: string): string {
 const SAFE_INVENTORY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /**
+ * Why `hostname` cannot be an Ansible inventory name (null = it can). Ansible reads a host's variables from the first of
+ * host_vars/<name>, <name>.yml, <name>.yaml, <name>.json that exists, and the passwords of host X are written to
+ * host_vars/X.yml: a host called "X.yml" would be handed X's login and sudo password (its own X.yml.yml is never read).
+ * Without such names no host's candidates can be another host's file. (host_rules/ files cannot collide:
+ * `<host>.<extension>` of one host is never `<other host>.<extension>` of another for the extensions written there.)
+ */
+export function ansibleInventoryNameProblem(hostname: string): string | null {
+  if (!SAFE_INVENTORY_NAME.test(hostname)) return `Hostname "${hostname}" cannot be used as an Ansible inventory name`;
+  if (/\.(ya?ml|json)$/i.test(hostname)) {
+    return `Hostname "${hostname}" cannot be deployed with the Ansible executor (a name ending in .yml, .yaml or .json would be mixed up with another host's settings file). Rename the host or use the SSH Direct executor.`;
+  }
+  return null;
+}
+
+/**
  * Write the per-host Ansible connection secrets. Key credentials are materialised once per
  * credential into <bundle>/.secrets/ (0600, dir 0700) exactly as stored — a passphrase-protected
  * key stays encrypted on disk — and referenced by runner path from the inventory. Passwords
@@ -1496,6 +1606,8 @@ export class AnsibleSecrets {
   }
 
   private writeHostVars(inventoryName: string, vars: Record<string, string>) {
+    // Also here, next to the write itself: a name that Ansible could read as another host's file never gets secrets.
+    if (ansibleInventoryNameProblem(inventoryName)) throw new Error('invalid_inventory_name');
     fs.mkdirSync(this.hostVarsDir, { recursive: true, mode: 0o700 });
     const file = path.join(this.hostVarsDir, `${inventoryName}.yml`);
     const yaml = `---\n${Object.entries(vars).map(([k, v]) => `${k}: !unsafe ${yamlQuote(v)}`).join('\n')}\n`;
@@ -1881,8 +1993,9 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
 
       // Ansible credential check (host-scoped credential first, KEY or PASSWORD); secrets are written later.
       if (ansibleSecrets) {
-        if (!SAFE_INVENTORY_NAME.test(String(h.hostname))) {
-          const message = `Hostname "${h.hostname}" cannot be used as an Ansible inventory name`;
+        const nameProblem = ansibleInventoryNameProblem(String(h.hostname));
+        if (nameProblem) {
+          const message = nameProblem;
           warnings.push(`${h.hostname}: ${message}`);
           await pool.query(
             `UPDATE deployment_hosts SET status='FAILED', finished_at=now(), message=$3
@@ -2014,14 +2127,65 @@ export function sshFailureMayBeApplied(r: { success: boolean; applyAttempted?: b
 }
 
 /**
- * Ansible executor: a FAILED host whose outcome is unknown. Only a timed-out run (the playbook was killed, possibly
- * between the apply and the cancel of its unattended revert): a host with a PLAY RECAP line has a known outcome (an
- * explicit failure is handled by the playbook's own rollback; a recap "ok" on a timed-out run means the rules were
- * applied). A host without a recap line (killed before the recap, or never started) may carry the rules.
+ * Ansible executor: whether a host of a finished run counts as deployed. A PLAY RECAP "ok" is not enough when the run
+ * failed as a whole: a playbook that ends early (every host of one batch failed or was unreachable) leaves the hosts of
+ * the batches after it with failed=0 unreachable=0 although nothing ran on them. Then the host needs the playbook's own
+ * "applied" marker (parseAnsibleRecap). Exit code 0 means no host failed, so every host ran every task.
  */
-export function ansibleFailureMayBeApplied(o: { timedOut?: boolean; outcome?: { ok: boolean } }): boolean {
-  if (!o.timedOut) return false;
-  return !o.outcome || o.outcome.ok === true;
+export function ansibleHostSucceeded(o: { timedOut?: boolean; exitCode: number; outcome?: { ok: boolean; applied?: boolean } }): boolean {
+  if (o.timedOut) return false;
+  if (!o.outcome) return o.exitCode === 0;
+  return o.outcome.ok && (o.outcome.applied === true || o.exitCode === 0);
+}
+
+/**
+ * Ansible executor: a FAILED host whose new rules may be on it (deployment_hosts.may_be_applied), as
+ * sshFailureMayBeApplied for the SSH executor.
+ *   - Timed-out run (the playbook was killed, possibly between the apply and the cancel of its unattended revert): a
+ *     host without a recap line, or with a recap "ok", may carry the rules.
+ *   - The playbook recorded the failure itself (failureOutcome): "restored" (rollback succeeded, or the unattended
+ *     revert fired and finished) and "unchanged" (the revert could not be armed) are known outcomes; "unknown" is not.
+ *   - Otherwise the host dropped out of the playbook (unreachable, for which Ansible runs no rescue): unknown when its
+ *     revert was armed (the firewall was about to change), not applied when it failed before that (prepare play: wrong
+ *     password, host down from the start, missing tool) or was never reached.
+ *   - No recap at all although the playbook had started (the docker client died): unknown for every host of the run.
+ *     A run that never started a play (no access to Docker, key not loaded) changed nothing.
+ *   - `markersPrinted: false` (a runner image older than the API, whose playbook prints no markers): a recap "ok" on a
+ *     failed run cannot be told from "never reached", so it is unknown.
+ */
+export function ansibleFailureMayBeApplied(o: {
+  timedOut?: boolean;
+  outcome?: { ok: boolean; armed?: boolean; failureOutcome?: 'unchanged' | 'restored' | 'unknown' };
+  runStarted?: boolean;
+  markersPrinted?: boolean;
+}): boolean {
+  if (o.timedOut) return !o.outcome || o.outcome.ok === true;
+  if (!o.outcome) return o.runStarted === true;
+  if (o.outcome.failureOutcome) return o.outcome.failureOutcome === 'unknown';
+  if (o.outcome.ok && o.markersPrinted === false) return true;
+  return o.outcome.armed === true;
+}
+
+/** Reason of a host with a recap "ok" on a failed run whose playbook prints no markers (see ansibleFailureMayBeApplied). */
+export const ANSIBLE_OLD_RUNNER_MESSAGE =
+  'ansible_failed: the run failed for other hosts and the Ansible runner image is older than the API, so the result for this host cannot be read. Rebuild the runner (docker compose up -d --build) and check the host.';
+
+/** Message of a host the playbook never got to (see ansibleHostSucceeded): nothing was changed on it. */
+export const ANSIBLE_NOT_REACHED_MESSAGE =
+  'Not deployed: the Ansible run stopped before it reached this host (every host of an earlier batch failed or was unreachable). Retry to deploy it.';
+
+/** Seconds until the playbook's unattended revert fires (apply-firewall.yml seg_revert_delay; apply-manager.yml). */
+const ANSIBLE_REVERT_DELAY_S = 120;
+const ANSIBLE_MANAGER_REVERT_DELAY_S = 180;
+const ANSIBLE_REVERT_GRACE_S = 60;
+
+/**
+ * Ansible executor: a host whose unattended revert may still be armed after the playbook ended: it was armed and the
+ * host then left the playbook without finishing and without a rescue (unreachable during the apply, or the run was
+ * killed). The host lock must outlive that revert, or a deployment started right away would be rolled back by it.
+ */
+export function ansibleRevertMayBeArmed(m: { armed: boolean; applied: boolean; failureOutcome?: string } | undefined): boolean {
+  return !!m && m.armed && !m.applied && !m.failureOutcome;
 }
 
 /**
@@ -2505,6 +2669,8 @@ async function executeDeploymentStartInner(
       exitCode = 1;
     } else {
     let result: Awaited<ReturnType<typeof runAnsiblePlaybook>>;
+    // Printed by the playbook in its per-host marker lines; a managed host never sees it (see parseAnsibleHostMarkers).
+    const runToken = crypto.randomBytes(16).toString('hex');
     try {
     try {
       result = await runAnsiblePlaybook({
@@ -2514,6 +2680,10 @@ async function executeDeploymentStartInner(
         bundleDir: path.join(env.BUNDLES_DIR, deploymentId),
         playbookPath: `/runner/playbooks/apply-firewall.yml`,
         agentKeys: ansibleAgentKeys(),
+        runToken,
+        knownHostTargets: deployableHosts
+          .filter((h: any) => bundleHostIds.includes(h.id) && h.mgmt_ip)
+          .map((h: any) => ({ host: String(h.mgmt_ip), port: Number(h.ssh_port) || 22 })),
         stdoutPath,
         stderrPath
       });
@@ -2524,6 +2694,8 @@ async function executeDeploymentStartInner(
 
     exitCode = result.exitCode;
     ok = exitCode === 0;
+    const playbookEndedAt = Date.now();
+    if (result.knownHostsWarning) warnings.push(`Host keys: ${result.knownHostsWarning}`);
 
     await pool.query(
       `UPDATE execution_runs
@@ -2532,21 +2704,38 @@ async function executeDeploymentStartInner(
       [executionId, exitCode, stdoutPath, stderrPath]
     );
 
-    // Per-host outcome from the PLAY RECAP: the play does not abort other hosts when one fails
-    // (any_errors_fatal: false), so a non-zero exit code alone must not fail every host.
-    let recap = new Map<string, { ok: boolean; error?: string }>();
-    try { recap = parseAnsibleRecap(fs.readFileSync(stdoutPath, 'utf8')); } catch { /* fall back to exit code */ }
+    // Per-host outcome from the PLAY RECAP and the playbook's marker lines: the play does not abort other hosts when
+    // one fails (any_errors_fatal: false), so a non-zero exit code alone must not fail every host; and a recap "ok"
+    // alone must not pass a host the playbook never got to (ansibleHostSucceeded).
+    let runStdout = '';
+    try { runStdout = fs.readFileSync(stdoutPath, 'utf8'); } catch { /* fall back to exit code */ }
+    let recap = new Map<string, AnsibleHostOutcome>();
+    let markers = new Map<string, AnsibleHostMarkers>();
+    try {
+      recap = parseAnsibleRecap(runStdout, runToken);
+      markers = parseAnsibleHostMarkers(runStdout, runToken);
+    } catch { /* fall back to exit code */ }
+    const runStarted = ansibleRunStarted(runStdout);
+    const markersPrinted = ansibleRunPrintsMarkers(runStdout, runToken);
     // A run that never reached a host (no recap, for example no access to the Docker socket) only explains itself on stderr.
     let lastStderrLine = '';
     try { lastStderrLine = fs.readFileSync(stderrPath, 'utf8').trim().split('\n').filter(Boolean).pop() ?? ''; } catch { /* no log, keep the bare message */ }
+    // Failed without any result although plays had started: the docker client died and the playbook may still be
+    // running in the runner. Stop it before the host locks are released.
+    if (!result.timedOut && !ok && recap.size === 0 && runStarted) await killOrphanPlaybook(deploymentId);
 
     // Update every host that was in this run's inventory. Don't filter on status='RUNNING':
     // a long run may have been marked FAILED by the stale-host timeout or PAUSED meanwhile,
     // but the playbook result is the real outcome. Hosts SKIPPED by a stop are left alone.
+    let armedRevertWaitS = 0;
     for (const hostId of bundleHostIds) {
       const hostname = deployableHosts.find((h: any) => h.id === hostId)?.hostname;
       const outcome = hostname ? recap.get(String(hostname)) : undefined;
-      const hostOk = result.timedOut ? false : outcome ? outcome.ok : ok;
+      const hostOk = ansibleHostSucceeded({ timedOut: result.timedOut, exitCode, outcome });
+      if (!hostOk && hostname && ansibleRevertMayBeArmed(markers.get(String(hostname)))) {
+        const managed = ['firewalld', 'ufw'].includes(String(hostPolicyFiles.get(hostId)?.backend));
+        armedRevertWaitS = Math.max(armedRevertWaitS, (managed ? ANSIBLE_MANAGER_REVERT_DELAY_S : ANSIBLE_REVERT_DELAY_S) + ANSIBLE_REVERT_GRACE_S);
+      }
       if (hostOk) {
         await pool.query(
           `UPDATE deployment_hosts
@@ -2568,9 +2757,15 @@ async function executeDeploymentStartInner(
           );
         }
       } else {
-        // Timed out without a recap line for the host: the playbook may have been killed after the apply.
-        const unknown = ansibleFailureMayBeApplied({ timedOut: result.timedOut, outcome });
-        const why = outcome?.error ? `ansible_failed: ${outcome.error}` : result.timedOut ? `ansible_failed: ${result.error ?? 'timed out'}` : !outcome && lastStderrLine ? `ansible_failed: ${lastStderrLine}` : 'ansible_failed';
+        // The new rules may be on the host: see ansibleFailureMayBeApplied.
+        const unknown = ansibleFailureMayBeApplied({ timedOut: result.timedOut, outcome, runStarted, markersPrinted });
+        // Recap "ok" on a failed run without the playbook's "applied" marker.
+        const cutShort = !result.timedOut && outcome?.ok === true;
+        const why = outcome?.error ? `ansible_failed: ${outcome.error}`
+          : result.timedOut ? `ansible_failed: ${result.error ?? 'timed out'}`
+          : cutShort ? (!markersPrinted ? ANSIBLE_OLD_RUNNER_MESSAGE : unknown ? 'ansible_failed: the run ended before this host was finished' : ANSIBLE_NOT_REACHED_MESSAGE)
+          : !outcome && lastStderrLine ? `ansible_failed: ${lastStderrLine}`
+          : 'ansible_failed';
         await pool.query(
           `UPDATE deployment_hosts
            SET status='FAILED', finished_at=now(), message=$3,
@@ -2581,11 +2776,29 @@ async function executeDeploymentStartInner(
         );
       }
     }
+    // The outcomes are recorded; keep the host locks until an unattended revert the playbook left armed has fired
+    // (ansibleRevertMayBeArmed). The SSH executor waits the same way (settleRevert).
+    const releaseAt = playbookEndedAt + armedRevertWaitS * 1000;
+    if (armedRevertWaitS > 0 && Date.now() < releaseAt) {
+      // eslint-disable-next-line no-console
+      console.warn(`[deployments] ${deploymentId}: a host left the playbook with its unattended revert armed; holding the host locks for up to ${armedRevertWaitS}s`);
+      while (Date.now() < releaseAt && !shuttingDown) await new Promise((r) => setTimeout(r, 1000));
+    }
     } finally {
       await releaseHostLocks();
     }
     }
     }
+
+    // A host disabled between the "skip disabled hosts" step of the bundle and its host list was left PENDING by
+    // both; nothing would ever finish it, and the run would stay RUNNING. (PENDING hosts of a paused run are kept.)
+    await pool.query(
+      `UPDATE deployment_hosts SET status='SKIPPED', finished_at=now(), message='Host is disabled'
+       WHERE deployment_id=$1 AND status='PENDING'
+         AND host_id IN (SELECT id FROM hosts WHERE enabled=false)
+         AND EXISTS (SELECT 1 FROM deployments WHERE id=$1 AND status='RUNNING')`,
+      [deploymentId]
+    );
 
     // Finalize (same rule as the stale-host timeout and restart recovery). Don't finalize while hosts are still pending
     // (paused run) and never overwrite CANCELLED/PAUSED/EXPIRED.
@@ -2757,7 +2970,9 @@ deploymentsRouter.post('/deployments/:deploymentId/approve', requireRole('approv
   if (!dep) return res.status(404).json({ error: 'not_found' });
   if (!dep.requires_approval) return res.status(409).json({ error: 'approval_not_required', message: 'This deployment does not require approval.' });
   if (dep.approved_by) return res.status(409).json({ error: 'already_approved', message: 'This deployment has already been approved.' });
-  if (dep.created_by && dep.created_by === approverId) {
+  // Separation of duties, unless an admin turned it off for a small team (services/approval-setting.ts).
+  const selfApproved = !!dep.created_by && dep.created_by === approverId;
+  if (selfApproved && !(await selfApprovalAllowed())) {
     return res.status(403).json({
       error: 'cannot_approve_own_deployment',
       message: 'You cannot approve a deployment you created. A different approver is required for separation of duties.'
@@ -2788,6 +3003,7 @@ deploymentsRouter.post('/deployments/:deploymentId/approve', requireRole('approv
     ipAddress: req.ip,
     metadata: {
       approvedBy: req.auth!.username,
+      ...(selfApproved ? { selfApproved: true } : {}),
       ...(rows[0].approval_reason ? { approvalReason: rows[0].approval_reason } : {}),
       ...(scopeNow.outside.length ? { outOfScopeHostsApproved: scopeNow.outside.map((h) => h.hostname) } : {})
     }
@@ -3024,19 +3240,22 @@ const CAN_DEPLOY_SQL = (u: string) =>
 /**
  * Fail scheduled deployments that can no longer run as planned: more than the maximum lateness past their time (API
  * outage, late approval), whose creator is deactivated or deleted (A-12), or whose creator no longer has the operator or
- * admin role (the scheduler starts the run on their behalf). Audited (system) and notified. Deployments whose expiry has
- * been claimed are left to the expiry job.
+ * admin role (the scheduler starts the run on their behalf), or that passed their own expiry time before they started
+ * (the start claim refuses those, and with a lateness limit of 0 nothing else would ever close them). Audited (system)
+ * and notified. Deployments whose expiry has been claimed are left to the expiry job.
  */
 async function failUnrunnableSchedules(): Promise<number> {
   const latenessMs = scheduleMaxLatenessMs();
   const { rows } = await pool.query(
-    `SELECT d.id, d.scheduled_at, d.created_by, u.username, u.is_active,
-            (u.id IS NOT NULL AND ${CAN_DEPLOY_SQL('u')}) AS can_deploy
+    `SELECT d.id, d.scheduled_at, d.expires_at, d.created_by, u.username, u.is_active,
+            (u.id IS NOT NULL AND ${CAN_DEPLOY_SQL('u')}) AS can_deploy,
+            (d.expires_at IS NOT NULL AND d.expires_at <= now() AND d.expiry_started_at IS NULL) AS past_expiry
        FROM deployments d LEFT JOIN users u ON u.id = d.created_by
       WHERE d.status IN ('SCHEDULED', 'QUEUED') AND d.scheduled_at IS NOT NULL AND d.scheduled_at <= now()
         AND d.expired = false
         AND (u.id IS NULL OR u.is_active = false OR NOT ${CAN_DEPLOY_SQL('u')}
-             OR ($1::bigint > 0 AND d.scheduled_at < now() - ($1::bigint * interval '1 millisecond')))
+             OR ($1::bigint > 0 AND d.scheduled_at < now() - ($1::bigint * interval '1 millisecond'))
+             OR (d.expires_at IS NOT NULL AND d.expires_at <= now() AND d.expiry_started_at IS NULL))
       ORDER BY d.scheduled_at ASC
       LIMIT 50`,
     [latenessMs]
@@ -3045,11 +3264,14 @@ async function failUnrunnableSchedules(): Promise<number> {
   for (const r of rows) {
     const creatorGone = !r.username || r.is_active === false;
     const creatorUnauthorized = !creatorGone && r.can_deploy !== true;
-    const reason = creatorGone ? 'creator_inactive' : creatorUnauthorized ? 'creator_not_authorized' : 'schedule_missed';
+    const pastExpiry = !creatorGone && !creatorUnauthorized && r.past_expiry === true;
+    const reason = creatorGone ? 'creator_inactive' : creatorUnauthorized ? 'creator_not_authorized' : pastExpiry ? 'deployment_expired' : 'schedule_missed';
     const message = creatorGone
       ? `Scheduled deployment not started: its creator ${r.username ? `"${r.username}" is deactivated` : 'no longer exists'}. Create a new deployment or retry it as an active user.`
       : creatorUnauthorized
       ? `Scheduled deployment not started: its creator "${r.username}" no longer has the operator or admin role. Create a new deployment or retry it as an operator.`
+      : pastExpiry
+      ? `Scheduled deployment not started: its expiry time (${new Date(r.expires_at).toISOString()}) passed before it started. Create a new deployment.`
       : `Scheduled deployment not started: it is more than ${Math.round(latenessMs / 60000)} minute(s) past its scheduled time (${new Date(r.scheduled_at).toISOString()}), for example after an API outage or a late approval. Retry it to run it now.`;
     try {
       await failDeployment(String(r.id), message, { fromStatuses: ['SCHEDULED', 'QUEUED'], reason });
@@ -3078,6 +3300,7 @@ export async function processScheduledDeployments(): Promise<number> {
      WHERE status IN ('SCHEDULED', 'QUEUED') AND scheduled_at IS NOT NULL AND scheduled_at <= now()
        AND (requires_approval = false OR approved_by IS NOT NULL)
        AND expired = false
+       AND expiry_started_at IS NULL AND (expires_at IS NULL OR expires_at > now())
      ORDER BY scheduled_at ASC
      LIMIT 10`
   );

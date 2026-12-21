@@ -22,8 +22,14 @@ export const HOST_IPTABLES_SCRIPT = `${SEGMENTRA_BACKUP_DIR}/segmentra-iptables.
  * Shell snippet (root, umask 077, backup dir exists) that installs SEGMENTRA_NFT_SH and
  * SEGMENTRA_IPTABLES_SH as HOST_NFT_SCRIPT / HOST_IPTABLES_SCRIPT (atomic replace), so a
  * scheduled revert is a self-contained command on the host.
+ *
+ * Each line ends in `|| exit 1`: the callers run it under `set -e`, which does not act on a failing command that is
+ * not the last of an `&&` list, so a full or read-only backup directory would otherwise go on with an older copy of
+ * the scripts. `onFailure: 'continue'` leaves that out, for the session restore: putting the firewall back with the
+ * copy already on the host is better than not restoring.
  */
-export function installHostScriptsSnippet(): string {
+export function installHostScriptsSnippet(opts: { onFailure?: 'exit' | 'continue' } = {}): string {
+  const stop = opts.onFailure === 'continue' ? '' : ' || exit 1';
   return [
     [SEGMENTRA_NFT_SH, HOST_NFT_SCRIPT],
     [SEGMENTRA_IPTABLES_SH, HOST_IPTABLES_SCRIPT],
@@ -31,7 +37,7 @@ export function installHostScriptsSnippet(): string {
   ]
     .map(
       ([content, dest]) =>
-        `printf '%s' ${shq(content)} > ${shq(`${dest}.tmp`)} && chmod 700 ${shq(`${dest}.tmp`)} && mv -f ${shq(`${dest}.tmp`)} ${shq(dest)}`
+        `printf '%s' ${shq(content)} > ${shq(`${dest}.tmp`)} && chmod 700 ${shq(`${dest}.tmp`)} && mv -f ${shq(`${dest}.tmp`)} ${shq(dest)}${stop}`
     )
     .join('\n');
 }

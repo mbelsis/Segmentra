@@ -61,8 +61,11 @@ test('systemd cancel: marker present -> exit 9', () => {
   const r = withFakeSystemctl((m) => `touch ${m}; ${revertCancelScript('systemd:seg-u', m)}`, { units: { 'seg-u.timer': 'active' } });
   assert.equal(r.status, 9);
 });
-test('systemd cancel: failing stop without marker -> exit 1; with marker -> 9', () => {
-  assert.equal(withFakeSystemctl((m) => revertCancelScript('systemd:seg-u', m), { stopFails: true }).status, 1);
+test('systemd cancel: failing stop of a pending timer -> exit 1; timer gone -> 10 (lost); with marker -> 9', () => {
+  assert.equal(withFakeSystemctl((m) => revertCancelScript('systemd:seg-u', m), { units: { 'seg-u.timer': 'active' }, stopFails: true }).status, 1);
+  // Review 2026-12 (07-3): nothing loaded and never cancelled by us is "lost" (10) before anything is written, so a
+  // retry cannot take it for an earlier cancel. Was 1 (and 0 on the retry).
+  assert.equal(withFakeSystemctl((m) => revertCancelScript('systemd:seg-u', m), { stopFails: true }).status, 10);
   assert.equal(withFakeSystemctl((m) => `(sleep 0; touch ${m}) ; ${revertCancelScript('systemd:seg-u', m).replace(/^if \[ -e .*exit 9; fi\n/, '')}`, { stopFails: true }).status, 9);
 });
 

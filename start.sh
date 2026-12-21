@@ -89,6 +89,14 @@ fi
 
 # ── Optional: wipe local dev DB volume ─────────────────
 if [[ "${SEGMENTRA_RESET_DB:-0}" == "1" ]]; then
+  # Development and production in one folder share the volume names. The check near the top only
+  # sees a running production stack; a stopped one would lose its database and pinned host keys.
+  if grep -q '^SEGMENTRA_KEK_B64=.' .env 2>/dev/null || [[ -n "$(docker compose ps -aq segmentra-app 2>/dev/null || true)" ]]; then
+    echo "[segmentra] ERROR: SEGMENTRA_RESET_DB=1 refused: this folder holds a production install"
+    echo "[segmentra]   (.env has SEGMENTRA_KEK_B64, or a segmentra-app container exists). Nothing was removed."
+    echo "[segmentra]   To delete its data on purpose, run it yourself: docker compose down -v"
+    exit 1
+  fi
   echo "[segmentra] WARNING: SEGMENTRA_RESET_DB=1 — removing docker volumes (DATA LOSS)..."
   docker compose down -v
   echo ""

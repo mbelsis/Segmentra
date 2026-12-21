@@ -54,6 +54,7 @@ export function ApiTokensDialog({ onClose }: Props) {
   }
 
   async function revoke(t: Token) {
+    if (!confirm(`Revoke the API token "${t.name}"? Anything that uses it stops working at once. This cannot be undone.`)) return;
     setBusy(true);
     setError(null);
     try {

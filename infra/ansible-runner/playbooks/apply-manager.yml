@@ -29,10 +29,16 @@
   when: manager_sched.rc | default(1) != 0
   set_fact:
     seg_apply_failed_msg: "Could not schedule the unattended rollback (lockout protection); deployment aborted, no changes made: {{ manager_sched.stderr | default(manager_sched.msg | default('')) }}"
+    seg_apply_outcome: unchanged
 
 - name: Stop here when the native-manager rollback could not be scheduled
   when: manager_sched.rc | default(1) != 0
   meta: end_host
+
+# Per-host markers for the API: see the comment at the top of apply-firewall.yml.
+- name: Segmentra host marker (rollback armed, the firewall is changed next)
+  debug:
+    msg: "SEGMENTRA_HOST_ARMED token={{ seg_run_token }}"
 
 - name: Apply and verify native firewall policy
   block:
@@ -132,6 +138,8 @@
         revert_state: "{{ manager_revert_state.stdout | default('unknown', true) }}"
       set_fact:
         seg_apply_failed_msg: "Native firewall apply or persistence verification failed; restore {{ ('exit code ' ~ manager_restore.rc) if manager_restore.rc is defined else 'not run (host unreachable)' }}; the unattended rollback {{ 'was cancelled' if (manager_rescue_cancel.rc | default(-1)) == 0 else 'fired and finished (previous configuration restored)' if revert_state == 'done' else 'FAILED (it fired, but the restore did not succeed) - check the host manually before deploying again' if revert_state == 'failed' else 'is no longer scheduled and did not fire - check the host manually' if revert_state == 'gone' else 'did not settle (state: ' ~ revert_state ~ ') - check the host before deploying again' }}."
+        # restored: the immediate restore succeeded and the rollback was cancelled, or the rollback fired and finished.
+        seg_apply_outcome: "{{ 'restored' if (((manager_restore.rc | default(-1)) == 0 and (manager_rescue_cancel.rc | default(-1)) == 0) or revert_state == 'done') else 'unknown' }}"
 
 # Same text as backupRetentionSnippet() (packages/executor/src/firewall-backup.ts) and the prune task of
 # apply-firewall.yml: keep the newest 10 backups of every kind (each run adds <backend>.<run>.json, and
@@ -158,6 +166,11 @@
     true
   failed_when: false
   changed_when: false
+
+- name: Segmentra host marker (applied)
+  when: seg_apply_failed_msg is not defined
+  debug:
+    msg: "SEGMENTRA_HOST_APPLIED token={{ seg_run_token }}"
 
 - name: Finish this host after native-manager deployment
   meta: end_host

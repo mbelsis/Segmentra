@@ -198,6 +198,21 @@ export async function checkHostReadiness(host: SshHostInfo, opts: SshConnectionO
     result.warnings.push('Neither systemd-run nor nohup found; automatic revert (lockout protection) may not work');
   }
 
+  // The SSH Direct executor opens a new connection per step (about a dozen per deployment). `ufw limit` on the SSH
+  // port drops connections above 6 in 30 seconds, which fails a deployment midway or makes a correct policy look like a
+  // lockout. Warning only.
+  if (result.sudoAccess) {
+    const ufwLimit = await runSshSudo(host, `ufw status 2>/dev/null | grep -Ei '^(([0-9]+)(/tcp)?|OpenSSH|ssh)[[:space:]].*LIMIT' | head -n 5`, opts);
+    const sshPorts = new Set([String(host.port ?? 22), '22']);
+    const limited = ufwLimit.exitCode === 0 && ufwLimit.stdout.split('\n').some((line) => {
+      const first = line.trim().split(/\s+/)[0] ?? '';
+      return /^(OpenSSH|ssh)$/i.test(first) || sshPorts.has(first.replace(/\/tcp$/i, ''));
+    });
+    if (limited) {
+      result.warnings.push('UFW rate-limits SSH on this host (ufw limit); the SSH Direct executor opens about a dozen connections per deployment, so allow Segmentra\'s address above the limit rule or deployments can fail');
+    }
+  }
+
   // The Ansible executor runs Python modules on the host (SSH Direct needs no Python).
   const pyCheck = await run(
     'command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1 || [ -x /usr/libexec/platform-python ]'

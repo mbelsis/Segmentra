@@ -294,22 +294,28 @@ function startPrimaryTasks(): void {
     if (processedCount > 0) console.log(`[Scheduled Deployments] Processed ${processedCount} scheduled deployment(s)`);
   });
 
-  // Expired firewall learning sessions (every minute)
+  // Expired firewall learning sessions (now + every minute; at start so sessions that ended, or whose start was
+  // interrupted, while the API was down do not wait another minute)
   every(60 * 1000, 'Audit Scheduler', async () => {
     const { processExpiredAuditSessions } = await import('./services/audit-scheduler.js');
     await processExpiredAuditSessions();
-  });
+  }, true);
 
   // Project template auto-update (services/blueprint-auto-update.ts): only templates an admin switched on.
   void import('./services/blueprint-auto-update.js').then(({ autoUpdateIntervalMinutes, runBlueprintAutoUpdates }) => {
     const minutes = autoUpdateIntervalMinutes();
-    if (minutes <= 0) return;
+    // jobTimers empty: the primary lock was lost before this import resolved. A timer pushed now would keep running
+    // on a non-primary process and make the next startPrimaryTasks() return early with no other job started.
+    if (minutes <= 0 || jobTimers.length === 0) return;
     every(minutes * 60 * 1000, 'Project Template Auto-Update', async () => {
       for (const r of await runBlueprintAutoUpdates()) {
         // eslint-disable-next-line no-console
         if (r.deployments.length > 0) console.log(`[Project Template Auto-Update] ${r.name}: ${r.result}`);
       }
     });
+  }).catch((e) => {
+    // eslint-disable-next-line no-console
+    console.error('[Project Template Auto-Update] Error starting:', e);
   });
 
   // Tag rule evaluation (every 5 minutes)
@@ -379,6 +385,8 @@ function startPrimaryTasks(): void {
 
   // Retention of operational logs (notification log, integration events, security-audit results): daily.
   every(24 * 60 * 60 * 1000, 'Log Retention', () => callHook(() => import('./services/notifications.js'), 'pruneOperationalLogs'), true);
+  // Same retention for the bundle directories (rule files, run logs) of deployments that ended that long ago.
+  every(24 * 60 * 60 * 1000, 'Bundle Retention', () => callHook(() => import('./routes/deployments.js'), 'pruneOldBundles'), true);
 }
 
 function stopPrimaryTasks(): void {

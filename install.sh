@@ -8,10 +8,11 @@ MODE=""
 HARDENED=0
 ASSUME_YES=0
 CHECK_ONLY=0
+LISTEN_ALL=0
 HARDENED_COMPOSE_FILE="docker-compose.yml:docker-compose.hardened.yml"
 
 install_usage() {
-  echo "Usage: ./install.sh --development | --production [--hardened] [--yes] [--check]"
+  echo "Usage: ./install.sh --development | --production [--hardened] [--listen-all] [--yes] [--check]"
   echo "  Without --production the installer installs for DEVELOPMENT (default admin/admin123,"
   echo "  dev secrets, CORS open): never use that on a server others can reach."
   echo "  --development  Install for local development (Node.js + Docker DB). The default."
@@ -20,6 +21,10 @@ install_usage() {
   echo "                 read-only containers, only nginx published; requires the SSH Direct executor)."
   echo "                 Recorded as COMPOSE_FILE in .env, so every later 'docker compose' command,"
   echo "                 ./run.sh and scripts/segmentra-backup.sh keep using the hardened override."
+  echo "  --listen-all   With --production, on a first install: publish the UI on every network interface"
+  echo "                 (plain HTTP). Without it a first install publishes the UI on 127.0.0.1 only:"
+  echo "                 reach it through a TLS reverse proxy on this server or an SSH tunnel."
+  echo "                 Recorded as WEB_BIND in .env; an existing WEB_BIND or install is never changed."
   echo "  --yes, -y      Accept every offer to start Docker or install a missing prerequisite"
   echo "  --check        Only report the prerequisites for the chosen mode; change nothing"
   exit 1
@@ -31,6 +36,7 @@ for arg in "${@:---development}"; do
     --development|--dev|-d) MODE="development" ;;
     --production|--prod|-p) MODE="production" ;;
     --hardened) HARDENED=1 ;;
+    --listen-all) LISTEN_ALL=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
     --check) CHECK_ONLY=1 ;;
     *) install_usage ;;
@@ -42,6 +48,10 @@ if [ "$#" -eq 0 ] || [ -z "$MODE" ]; then MODE_DEFAULTED=1; fi
 [ -n "$MODE" ] || MODE="development"
 if [ "$HARDENED" = "1" ] && [ "$MODE" != "production" ]; then
   echo "ERROR: --hardened is only valid with --production."
+  exit 1
+fi
+if [ "$LISTEN_ALL" = "1" ] && [ "$MODE" != "production" ]; then
+  echo "ERROR: --listen-all is only valid with --production."
   exit 1
 fi
 
@@ -441,6 +451,20 @@ elif [ "$MODE" = "production" ]; then
       echo "DOCKER_GID=0" >> .env
     fi
   fi
+  # The UI is plain HTTP, so a first install publishes it on loopback only unless --listen-all is
+  # given. Only a first install without a WEB_BIND of its own gets the line: an existing install
+  # has none and keeps the compose default (all interfaces), so an upgrade never hides its UI.
+  WEB_BIND_CURRENT="$(env_value WEB_BIND "")"
+  if [ -z "$WEB_BIND_CURRENT" ] && [ "$DB_EXISTS" = "0" ]; then
+    if [ "$LISTEN_ALL" = "1" ]; then
+      echo "WEB_BIND=0.0.0.0" >> .env
+    else
+      echo "WEB_BIND=127.0.0.1" >> .env
+    fi
+  elif [ "$LISTEN_ALL" = "1" ] && [ "${WEB_BIND_CURRENT:-0.0.0.0}" != "0.0.0.0" ]; then
+    echo "  NOTE: WEB_BIND is already set to $WEB_BIND_CURRENT; --listen-all does not change it."
+    echo "        To publish the UI on every interface set WEB_BIND=0.0.0.0 in .env yourself."
+  fi
   # Hardened mode is recorded as COMPOSE_FILE in .env: docker compose reads it automatically,
   # so all later compose commands (run.sh, segmentra-backup.sh, manual ones) include the override.
   if [ "$HARDENED" = "1" ]; then
@@ -513,7 +537,30 @@ elif [ "$MODE" = "production" ]; then
   echo "========================================"
   echo
   echo " Services running:"
-  echo "   UI:  http://localhost:$(env_value WEB_PORT 80)  (plain HTTP: put a TLS reverse proxy in front, see docs/installation.md)"
+  UI_PORT="$(env_value WEB_PORT 80)"
+  UI_BIND="$(env_value WEB_BIND 0.0.0.0)"
+  case "$UI_BIND" in
+    127.*|localhost|::1|"[::1]")
+      echo "   UI:  http://127.0.0.1:$UI_PORT  (from this server only; plain HTTP)"
+      echo "        To open it from another machine, either"
+      echo "          - put a TLS reverse proxy on this server in front of it (docs/installation.md,"
+      echo "            \"TLS / reverse proxy\"), or"
+      echo "          - use an SSH tunnel:  ssh -L 8081:127.0.0.1:$UI_PORT <user>@<this server>"
+      echo "            and open http://localhost:8081, or"
+      echo "          - set WEB_BIND=0.0.0.0 in .env and run: docker compose up -d segmentra-web"
+      echo "            (plain HTTP on every interface; a first install can ask for it with --listen-all)."
+      ;;
+    0.0.0.0|::|"[::]")
+      echo "   UI:  http://<this server's address>:$UI_PORT  (http://localhost:$UI_PORT on this server)"
+      echo "   WARNING: the UI is served over plain HTTP on every network interface. Logins, sessions and"
+      echo "   the SSH keys and passwords typed into it cross the network unencrypted. Put a TLS reverse"
+      echo "   proxy in front and set WEB_BIND=127.0.0.1 (docs/installation.md, \"TLS / reverse proxy\")."
+      ;;
+    *)
+      echo "   UI:  http://$UI_BIND:$UI_PORT  (plain HTTP on that address: keep it behind a TLS reverse"
+      echo "        proxy, see docs/installation.md, \"TLS / reverse proxy\")"
+      ;;
+  esac
   if [ "$HARDENED" = "1" ]; then
     echo "   API: not published (hardened); reached through the UI's /api proxy"
     echo "   DB:  not published (hardened)"
@@ -531,6 +578,7 @@ elif [ "$MODE" = "production" ]; then
     echo "             password admin123 - change it after first login)"
   elif [ "$DB_EXISTS" = "1" ]; then
     echo "   Password: unchanged, this database already existed"
+    echo "             (if the first install never finished, it is SEGMENTRA_ADMIN_PASSWORD in .env)"
   else
     echo "   Password: SEGMENTRA_ADMIN_PASSWORD from .env (used only when the admin user is first created)"
   fi

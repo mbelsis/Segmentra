@@ -22,9 +22,12 @@ async function auditIot(db: Db, req: any, action: string, entityId: string, meta
 
 /**
  * Gateways must be existing, ENABLED hosts: an asset "protected" by a disabled host is protected by nothing.
+ * A new assignment also needs the iot-gateway tag (as discovery does, see loadGateway in iot-extras.ts), so that an
+ * ordinary server is not picked by mistake: every assigned asset becomes a default-deny forwarding destination on the
+ * host. A host already assigned to this asset (`assetId`) is not checked again, so earlier assignments keep working.
  * Returns the problem message, or null (with the gateways' hostnames for the audit event).
  */
-async function gatewayProblem(db: Db, ids: string[]): Promise<{ message: string } | { hostnames: string[] }> {
+async function gatewayProblem(db: Db, ids: string[], assetId: string | null = null): Promise<{ message: string } | { hostnames: string[] }> {
   const unique = [...new Set(ids)];
   if (unique.length === 0) return { hostnames: [] };
   const { rows } = await db.query(`SELECT id::text AS id, hostname, enabled FROM hosts WHERE id = ANY($1::uuid[])`, [unique]);
@@ -32,6 +35,17 @@ async function gatewayProblem(db: Db, ids: string[]): Promise<{ message: string 
   if (missing.length) return { message: `Gateway host(s) not found: ${missing.join(', ')}` };
   const disabled = rows.filter((r: any) => !r.enabled).map((r: any) => r.hostname);
   if (disabled.length) return { message: `Gateway host(s) ${disabled.join(', ')} are disabled; enable them first.` };
+  const { rows: untagged } = await db.query(
+    `SELECT h.hostname FROM hosts h
+      WHERE h.id = ANY($1::uuid[])
+        AND NOT EXISTS (SELECT 1 FROM host_tags ht JOIN tags t ON t.id = ht.tag_id WHERE ht.host_id = h.id AND t.name = 'iot-gateway')
+        AND NOT EXISTS (SELECT 1 FROM iot_asset_gateways g WHERE g.host_id = h.id AND g.asset_id::text = $2)
+      ORDER BY h.hostname`,
+    [unique, assetId]
+  );
+  if (untagged.length) {
+    return { message: `Host(s) ${untagged.map((r: any) => r.hostname).join(', ')} do not carry the iot-gateway tag. Add the tag in the Inventory first.` };
+  }
   return { hostnames: rows.map((r: any) => r.hostname) };
 }
 
@@ -456,7 +470,7 @@ iotAssetsRouter.post('/:id/gateways', requireRole('operator', 'admin'), async (r
   const bodySchema = z.object({ gatewayIds: z.array(z.string().guid()).min(1) });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_body' });
-  const gw = await gatewayProblem(pool, parsed.data.gatewayIds);
+  const gw = await gatewayProblem(pool, parsed.data.gatewayIds, req.params.id);
   if ('message' in gw) return res.status(400).json({ error: 'invalid_gateway', message: gw.message });
 
   const added: string[] = [];

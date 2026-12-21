@@ -17,9 +17,12 @@ import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 
 import { pool } from '../db/pool.js';
+import { OPEN_VERSION_STATUSES, recordPolicySetChangeEditor, recordPolicyVersionEditor } from '../lib/policy-editors.js';
+import { ruleCommentSchema } from '../lib/rule-validation.js';
 import { hostProjectSql } from './host-projects.js';
 import { isValidCidr, isValidPortSpec } from './ip-utils.js';
-import { assertBaseAllowed, PolicyLayerError } from './policy-layers.js';
+import { addonMembership, currentAddonVersions, normalizeAddonIds } from './policy-addons.js';
+import { assertBaseAllowed, newestApprovedVersion, PolicyLayerError } from './policy-layers.js';
 import { createDraftVersion, insertRule, loadVersionRules, lockPolicySetAndGetBase } from './policy-version-clone.js';
 import { applyPolicy, ImportError, normalizeDocument, POLICY_API_VERSION, type ApplyResult } from './policy-as-code.js';
 import { credentialScopedIds } from './ssh-credentials.js';
@@ -117,6 +120,10 @@ export function lineProblems(lines: BlueprintLine[]): Array<{ line: number | nul
     } else if (l.ports && !isValidPortSpec(l.ports)) {
       problems.push({ line: n, message: `"${l.ports}" is not a port list (for example 5432 or 80,443 or 8000-8100)` });
     }
+    // The comment becomes a rule comment, so it follows the same rule now instead of failing at Generate.
+    if (l.comment && !ruleCommentSchema.safeParse(l.comment).success) {
+      problems.push({ line: n, message: 'The comment must not contain quotes, backslashes, backticks, $ or line breaks' });
+    }
     const key = [l.fromType, l.fromValue, l.toType, l.toValue, l.protocol, l.ports ?? ''].join('|');
     if (seen.has(key)) problems.push({ line: n, message: 'This line is repeated' });
     seen.add(key);
@@ -213,6 +220,41 @@ export async function replaceProjects(db: Queryable, blueprintId: string, projec
   for (const g of [...new Set(projects.map((x) => x.trim().toLowerCase()).filter(Boolean))]) {
     await db.query(`INSERT INTO project_blueprint_projects (blueprint_id, project_name) VALUES ($1, $2)`, [blueprintId, g]);
   }
+}
+
+/**
+ * Separation of duties for generated versions: the users whose changes to the list or the baseline are in what
+ * Generate writes into `policySetId` and that nobody has approved yet. That is whoever created the project template
+ * or changed its lines or baseline (audit events, entity project_blueprint) AFTER the set's newest approved version
+ * was generated; what came before was reviewed with that version. Bounded this way on purpose: counting every
+ * author ever would leave a two-person team with nobody to approve.
+ * Update events written before the route recorded linesChanged / baselineChanged count when the request carried
+ * lines or a baseline at all.
+ */
+export async function blueprintAuthorsSinceApproval(db: Queryable, blueprintId: string, policySetId: string): Promise<string[]> {
+  const { rows } = await db.query(
+    `WITH cut AS (
+       SELECT (SELECT pv.created_at FROM policy_versions pv
+                WHERE pv.policy_set_id = $2 AND pv.status IN ('APPROVED', 'DEPLOYED')
+                ORDER BY pv.version_number DESC LIMIT 1) AS at
+     )
+     SELECT DISTINCT a.actor_user_id::text AS id
+       FROM audit_events a, cut
+      WHERE a.entity_type = 'project_blueprint' AND a.entity_id = $1::uuid AND a.actor_user_id IS NOT NULL
+        AND (cut.at IS NULL OR a.timestamp > cut.at)
+        AND (a.action = 'PROJECT_BLUEPRINT_CREATE'
+             OR (a.action = 'PROJECT_BLUEPRINT_UPDATE' AND (
+                   a.metadata->>'linesChanged' = 'true' OR a.metadata->>'baselineChanged' = 'true'
+                   OR (a.metadata->>'linesChanged' IS NULL AND a.metadata->>'baselineChanged' IS NULL
+                       AND jsonb_typeof(a.metadata->'changed') = 'array'
+                       AND (a.metadata->'changed' @> '["lines"]'::jsonb OR a.metadata->'changed' @> '["basePolicySetId"]'::jsonb)))))
+     UNION
+     SELECT bp.created_by::text AS id
+       FROM project_blueprints bp, cut
+      WHERE bp.id = $1::uuid AND bp.created_by IS NOT NULL AND (cut.at IS NULL OR bp.created_at > cut.at)`,
+    [blueprintId, policySetId]
+  );
+  return [...new Set(rows.map((r: any) => String(r.id)))];
 }
 
 export type GenerateResult = {
@@ -334,6 +376,14 @@ export async function generateFromBlueprint(client: PoolClient, blueprintId: str
           }
         }
         if (baselineChanged) warnings.push('The baseline changed: versions approved before this must be approved again before they can be deployed.');
+        // Like PUT /policy-sets/:id: whoever changes what a set builds on may not approve its open versions.
+        await recordPolicySetChangeEditor(client, applied.policySetId, opts.userId);
+      }
+      // The rules are the template authors' work, whoever clicked Generate: they may not approve them either.
+      const authors = await blueprintAuthorsSinceApproval(client, blueprint.id, applied.policySetId);
+      if (authors.length) {
+        const open = await client.query(`SELECT id FROM policy_versions WHERE policy_set_id = $1 AND status = ANY($2::text[])`, [applied.policySetId, OPEN_VERSION_STATUSES]);
+        for (const v of open.rows) for (const author of authors) await recordPolicyVersionEditor(client, v.id, author);
       }
     }
     result.policies.push({
@@ -371,30 +421,87 @@ export const ROLLOUT_NEEDS_DEPLOYMENT: RolloutState[] = ['new', 'newer_version',
  * Where one covered host stands against the version its generated policy set would deploy (pure, for tests).
  * `current`: the host's latest successful deployment (null: none, or removed on expiry); `staleness`: the stored
  * result of the out-of-date check for that deployment.
+ *
+ * The two flags are for automatic updates only (services/blueprint-auto-update.ts skips a host that has one); the
+ * states, and with them the "Keep the servers up to date" card a person clicks, are the same with or without them:
+ *  - `runsOtherPolicy`: a `new` host whose current policy comes from a policy set outside this project template
+ *    (`current.fromThisTemplate` false), for example a temporary incident policy or another template's set;
+ *  - `rulesChanged`: an `outdated` host whose deployment recorded another baseline version or other add-on versions
+ *    than a deployment created today would use (`current.layersChanged`), so redeploying would roll out rule changes.
  */
 export function rolloutStateOf(input: {
   enabled: boolean; tagged: boolean;
   policySetId: string | null; deployableVersionId: string | null;
-  current: { policySetId: string; policyVersionId: string; policySetName?: string; versionNumber?: number } | null;
+  current: {
+    policySetId: string; policyVersionId: string; policySetName?: string; versionNumber?: number;
+    fromThisTemplate?: boolean; layersChanged?: boolean;
+  } | null;
   staleness: { status: string; message?: string | null } | null;
-}): { state: RolloutState; reason: string } {
-  if (!input.policySetId || !input.deployableVersionId) return { state: 'no_approved_version', reason: 'No approved version of the policy yet' };
-  if (!input.enabled) return { state: 'disabled', reason: 'The server is disabled in the inventory' };
+}): { state: RolloutState; reason: string; runsOtherPolicy: boolean; rulesChanged: boolean } {
+  const plain = { runsOtherPolicy: false, rulesChanged: false };
+  if (!input.policySetId || !input.deployableVersionId) return { state: 'no_approved_version', reason: 'No approved version of the policy yet', ...plain };
+  if (!input.enabled) return { state: 'disabled', reason: 'The server is disabled in the inventory', ...plain };
   if (!input.current || input.current.policySetId !== input.policySetId) {
-    if (!input.tagged) return { state: 'not_tagged', reason: 'New server: waiting for the auto-tagging rule (a few minutes at most)' };
+    if (!input.tagged) return { state: 'not_tagged', reason: 'New server: waiting for the auto-tagging rule (a few minutes at most)', ...plain };
+    const runsOtherPolicy = !!input.current && input.current.fromThisTemplate !== true;
     return {
       state: 'new',
       reason: input.current
-        ? `Has no rules from this project template yet (it runs "${input.current.policySetName ?? 'another policy'}")`
-        : 'New server: it has no rules yet'
+        ? `Has no rules from this project template yet (it runs "${input.current.policySetName ?? 'another policy'}")${runsOtherPolicy ? '. Automatic updates do not replace another policy' : ''}`
+        : 'New server: it has no rules yet',
+      runsOtherPolicy, rulesChanged: false
     };
   }
   if (input.current.policyVersionId !== input.deployableVersionId) {
-    return { state: 'newer_version', reason: `Runs v${input.current.versionNumber ?? '?'}; a newer version is approved` };
+    return { state: 'newer_version', reason: `Runs v${input.current.versionNumber ?? '?'}; a newer version is approved`, ...plain };
   }
-  if (input.staleness?.status === 'outdated') return { state: 'outdated', reason: 'Its address lists are out of date: a server it talks to joined, left or changed address' };
-  if (input.staleness?.status === 'error') return { state: 'error', reason: input.staleness.message || 'The policy no longer compiles for this server' };
-  return { state: 'current', reason: 'Up to date' };
+  if (input.staleness?.status === 'outdated') {
+    if (input.current.layersChanged === true) {
+      return {
+        state: 'outdated',
+        reason: 'The baseline or an add-on policy changed since this server was deployed. Automatic updates do not roll out rule changes',
+        runsOtherPolicy: false, rulesChanged: true
+      };
+    }
+    return {
+      state: 'outdated',
+      reason: 'Out of date: a server it talks to joined, left or changed address, or a setting its rules depend on changed (management VLAN, the server\'s own settings, a Segmentra upgrade)',
+      ...plain
+    };
+  }
+  if (input.staleness?.status === 'error') return { state: 'error', reason: input.staleness.message || 'The policy no longer compiles for this server', ...plain };
+  return { state: 'current', reason: 'Up to date', ...plain };
+}
+
+/**
+ * For automatic updates: the hosts whose current deployment recorded other add-on versions than a deployment created
+ * today would give them. Compared per host, over the add-on sets whose scope contains the host today: a new, archived
+ * or switched-off add-on version, or an add-on the host joined since, all count as changed; an add-on recorded only
+ * for another host of the same deployment does not.
+ */
+async function hostsWithChangedAddons(db: Queryable, currentByHost: Map<string, any>): Promise<Set<string>> {
+  const changed = new Set<string>();
+  const hostIds = [...currentByHost.keys()];
+  if (hostIds.length === 0) return changed;
+  const today = new Set((await currentAddonVersions(db)).map((v) => v.versionId.toLowerCase()));
+  const recorded = new Map<string, string[]>();
+  for (const [hostId, cur] of currentByHost) recorded.set(hostId, normalizeAddonIds(cur.addon_policy_version_ids));
+  const all = normalizeAddonIds([...today, ...[...recorded.values()].flat()]);
+  if (all.length === 0) return changed;
+  const memberOf = new Map<string, Set<string>>();
+  for (const m of await addonMembership(db, all, hostIds)) {
+    if (!memberOf.has(m.hostId)) memberOf.set(m.hostId, new Set());
+    memberOf.get(m.hostId)!.add(m.versionId.toLowerCase());
+  }
+  for (const hostId of hostIds) {
+    const mine = memberOf.get(hostId) ?? new Set<string>();
+    const rec = new Set(recorded.get(hostId) ?? []);
+    for (const v of mine) {
+      // in the host's scope: used today but not recorded, or recorded but no longer the version in use
+      if (today.has(v) !== rec.has(v)) { changed.add(hostId); break; }
+    }
+  }
+  return changed;
 }
 
 export async function blueprintOverview(db: Queryable, id: string) {
@@ -467,7 +574,8 @@ export async function blueprintOverview(db: Queryable, id: string) {
   const failedLastByHostVersion = new Set<string>();
   if (coveredIds.length > 0) {
     for (const r of (await db.query(
-      `SELECT DISTINCT ON (dh.host_id) dh.host_id, dh.deployment_id, dh.expiry_status, d.policy_version_id, pv.version_number, ps.id AS policy_set_id, ps.name AS policy_set_name
+      `SELECT DISTINCT ON (dh.host_id) dh.host_id, dh.deployment_id, dh.expiry_status, d.policy_version_id, pv.version_number, ps.id AS policy_set_id, ps.name AS policy_set_name,
+              ps.blueprint_id, d.base_policy_version_id, d.addon_policy_version_ids
          FROM deployment_hosts dh
          JOIN deployments d ON d.id = dh.deployment_id
          JOIN policy_versions pv ON pv.id = d.policy_version_id
@@ -500,6 +608,16 @@ export async function blueprintOverview(db: Queryable, id: string) {
         ORDER BY dh.host_id, d.policy_version_id, d.created_at DESC`, [coveredIds, blueprint.id]
     )).rows) if (r.status === 'FAILED' || r.status === 'SKIPPED') failedLastByHostVersion.add(`${r.host_id}|${r.policy_version_id}`);
   }
+  // Automatic updates must not roll out rule changes: which hosts were deployed with other add-on versions or another
+  // baseline version than a deployment created today would record (currentBaseVersionIdOrNull, per generated set).
+  const addonsChanged = await hostsWithChangedAddons(db, currentByHost);
+  const baseVersionToday = new Map<string, string | null>();
+  const newestOfBase = new Map<string, string | null>();
+  for (const s of sets) {
+    const baseId: string | null = s.base_policy_set_id ?? null;
+    if (baseId && !newestOfBase.has(baseId)) newestOfBase.set(baseId, (await newestApprovedVersion(db, baseId))?.id ?? null);
+    baseVersionToday.set(s.id, baseId ? newestOfBase.get(baseId) ?? null : null);
+  }
   const autoUser = blueprint.auto_update_by
     ? (await db.query(`SELECT username FROM users WHERE id = $1`, [blueprint.auto_update_by])).rows[0]?.username ?? null
     : null;
@@ -528,7 +646,12 @@ export async function blueprintOverview(db: Queryable, id: string) {
         const stale = stalenessByHost.get(h.id);
         const rollout = rolloutStateOf({
           enabled: h.enabled, tagged, policySetId: set?.id ?? null, deployableVersionId: deployableId,
-          current: cur ? { policySetId: cur.policy_set_id, policyVersionId: cur.policy_version_id, policySetName: cur.policy_set_name, versionNumber: cur.version_number } : null,
+          current: cur ? {
+            policySetId: cur.policy_set_id, policyVersionId: cur.policy_version_id, policySetName: cur.policy_set_name, versionNumber: cur.version_number,
+            fromThisTemplate: cur.blueprint_id === blueprint.id,
+            layersChanged: addonsChanged.has(h.id)
+              || (set ? (cur.base_policy_version_id ?? null) !== (baseVersionToday.get(set.id) ?? null) : false)
+          } : null,
           // the stored check is about one deployment; it says nothing once the host runs another one
           staleness: cur && stale && stale.deployment_id === cur.deployment_id ? stale : null
         });
@@ -539,6 +662,8 @@ export async function blueprintOverview(db: Queryable, id: string) {
           tagged,
           // where the host stands against the approved version, and a deployment of that version still open for it
           rollout: rollout.state, rolloutReason: rollout.reason,
+          // left to a person by automatic updates (see rolloutStateOf); the card above treats them like any other
+          runsOtherPolicy: rollout.runsOtherPolicy, rulesChanged: rollout.rulesChanged,
           openDeployment: open ? { id: open.id, status: open.status, awaitsApproval: open.awaits_approval === true } : null,
           // the newest deployment of that version failed or was cancelled for this host: automatic updates leave it alone
           lastAttemptFailed: deployableId ? failedLastByHostVersion.has(`${h.id}|${deployableId}`) : false

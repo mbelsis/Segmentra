@@ -57,8 +57,22 @@ export function ComplianceReportPage() {
     staleDays: 90, reviewDays: 180, credentialMaxAgeDays: 365, inactiveUserDays: 90, liveDrift: false,
   }));
 
+  // The list comes in pages, newest first; `olderCursor` is set while older reports remain.
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
   const loadList = async () => {
-    try { setReports((await api.complianceReports()).reports); } catch (e: any) { setError(errorMessage(e)); }
+    try {
+      const page = await api.complianceReports();
+      setReports(page.reports);
+      setOlderCursor(page.nextCursor ?? null);
+    } catch (e: any) { setError(errorMessage(e)); }
+  };
+  const loadOlder = async () => {
+    if (!olderCursor) return;
+    try {
+      const page = await api.complianceReports(olderCursor);
+      setReports((prev) => [...prev, ...page.reports.filter((r) => !prev.some((p) => p.id === r.id))]);
+      setOlderCursor(page.nextCursor ?? null);
+    } catch (e: any) { setError(errorMessage(e)); }
   };
   useEffect(() => { loadList(); }, []);
 
@@ -256,6 +270,7 @@ export function ComplianceReportPage() {
             </tbody>
           </table>
         )}
+        {olderCursor && <button className="btn-small btn-secondary" style={{ marginTop: 8 }} onClick={loadOlder}>Show older reports</button>}
       </div>
     </div>
   );

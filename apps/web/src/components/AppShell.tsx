@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { SessionExpiryBanner } from './SessionExpiryBanner';
 
 import { api } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
@@ -133,6 +134,7 @@ export function AppShell() {
         </div>
       </nav>
       <main className="card">
+        <SessionExpiryBanner />
         <Outlet />
       </main>
       {showChangePassword && <ChangePasswordDialog onClose={() => setShowChangePassword(false)} />}

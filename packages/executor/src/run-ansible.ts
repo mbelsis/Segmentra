@@ -1,9 +1,12 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveKnownHosts, writePrivateFileSync } from './ssh-options.js';
 
 export const DEFAULT_ANSIBLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+/** How long runAnsiblePlaybook waits, after the playbook ended, for its log files to be written out. */
+const LOG_FLUSH_WAIT_MS = 5_000;
 
 /** A passphrase-protected private key to load into the run's ssh-agent. */
 export interface AnsibleAgentKey {
@@ -72,13 +75,46 @@ export function prepareAnsibleKnownHosts(bundleDir: string, apiKnownHostsPath?: 
   return { file, source, initial: new Set(knownHostLines(content)) };
 }
 
+/** An SSH target of a run, as the SSH client names it in known_hosts. */
+export interface KnownHostTarget { host: string; port?: number }
+
+/** known_hosts name of a target: `host`, or `[host]:port` for a port other than 22. */
+export function knownHostsName(t: KnownHostTarget): string {
+  return t.port && t.port !== 22 ? `[${t.host}]:${t.port}` : t.host;
+}
+
+const SAFE_KNOWN_HOSTS_NAME = /^\[?[0-9A-Za-z][0-9A-Za-z.:_-]*(\]:\d{1,5})?$/;
+
+/**
+ * The known_hosts lines of `file` for `name`, through `ssh-keygen -F` (it also finds hashed names, which Debian's
+ * ssh_config turns on). null when ssh-keygen cannot be run or `name` is not a plain host name.
+ */
+function knownHostsLinesFor(file: string, name: string): string[] | null {
+  if (!SAFE_KNOWN_HOSTS_NAME.test(name)) return null;
+  const r = spawnSync('ssh-keygen', ['-F', name, '-f', file], { encoding: 'utf8', timeout: 10_000 });
+  if (r.error || typeof r.stdout !== 'string') return null;
+  return knownHostLines(r.stdout);
+}
+
+/** Key type of a known_hosts line (`[@marker] names type key [comment]`). */
+function knownHostsKeyType(line: string): string {
+  const f = line.split(/\s+/);
+  return (f[0].startsWith('@') ? f[2] : f[1]) ?? '';
+}
+
 /**
  * After the run: append the host keys the runner accepted for the first time (lines of the bundle copy that were not
  * in it before) to the API's known_hosts, so a host first contacted through Ansible is pinned for the SSH executor
  * too, then remove the copy. Lines already in the API's file (also ones the SSH executor added meanwhile) are not
- * duplicated. Returns the number of lines added.
+ * duplicated. With `targets` (the run's hosts), a new line for a host that meanwhile got a DIFFERENT key of the same
+ * type in the API's file is not added (the host would otherwise have two trusted keys) and is counted in
+ * `conflicts`. Returns the number of lines added.
  */
-export function writeBackKnownHosts(prep: { file: string; source: string; initial: Set<string> }): number {
+export function writeBackKnownHosts(
+  prep: { file: string; source: string; initial: Set<string> },
+  targets: KnownHostTarget[] = [],
+  conflicts: string[] = []
+): number {
   let added = 0;
   try {
     let after = '';
@@ -86,7 +122,18 @@ export function writeBackKnownHosts(prep: { file: string; source: string; initia
     let current = '';
     try { current = fs.readFileSync(prep.source, 'utf8'); } catch { /* created below */ }
     const have = new Set(knownHostLines(current));
-    const fresh = [...new Set(knownHostLines(after))].filter((l) => !prep.initial.has(l) && !have.has(l));
+    let fresh = [...new Set(knownHostLines(after))].filter((l) => !prep.initial.has(l) && !have.has(l));
+    if (fresh.length > 0 && current.trim() !== '') {
+      for (const name of new Set(targets.map(knownHostsName))) {
+        const mine = knownHostsLinesFor(prep.file, name)?.filter((l) => fresh.includes(l)) ?? [];
+        if (mine.length === 0) continue;
+        const pinnedTypes = new Set((knownHostsLinesFor(prep.source, name) ?? []).map(knownHostsKeyType));
+        const clash = mine.filter((l) => pinnedTypes.has(knownHostsKeyType(l)));
+        if (clash.length === 0) continue;
+        fresh = fresh.filter((l) => !clash.includes(l));
+        conflicts.push(name);
+      }
+    }
     if (fresh.length > 0) {
       const exists = fs.existsSync(prep.source);
       if (!exists) fs.mkdirSync(path.dirname(prep.source), { recursive: true, mode: 0o700 });
@@ -101,10 +148,63 @@ export function writeBackKnownHosts(prep: { file: string; source: string; initia
   return added;
 }
 
-export interface AnsibleHostOutcome {
+export type AnsibleFailureOutcome = 'unchanged' | 'restored' | 'unknown';
+
+/** What the playbook's own marker lines say about a host (see the comment at the top of apply-firewall.yml). */
+export interface AnsibleHostMarkers {
+  /** The host's revert was armed and the playbook went on to change its firewall. */
+  armed: boolean;
+  /** The apply play finished for the host without a recorded failure. */
+  applied: boolean;
+  /** After a failure the playbook handled: whether the previous state is back. */
+  failureOutcome?: AnsibleFailureOutcome;
+}
+
+export interface AnsibleHostOutcome extends AnsibleHostMarkers {
   ok: boolean;
   /** Last "fatal: [host]: ... msg" (or unreachable) text for the host, if any. */
   error?: string;
+}
+
+const NO_MARKERS: AnsibleHostMarkers = { armed: false, applied: false };
+
+/**
+ * The per-host marker lines of a run: debug tasks of the playbook, printed by the controller as
+ *   ok: [<host>] => {
+ *       "msg": "SEGMENTRA_HOST_<ARMED|APPLIED|OUTCOME> token=<run token>[ <outcome>]"
+ *   }
+ * Only lines carrying `runToken` count. A managed host can put arbitrary lines into this output (ansible-core prints a
+ * failed module's message verbatim), but it never learns the token, so it cannot write a marker for any host.
+ */
+export function parseAnsibleHostMarkers(stdout: string, runToken = ''): Map<string, AnsibleHostMarkers> {
+  const out = new Map<string, AnsibleHostMarkers>();
+  const re = /^ok: \[([^\]\r\n]+)\] => \{\r?\n[ \t]+"msg": "SEGMENTRA_HOST_(ARMED|APPLIED|OUTCOME) token=([0-9A-Za-z]*)(?: (unchanged|restored|unknown))?"\r?\n\}/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stdout)) !== null) {
+    if (m[3] !== runToken) continue;
+    const h = out.get(m[1]) ?? { armed: false, applied: false };
+    if (m[2] === 'ARMED') h.armed = true;
+    else if (m[2] === 'APPLIED') h.applied = true;
+    else if (m[4]) h.failureOutcome = m[4] as AnsibleFailureOutcome;
+    out.set(m[1], h);
+  }
+  return out;
+}
+
+/**
+ * Whether the run's playbook prints the per-host markers at all (its SEGMENTRA_RUN_MARKERS line, with the run token).
+ * False for a runner image from before the markers: its hosts never have "armed" or "applied".
+ */
+export function ansibleRunPrintsMarkers(stdout: string, runToken = ''): boolean {
+  const re = /^ok: \[[^\]\r\n]+\] => \{\r?\n[ \t]+"msg": "SEGMENTRA_RUN_MARKERS token=([0-9A-Za-z]*)"\r?\n\}/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stdout)) !== null) if (m[1] === runToken) return true;
+  return false;
+}
+
+/** Whether the playbook got as far as its first play (false: docker or the runner failed before any host was touched). */
+export function ansibleRunStarted(stdout: string): boolean {
+  return /^PLAY \[/m.test(stdout);
 }
 
 /**
@@ -112,11 +212,15 @@ export interface AnsibleHostOutcome {
  * any_errors_fatal=false, so one failing host must not mark the others failed: a host is ok
  * when its PLAY RECAP line shows failed=0 and unreachable=0. Hosts without a recap line are
  * absent from the map (the caller then falls back to the overall exit code).
+ * "ok" alone is not "deployed": a playbook that ends early (a whole batch failed) leaves the hosts of later batches
+ * with failed=0 unreachable=0. Each entry therefore carries the host's marker lines (parseAnsibleHostMarkers,
+ * `runToken` = the SEGMENTRA_RUN_TOKEN of the run).
  */
-export function parseAnsibleRecap(stdout: string): Map<string, AnsibleHostOutcome> {
+export function parseAnsibleRecap(stdout: string, runToken = ''): Map<string, AnsibleHostOutcome> {
   const out = new Map<string, AnsibleHostOutcome>();
   const recapIdx = stdout.lastIndexOf('PLAY RECAP');
   if (recapIdx < 0) return out;
+  const markers = parseAnsibleHostMarkers(stdout.slice(0, recapIdx), runToken);
   const errors = new Map<string, string>();
   const errRe = /^(?:fatal|failed): \[([^\]]+)\]: (UNREACHABLE! |FAILED! )?=> (.*)$/gm;
   let m: RegExpExecArray | null;
@@ -129,7 +233,8 @@ export function parseAnsibleRecap(stdout: string): Map<string, AnsibleHostOutcom
   const recap = stdout.slice(recapIdx);
   while ((m = lineRe.exec(recap)) !== null) {
     const ok = Number(m[2]) === 0 && Number(m[3]) === 0;
-    out.set(m[1], ok ? { ok } : { ok, error: errors.get(m[1]) });
+    const mk = markers.get(m[1]) ?? NO_MARKERS;
+    out.set(m[1], ok ? { ok, ...mk } : { ok, ...mk, error: errors.get(m[1]) });
   }
   return out;
 }
@@ -165,6 +270,13 @@ export async function runAnsiblePlaybook(params: {
   bundleDir?: string;
   /** API known_hosts to pin against (default: SEGMENTRA_KNOWN_HOSTS, else ~/.ssh/known_hosts, as the SSH executor). */
   knownHostsPath?: string;
+  /** The run's SSH targets: lets the known_hosts write-back refuse a second key for one of them (writeBackKnownHosts). */
+  knownHostTargets?: KnownHostTarget[];
+  /**
+   * Random value of this run (letters and digits), handed to the playbook as SEGMENTRA_RUN_TOKEN and printed in its
+   * per-host marker lines; pass the same value to parseAnsibleRecap. Never sent to a managed host.
+   */
+  runToken?: string;
 }): Promise<{ exitCode: number; command: string; timedOut?: boolean; error?: string; knownHostsAdded?: number; knownHostsWarning?: string }> {
   const timeoutMs = params.timeoutMs && params.timeoutMs > 0 ? params.timeoutMs : DEFAULT_ANSIBLE_TIMEOUT_MS;
   const timeoutSec = Math.ceil(timeoutMs / 1000);
@@ -189,6 +301,11 @@ export async function runAnsiblePlaybook(params: {
   } else {
     knownHostsWarning = 'bundle directory not found; the Ansible runner used its own known_hosts';
   }
+  if (params.runToken !== undefined) {
+    if (!/^[0-9A-Za-z]{1,128}$/.test(params.runToken)) throw new Error('Invalid run token');
+    secretEnv.SEGMENTRA_RUN_TOKEN = params.runToken;
+    envFlags.push('-e', 'SEGMENTRA_RUN_TOKEN'); // name only: docker reads the value from its own env
+  }
   let runArgs = ansibleArgs;
   if (agentKeys.length > 0) {
     agentKeys.forEach((k, i) => {
@@ -209,6 +326,18 @@ export async function runAnsiblePlaybook(params: {
     let settled = false;
     let timedOut = false;
     let killTimer: NodeJS.Timeout | undefined;
+    // The caller reads the log files right after this resolves: wait until they are written out (bounded: a stream
+    // that never finishes, e.g. on a hung volume, must not hold the run).
+    const logsWritten: Array<Promise<void>> = [];
+    const logTo = (file: string, src: NodeJS.ReadableStream) => {
+      const ws = fs.createWriteStream(file);
+      logsWritten.push(new Promise<void>((done) => {
+        ws.on('finish', () => done());
+        ws.on('close', () => done());
+        ws.on('error', () => done()); // log stream errors are ignored; the exit code is still reported
+      }));
+      src.pipe(ws);
+    };
     const finish = (r: { exitCode: number; command: string; timedOut?: boolean; error?: string }) => {
       if (settled) return;
       settled = true;
@@ -216,11 +345,23 @@ export async function runAnsiblePlaybook(params: {
       if (killTimer) clearTimeout(killTimer);
       let knownHostsAdded: number | undefined;
       if (khPrep) {
-        try { knownHostsAdded = writeBackKnownHosts(khPrep); } catch (e: any) {
+        const conflicts: string[] = [];
+        try { knownHostsAdded = writeBackKnownHosts(khPrep, params.knownHostTargets ?? [], conflicts); } catch (e: any) {
           knownHostsWarning = `could not write newly accepted host keys back to ${khPrep.source}: ${e?.message ?? e}`;
         }
+        if (conflicts.length > 0) {
+          knownHostsWarning = `the host key the Ansible runner accepted for ${conflicts.join(', ')} was not saved: another key of the same type was pinned for the host during the run (check the host's identity)`;
+        }
       }
-      resolve({ ...r, ...(knownHostsAdded !== undefined ? { knownHostsAdded } : {}), ...(knownHostsWarning ? { knownHostsWarning } : {}) });
+      const result = { ...r, ...(knownHostsAdded !== undefined ? { knownHostsAdded } : {}), ...(knownHostsWarning ? { knownHostsWarning } : {}) };
+      let waited: NodeJS.Timeout | undefined;
+      void Promise.race([
+        Promise.all(logsWritten),
+        new Promise<void>((done) => { waited = setTimeout(done, LOG_FLUSH_WAIT_MS); })
+      ]).then(() => {
+        if (waited) clearTimeout(waited);
+        resolve(result);
+      });
     };
 
     const child = spawn('docker', args, {
@@ -235,21 +376,10 @@ export async function runAnsiblePlaybook(params: {
       killTimer = setTimeout(() => child.kill('SIGKILL'), 10_000);
     }, timeoutMs + 60_000);
 
-    const onStreamError = () => { /* ignore log stream errors; exit code still reported */ };
-    if (params.stdoutPath) {
-      const ws = fs.createWriteStream(params.stdoutPath);
-      ws.on('error', onStreamError);
-      child.stdout.pipe(ws);
-    } else {
-      child.stdout.resume();
-    }
-    if (params.stderrPath) {
-      const ws = fs.createWriteStream(params.stderrPath);
-      ws.on('error', onStreamError);
-      child.stderr.pipe(ws);
-    } else {
-      child.stderr.resume();
-    }
+    if (params.stdoutPath) logTo(params.stdoutPath, child.stdout);
+    else child.stdout.resume();
+    if (params.stderrPath) logTo(params.stderrPath, child.stderr);
+    else child.stderr.resume();
 
     child.on('error', (err) => finish({ exitCode: 1, command, error: err.message }));
     child.on('close', (code) => {

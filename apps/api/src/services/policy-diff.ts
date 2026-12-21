@@ -1,4 +1,3 @@
-import { compileHostPolicy } from '@segmentra/compiler';
 import { pool } from '../db/pool.js';
 import { RULE_ORDER_SQL } from '../lib/policy-editors.js';
 
@@ -36,6 +35,11 @@ export interface PolicyDiffResult {
     reordered: PolicyDiffRule[];
     /** Set when the policy-level interface scope differs between the versions */
     interfaceScopeChange: { from: string; to: string } | null;
+    /**
+     * Set when the two versions belong to policy sets that differ in their base policy or in being an add-on. The
+     * rules a host gets then differ by more than the rules listed here (the base rules are not part of this diff).
+     */
+    policyLayerChange: PolicyLayerChange | null;
   };
   summary: {
     totalNewAllows: number;
@@ -44,12 +48,34 @@ export interface PolicyDiffResult {
     totalRemovedDenies: number;
     totalReordered: number;
     interfaceScopeChanged: boolean;
+    policyLayerChanged: boolean;
     /**
      * How reordered rules were found: 'lcs' (the table-based comparison) or, for versions too large for the table,
      * 'lis' (same number of reordered rules, but among equally good answers a different rule may be the one shown
      * as moved).
      */
     reorderMethod: ReorderMethod;
+  };
+}
+
+export interface PolicyLayerChange {
+  /** Names of the base policy sets (null = none); null when the base is the same. */
+  basePolicySet: { from: string | null; to: string | null } | null;
+  /** null when both are, or both are not, add-on policies. */
+  addon: { from: boolean; to: boolean } | null;
+}
+
+/** What differs between the policy sets of two versions in layering (exported for tests). */
+export function policyLayerChangeOf(
+  current: { base_policy_set_id?: string | null; base_policy_set_name?: string | null; is_addon?: boolean | null },
+  candidate: { base_policy_set_id?: string | null; base_policy_set_name?: string | null; is_addon?: boolean | null }
+): PolicyLayerChange | null {
+  const baseChanged = String(current.base_policy_set_id ?? '') !== String(candidate.base_policy_set_id ?? '');
+  const addonChanged = (current.is_addon === true) !== (candidate.is_addon === true);
+  if (!baseChanged && !addonChanged) return null;
+  return {
+    basePolicySet: baseChanged ? { from: current.base_policy_set_name ?? null, to: candidate.base_policy_set_name ?? null } : null,
+    addon: addonChanged ? { from: current.is_addon === true, to: candidate.is_addon === true } : null,
   };
 }
 
@@ -170,13 +196,21 @@ export async function comparePolicyVersions(params: {
   // Get both policy versions
   const [currentPolicyRes, candidatePolicyRes] = await Promise.all([
     pool.query(
-      `SELECT interface_scope_type, interface_scope_roles, interface_scope_names
-       FROM policy_versions WHERE id=$1`,
+      `SELECT pv.interface_scope_type, pv.interface_scope_roles, pv.interface_scope_names,
+              ps.base_policy_set_id, base.name AS base_policy_set_name, ps.is_addon
+       FROM policy_versions pv
+       JOIN policy_sets ps ON ps.id = pv.policy_set_id
+       LEFT JOIN policy_sets base ON base.id = ps.base_policy_set_id
+       WHERE pv.id=$1`,
       [params.currentVersionId]
     ),
     pool.query(
-      `SELECT interface_scope_type, interface_scope_roles, interface_scope_names
-       FROM policy_versions WHERE id=$1`,
+      `SELECT pv.interface_scope_type, pv.interface_scope_roles, pv.interface_scope_names,
+              ps.base_policy_set_id, base.name AS base_policy_set_name, ps.is_addon
+       FROM policy_versions pv
+       JOIN policy_sets ps ON ps.id = pv.policy_set_id
+       LEFT JOIN policy_sets base ON base.id = ps.base_policy_set_id
+       WHERE pv.id=$1`,
       [params.candidateVersionId]
     )
   ]);
@@ -291,18 +325,7 @@ export async function comparePolicyVersions(params: {
     }
   }
 
-  // Get management VLAN CIDRs
-  const mgmtVlanRes = await pool.query(
-    `SELECT value FROM system_settings WHERE key='management_vlan_id'`
-  );
-  const mgmtVlanId = mgmtVlanRes.rows[0]?.value || null;
-  let mgmtSshCidrs: string[] = [];
-  if (mgmtVlanId) {
-    const vlanRes = await pool.query(`SELECT subnet FROM vlans WHERE id=$1`, [mgmtVlanId]);
-    if (vlanRes.rows[0]?.subnet) {
-      mgmtSshCidrs = [vlanRes.rows[0].subnet];
-    }
-  }
+  const policyLayerChange = policyLayerChangeOf(currentPolicy, candidatePolicy);
 
   // Process each host
   for (const hostId of params.hostIds) {
@@ -318,20 +341,6 @@ export async function comparePolicyVersions(params: {
 
     if (!hostRes.rows[0]) continue;
     const host = hostRes.rows[0];
-
-    const currentPolicyInterfaceScope =
-      currentPolicy.interface_scope_type === 'ALL_INTERFACES'
-        ? { type: 'ALL_INTERFACES' as const }
-        : currentPolicy.interface_scope_type === 'INTERFACE_NAME'
-          ? { type: 'INTERFACE_NAME' as const, names: (currentPolicy.interface_scope_names ?? []) as string[] }
-          : { type: 'INTERFACE_ROLE' as const, roles: (currentPolicy.interface_scope_roles ?? []) as string[] };
-
-    const candidatePolicyInterfaceScope =
-      candidatePolicy.interface_scope_type === 'ALL_INTERFACES'
-        ? { type: 'ALL_INTERFACES' as const }
-        : candidatePolicy.interface_scope_type === 'INTERFACE_NAME'
-          ? { type: 'INTERFACE_NAME' as const, names: (candidatePolicy.interface_scope_names ?? []) as string[] }
-          : { type: 'INTERFACE_ROLE' as const, roles: (candidatePolicy.interface_scope_roles ?? []) as string[] };
 
     // Categorize changes
     const newAllows: PolicyDiffRule[] = [];
@@ -416,7 +425,8 @@ export async function comparePolicyVersions(params: {
         newDenies,
         removedDenies,
         reordered,
-        interfaceScopeChange
+        interfaceScopeChange,
+        policyLayerChange
       },
       summary: {
         totalNewAllows: newAllows.length,
@@ -425,6 +435,7 @@ export async function comparePolicyVersions(params: {
         totalRemovedDenies: removedDenies.length,
         totalReordered: reordered.length,
         interfaceScopeChanged: interfaceScopeChange !== null,
+        policyLayerChanged: policyLayerChange !== null,
         reorderMethod
       }
     });

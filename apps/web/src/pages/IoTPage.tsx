@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../lib/api';
+import { useBusy } from '../lib/use-busy';
 import { useAuth, hasRole } from '../lib/auth-context';
 import { IotCoverageTab } from '../components/IotCoverageTab';
 import { IotDiscoveryTab } from '../components/IotDiscoveryTab';
@@ -26,6 +27,9 @@ export function IoTPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [selectedAsset, setSelectedAsset] = useState<any>(null);
   const [assetGateways, setAssetGateways] = useState<any[]>([]);
+  const [creating, runCreate] = useBusy();
+  const gatewaySeq = useRef(0);
+  const assetSeq = useRef(0);
   const [form, setForm] = useState({ name: '', assetType: 'sensor', vendor: '', model: '', macAddress: '', ipAddress: '', vlanId: '', criticality: 'medium', gatewayIds: [] as string[] });
 
   const load = async () => {
@@ -56,23 +60,28 @@ export function IoTPage() {
     } catch (e: any) { setError(e.message); }
   };
 
+  // A slower answer for the row clicked before must not replace the one clicked last.
   const selectGateway = async (gw: any) => {
+    const seq = ++gatewaySeq.current;
     setSelectedGateway(gw);
     try {
       const res = await api.iot.gateway(gw.id);
+      if (seq !== gatewaySeq.current) return;
       setGatewayDetail(res);
-    } catch (e: any) { setError(e.message); }
+    } catch (e: any) { if (seq === gatewaySeq.current) setError(e.message); }
   };
 
   const selectAsset = async (a: any) => {
+    const seq = ++assetSeq.current;
     try {
       const res = await api.iot.asset(a.id);
+      if (seq !== assetSeq.current) return;
       setSelectedAsset(res.asset);
       setAssetGateways(res.gateways);
-    } catch (e: any) { setError(e.message); }
+    } catch (e: any) { if (seq === assetSeq.current) setError(e.message); }
   };
 
-  const createAsset = async () => {
+  const createAsset = () => runCreate(async () => {
     try {
       await api.iot.createAsset({
         name: form.name, assetType: form.assetType, vendor: form.vendor || undefined,
@@ -85,7 +94,7 @@ export function IoTPage() {
       setForm({ name: '', assetType: 'sensor', vendor: '', model: '', macAddress: '', ipAddress: '', vlanId: '', criticality: 'medium', gatewayIds: [] });
       load();
     } catch (e: any) { setError(e.message); }
-  };
+  });
 
   const deleteAsset = async (id: string) => {
     if (!confirm('Delete this IoT asset?')) return;
@@ -101,6 +110,8 @@ export function IoTPage() {
   };
 
   const removeGateway = async (assetId: string, hostId: string) => {
+    const gw = assetGateways.find(g => g.id === hostId);
+    if (!confirm(`Remove gateway "${gw?.hostname ?? hostId}" from asset "${selectedAsset?.name ?? ''}"? That gateway stops protecting the device with its next deployment.`)) return;
     try {
       await api.iot.removeGateway(assetId, hostId);
       if (selectedAsset?.id === assetId) selectAsset(selectedAsset);
@@ -255,7 +266,7 @@ export function IoTPage() {
                 </div>
               )}
               <div className="form-actions" style={{ marginTop: 16 }}>
-                <button onClick={createAsset} className="btn-primary" disabled={!form.name.trim()}>Add Asset</button>
+                <button onClick={createAsset} className="btn-primary" disabled={creating || !form.name.trim()}>{creating ? 'Adding...' : 'Add Asset'}</button>
                 <button onClick={() => setShowCreate(false)} className="btn-secondary">Cancel</button>
               </div>
             </div>

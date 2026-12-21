@@ -40,7 +40,7 @@ topologyRouter.get('/views/:id', requireRole('viewer', 'operator', 'approver', '
 });
 
 const topologyViewSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().min(1).max(200),
   description: z.string().optional(),
   layoutData: z.any().optional(),
 });
@@ -245,6 +245,8 @@ topologyRouter.get('/auto-discover', requireRole('viewer', 'operator', 'approver
     const result = await autoDiscoverTopology();
     res.json(result);
   } catch (e: any) {
-    res.status(500).json({ error: 'auto_discover_failed', message: e?.message });
+    // eslint-disable-next-line no-console
+    console.error('[Topology] auto-discover failed:', e?.message ?? e);
+    res.status(500).json({ error: 'auto_discover_failed', message: 'Auto-discovery failed. See the API log for details.' });
   }
 });

@@ -86,11 +86,14 @@ test('run: audit events for transitions only, busy hosts skipped, errors keep th
     assert.ok(!checked.includes('h-busy'), 'a host whose lock is held is not read');
 
     const audits = calls.filter((c) => /INSERT INTO audit_events/.test(c.sql)).map((c) => [c.params[1], c.params[3]]);
-    assert.deepEqual(audits.sort(), [['COMPLIANCE_DRIFT_DETECTED', 'h-new'], ['COMPLIANCE_DRIFT_RESOLVED', 'h-fixed']]);
+    // h-down could be read before (no stored error) and not in this run: one COMPLIANCE_DRIFT_UNREADABLE event for the run.
+    assert.deepEqual(audits.sort(), [['COMPLIANCE_DRIFT_DETECTED', 'h-new'], ['COMPLIANCE_DRIFT_RESOLVED', 'h-fixed'], ['COMPLIANCE_DRIFT_UNREADABLE', '00000000-0000-0000-0000-000000000000']]);
+    assert.deepEqual(summary.newlyUnreadable, ['e-down']);
     const upserts = calls.filter((c) => /INSERT INTO host_drift_status/.test(c.sql)).map((c) => c.params[0]).sort();
     assert.deepEqual(upserts, ['h-fixed', 'h-new', 'h-still']);
-    const down = calls.find((c) => /UPDATE host_drift_status SET checked_at/.test(c.sql));
+    const down = calls.find((c) => /UPDATE host_drift_status SET last_error/.test(c.sql));
     assert.deepEqual(down.params, ['h-down', 'ssh timeout'], 'an unreachable host keeps its stored status and records the error');
+    assert.ok(!/checked_at/.test(down.sql), 'a failed check must not make the stored status look freshly read');
   } finally {
     calls.restore();
   }

@@ -211,6 +211,19 @@ nft_render() {
   } > "$tmpd/persist.nft"
 }
 
+# nft_conf_blocks_all <conf>: the distribution's nftables configuration has an input or forward base chain with
+# policy drop. Loaded at boot it would block everything it does not allow itself, like the stock iptables-services file
+# on the iptables side (ipt_blocks_all in segmentra-iptables.sh). Only the file itself is read, not what it includes.
+nft_conf_blocks_all() {
+  [ -f "$1" ] || return 1
+  awk '
+    { sub(/#.*/, "") }
+    /hook[ \\t]+(input|forward)/ { h = 1 }
+    h && /policy[ \\t]+drop/ { f = 1 }
+    /}/ { h = 0 }
+    END { exit !f }' "$1" 2>/dev/null
+}
+
 nft_unpersist() {
   if ! drop_include "$NCONF" "$NINC" || ! rm -f "$NFILE"; then
     pwarn write_failed "could not remove the include line from $NCONF or $NFILE"; presult not_persisted none error; exit 4
@@ -263,6 +276,10 @@ nft_persist() {
     pwarn no_nftables_service "nftables.service (systemd) is not available on this host; table inet segmentra will not survive a reboot"
   elif firewalld_on; then
     pwarn firewalld_active "firewalld is active or enabled and conflicts with nftables.service, which Segmentra therefore does not enable: table inet segmentra will not survive a reboot while firewalld manages the firewall (to persist it, disable firewalld and enable nftables.service; translating the policy into firewalld is not supported)"
+  elif ! unit_enabled nftables.service && nft_conf_blocks_all "$NCONF"; then
+    # The admin's choice when the service is already enabled; otherwise it is not enabled here.
+    meth=nftables.service
+    pwarn saved_rules_block_all "$NCONF has an input or forward chain with policy drop and nftables.service is not enabled: enabling it would load that configuration at boot and block everything it does not allow itself, so Segmentra does not enable nftables.service and table inet segmentra will not survive a reboot (to persist it, check $NCONF and enable nftables.service yourself)"
   elif [ "$pm" = persist ] && ! enable_unit nftables.service; then
     :
   elif unit_enabled nftables.service; then

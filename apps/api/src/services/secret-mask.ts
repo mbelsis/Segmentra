@@ -9,7 +9,8 @@
 
 export const MASK_PREFIX = '••••';
 
-const SENSITIVE_KEY_RE = /(api[_-]?key|apikey|token|secret|password|passwd|auth[_-]?header|authorization|credential|private[_-]?key)/i;
+// No bare "key": it would match ordinary names (keyword, monkey, ...).
+const SENSITIVE_KEY_RE = /(api[_-]?key|apikey|token|secret|password|passwd|passphrase|pwd|psk|bearer|auth[_-]?header|authorization|credential|private[_-]?key)/i;
 
 export function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY_RE.test(key);
@@ -36,6 +37,10 @@ export function maskConfigSecrets<T>(config: T): T {
   for (const [k, v] of Object.entries(config as Record<string, unknown>)) {
     if (isSensitiveKey(k) && (typeof v === 'string' || typeof v === 'number')) {
       out[k] = maskSecret(v);
+    } else if (isSensitiveKey(k) && Array.isArray(v)) {
+      // A list of secrets ({"apiKeys": ["...", "..."]}): every string / number element is one.
+      // mergeConfigSecrets keeps the stored element when the masked one comes back at the same index.
+      out[k] = v.map((el) => (typeof el === 'string' || typeof el === 'number' ? maskSecret(el) : maskConfigSecrets(el)));
     } else if (v && typeof v === 'object') {
       out[k] = maskConfigSecrets(v);
     } else {
@@ -51,7 +56,7 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeo
  * Merge an incoming config onto the stored one: for sensitive keys, a masked value or an
  * omitted key keeps the stored value. Non-sensitive keys follow the incoming object exactly.
  * Recursive, like maskConfigSecrets: a nested object (or an array element at the same index) sent back with
- * masked secrets keeps the stored secrets inside it.
+ * masked secrets keeps the stored secrets inside it, and so does a list of secrets under a sensitive key.
  */
 export function mergeConfigSecrets(
   existing: Record<string, unknown> | null | undefined,
@@ -64,12 +69,22 @@ export function mergeConfigSecrets(
     if (!(k in incoming) || isMaskedValue(incoming[k])) out[k] = v;
   }
   for (const [k, v] of Object.entries(out)) {
-    if (isSensitiveKey(k) && (typeof prev[k] === 'string' || typeof prev[k] === 'number')) continue;
+    if (isSensitiveKey(k) && (typeof prev[k] === 'string' || typeof prev[k] === 'number') && !Array.isArray(v)) continue;
     if (isPlainObject(v)) {
       out[k] = mergeConfigSecrets(isPlainObject(prev[k]) ? prev[k] : {}, v);
     } else if (Array.isArray(v)) {
       const p = Array.isArray(prev[k]) ? (prev[k] as unknown[]) : [];
-      out[k] = v.map((el, i) => (isPlainObject(el) ? mergeConfigSecrets(isPlainObject(p[i]) ? p[i] : {}, el) : el));
+      const merged = v.map((el, i) => (isPlainObject(el) ? mergeConfigSecrets(isPlainObject(p[i]) ? p[i] : {}, el) : el));
+      // Under a sensitive key the elements are secrets themselves (masked by maskConfigSecrets): a masked element
+      // keeps the stored one it is the mask of (the same index first, so a list sent back unchanged is unchanged),
+      // and is dropped when there is none (never stored literally).
+      const isSecret = (x: unknown): x is string | number => (typeof x === 'string' || typeof x === 'number') && !isMaskedValue(x);
+      out[k] = !isSensitiveKey(k) ? merged : merged.flatMap((el, i) => {
+        if (!isMaskedValue(el)) return [el];
+        if (isSecret(p[i]) && maskSecret(p[i]) === el) return [p[i]];
+        const other = p.find((x) => isSecret(x) && maskSecret(x) === el);
+        return other === undefined ? [] : [other];
+      });
     }
   }
   // A masked value for a key that never existed must not be stored literally.

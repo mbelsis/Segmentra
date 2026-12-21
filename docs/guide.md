@@ -52,8 +52,10 @@ This guide walks through every step of using Segmentra — from initial setup to
   segmentra_user ALL=(ALL) NOPASSWD: ALL
   ```
   Do not enable `Defaults requiretty` for this account. Restrict where it can log in from (see [security.md](security.md#checklist)).
+- **No SSH connection rate limit for Segmentra's address.** The SSH Direct executor opens a new connection for every step, about a dozen per host deployment within a minute or two. A limit such as `ufw limit ssh`, an iptables `recent`/`hashlimit` rule, fail2ban or a low sshd `MaxStartups` can refuse some of them; the deployment then fails on that host and the previous rules are put back. Exempt the address Segmentra connects from (for `ufw`: `ufw allow from <segmentra-ip> to any port 22 proto tcp` above the `limit` rule).
+- **`scp` on the host.** Policy files are uploaded with `scp`. Segmentra first uses the SFTP subsystem (OpenSSH's default) and, when the host has none (minimal or appliance images), tries once more with the original scp protocol (`scp -O`), which needs only the `scp` program on the host.
 - One supported backend: **nftables**, **iptables**, **firewalld**, or **UFW**. `auto` prefers an active firewalld/UFW manager before raw tools.
-- Native firewalld/UFW require **Python 3**, **systemd**, and an already active manager. Firewalld requires the policy API and nftables backend; UFW requires `IPV6=yes` and both IPv4/IPv6 save/restore tools. See [native firewall managers](firewall-managers.md).
+- Native firewalld/UFW require **Python 3.6 or later** (`python3`), **systemd**, and an already active manager. Firewalld requires the policy API and nftables backend; UFW requires `IPV6=yes` and both IPv4/IPv6 save/restore tools. See [native firewall managers](firewall-managers.md).
 - **rsyslog** installed for firewall learning/audit on raw nftables/iptables. Native-manager learning/log-only mode is not yet supported.
 - **For rules that survive a reboot** (Segmentra never installs packages or disables firewalld; see [Persistence across reboots](coexistence-and-persistence.md#persistence-across-reboots)):
 
@@ -156,8 +158,8 @@ Go to **Inventory → Hosts** tab. Long lists are paged: a bar below the table s
 - Enter hostname, management IP, SSH port (default 22)
 - *SSH listen port on the host (optional)* (admins only): fill it in only when Segmentra reaches the host through a port forward (NAT gateway, bastion), so the SSH port above is not the port sshd listens on. The management SSH rule then opens the listen port; empty means the same as the SSH port
 - Select firewall backend (`auto`, `nftables`, `iptables`, `firewalld`, or `ufw`)
-- **Docker** section: mark the host as a Docker Swarm node (swarm name, manager/worker, address; these three fields are admin-only) so the cluster ports between the nodes are always allowed, and optionally apply your inbound rules to Docker-published ports (they never reach the INPUT chain, so ordinary rules do not restrict them). iptables and nftables only; see [docker-swarm.md](docker-swarm.md)
-- Assign VLAN and tags. Hostnames are unique ignoring case
+- **Docker** section: mark the host as a Docker Swarm node (swarm name, manager/worker, address; these three fields are admin-only) so the cluster ports between the nodes are always allowed, and optionally apply your inbound rules to Docker-published ports (they never reach the INPUT chain, so ordinary rules do not restrict them). The published-ports switch and *encrypted overlay* can only be changed by an admin. iptables and nftables only; see [docker-swarm.md](docker-swarm.md)
+- Assign VLAN and tags. Hostnames are unique ignoring case. Operators can rename a host as long as it stays in the same project; a new name that moves it to another project needs an admin (`403 project_change_requires_admin`), because "Same project only" rules follow the project
 - *SSH credential* (admins only): leave *Automatic (by credential scope)* or assign a credential explicitly
 
 **Bulk import via CSV:**
@@ -171,7 +173,7 @@ For hosts with multiple NICs, add interfaces through the API (there is no UI for
 - **role:** e.g., `management`, `data`, `backup`, `storage`, `dmz`
 - **ip address:** (optional)
 
-Interface roles are used when policies target specific interface roles instead of all interfaces. Interface names are unique per host, and a host has at most one primary interface (marking a new one demotes the old one).
+Interface roles are used when policies target specific interface roles instead of all interfaces. Interface names are unique per host, and a host has at most one primary interface (marking a new one demotes the old one). When an approved or pending policy version that applies to the host uses an interface role or name scope, only an admin can add or delete an interface with that role or name, or change its role, name or enabled state (`403 interface_in_approved_policy`); address, VLAN and the primary flag stay free.
 
 A host cannot be deleted while a learning or policy-test session is running on it (`409 host_has_active_session`).
 
@@ -323,7 +325,8 @@ Each deployment writes a host's whole Segmentra ruleset, so without layering eve
 From then on a deployment of the second set puts both on the hosts as one ruleset: the baseline's newest approved version first, then the set's own rules. How it behaves:
 
 - **Order.** Baseline rules are evaluated first, so a baseline DENY cannot be overridden by the set. In Active Rules they are listed as "base".
-- **Approvals.** Nothing new: the baseline and the set are each approved as before. The base a set builds on is part of what an approval covers, so after changing **Builds on**, the set's approved versions answer `version_changed_since_approval` until a version is approved again (clone the current one and submit it).
+- **Approvals.** Nothing new: the baseline and the set are each approved as before. The base a set builds on is part of what an approval covers, so after changing **Builds on**, the set's approved versions answer `version_changed_since_approval` until a version is approved again (clone the current one and submit it). The approver sees it: the Approvals list and the version page say "Builds on *name* v*n* (*k* rules)" and show the base rules on request. Whoever changes **Builds on** (or the set's scope) is recorded as an editor of the set's versions that are not approved yet and cannot approve them.
+- **High-risk rules in the baseline.** A deployment needs the deployment approval when its own version *or* the baseline version it uses is high-risk for the targets. The reason names the baseline.
 - **Changing the baseline.** Approve a new baseline version. Nothing is deployed automatically: within minutes the Dashboard lists the hosts of every set built on it as out of date, and **Redeploy** brings them up to date with a normal deployment.
 - **One version per deployment.** The baseline version is fixed when the deployment is created and shown on its page; retries and resumes use the same one. An expiry REVERT puts back the previous deployment's rules with the baseline version it had.
 - **Limits.** One level only (a baseline cannot build on another set). The link is not part of policy-as-code documents or the configuration backup yet: set it again after an import. Kubernetes manifests, the IoT coverage view, the excessive-rules audit and recommendation de-duplication look at each set's own rules only.
@@ -344,8 +347,10 @@ A `pgsql01` with the tag then has both rules; a `pgsql01` without it has only th
 How it behaves:
 
 - **Never deployed by itself.** An add-on policy has no Deploy button and `POST /api/deployments` answers `409 addon_policy_not_deployable`. A server that has no policy of its own gets nothing from an add-on.
-- **Order.** Baseline rules first, then the server's own policy, then the add-on rules (several add-ons in name order). An add-on can therefore add access but cannot override a rule of the policy it is added to. In Active Rules the rules are marked "add-on: name".
-- **Approvals.** Nothing new. The add-on is approved like any policy version, and the deployment that carries it is an ordinary deployment. As with any tag or VLAN scope, a server that entered the add-on's scope **after** the add-on version was approved needs the deployment approval, and the reason names the add-on.
+- **Order.** Baseline rules first, then the server's own policy, then the add-on rules (several add-ons in name order). An add-on can therefore add access but cannot override a rule of the policy it is added to, whatever order numbers that policy uses. In Active Rules the rules are marked "add-on: name".
+- **Renaming.** Because the names decide the order when several add-ons apply to a server, only an admin can rename an add-on policy that has an approved version (`403 addon_rename_requires_admin`).
+- **Approvals.** Nothing new. The add-on is approved like any policy version, and the deployment that carries it is an ordinary deployment. As with any tag or VLAN scope, a server that entered the add-on's scope **after** the add-on version was approved needs the deployment approval, and the reason names the add-on. The Approvals list marks the version as "Add-on policy". Whoever turns the switch on or off, or changes the scope, cannot approve the set's versions that are not approved yet.
+- **High-risk rules in an add-on.** An add-on is never deployed by itself, so its rules are judged with the deployments that carry them: a deployment whose targets get a high-risk add-on version needs the deployment approval, like the same rule in an ordinary policy. A project template's automatic update then creates the deployment and leaves it waiting for that approval.
 - **Changes reach the servers by redeployment.** A new approved add-on version, a server that gets or loses the tag, turning the switch off: each makes the affected servers out of date, and one normal deployment of their own policy brings them up to date. Removing the tag and redeploying removes the add-on rules.
 - **One version per deployment.** Which add-on versions a deployment uses is fixed when it is created and shown on its page. An expiry REVERT puts back the previous deployment's rules with the add-ons it had.
 - **The switch is part of the approval.** Turning **Add-on policy** on or off on a policy set with approved versions makes them answer `version_changed_since_approval` until a version is approved again (clone the current one and submit it). A policy set that was already deployed by itself cannot become an add-on (`409 addon_policy_has_deployments`): create a new policy set for the add-on rules.
@@ -375,7 +380,7 @@ A project template always means **inside the same project**. With the line "work
 **3. Policies.** After **Save**, click **Generate policies**. Segmentra creates, per server name, a tag `bp-<name>`, an auto-tagging rule that gives the tag to every server with that name, and a policy set `<blueprint>: <name>` with a draft version. Nothing is active yet. Then:
 
 - **Submit drafts for approval** submits every draft version.
-- **Approve waiting versions** (approver or admin) approves them through the normal approval. As everywhere, you cannot approve a version you created, edited or submitted yourself.
+- **Approve waiting versions** (approver or admin) approves them through the normal approval. As everywhere, you cannot approve a version you created, edited or submitted yourself, unless **Allow users to approve their own changes** is on (see [Approval Constraints](#approval-constraints)).
 - **Create deployments** creates one deployment per server name for the servers in the selected projects. They are only created: start each one on the Deployments page, where the readiness check and, if needed, the deployment approval apply as usual.
 
 **4. Keep the servers up to date.** A firewall holds addresses, not names. When a server joins or leaves a project, the policies stay the same, but firewalls must be written again. Example: project 1 has `worker-1` (10.0.0.1) and `pgsql01`, whose firewall allows port 5432 from 10.0.0.1. You add a second worker, 10.0.0.2. Now two firewalls are behind: the new worker has no rules, and `pgsql01` still lists only 10.0.0.1.
@@ -385,7 +390,9 @@ This card finds those servers and says why each needs a deployment:
 | Shown as | Meaning |
 |---|---|
 | New server: it has no rules yet | The server joined a selected project and has its tag, but nothing was deployed to it |
-| Its address lists are out of date | A server it talks to joined, left or changed address (from the out-of-date check, which runs every 10 minutes; **Check again now** runs it at once) |
+| Out of date | The approved version compiles to other rules for this server than the ones deployed: a server it talks to joined, left or changed address, or a setting its rules depend on changed (the management VLAN, the server's own SSH port, interfaces or Docker settings, a Segmentra upgrade). From the out-of-date check, which runs every 10 minutes; **Check again now** runs it at once |
+| The baseline or an add-on policy changed since this server was deployed | Out of date because a newer version of the baseline or of an add-on policy was approved (or an add-on now applies to it, or no longer does). Deploying rolls out those rule changes |
+| Has no rules from this project template yet (it runs "...") | The server's current policy comes from another policy set. Deploying replaces it |
 | Runs v1; a newer version is approved | A newer version of its policy was approved and not yet deployed here |
 | Waiting for auto-tagging | A new server that has not received its tag yet (a few minutes at most) |
 
@@ -393,7 +400,8 @@ This card finds those servers and says why each needs a deployment:
 
 **Automatic updates (optional, admin only).** At the bottom of card 4 an admin can turn on **Automatic updates** for this project template. Segmentra then does the click by itself every five minutes, with these limits:
 
-- Only **new servers** and **out-of-date address lists** are handled. A newer policy version is never deployed automatically: new rules always need a person.
+- Only **new servers** and **out-of-date servers** are handled. *New* means a server with no policy at all, or one that runs another generated policy of this same project template. *Out of date* means the approved version compiles to other rules today: usually a server joined, left or changed address, but also a changed management VLAN, a changed setting of the server itself (SSH port, interfaces, Docker) or a Segmentra upgrade that changes the generated rules. The limit per run below bounds all of these.
+- **Rule changes are never deployed automatically.** A newer policy version, a new **baseline** version and a new **add-on** version always need a person: a server whose last deployment used another baseline version or other add-on versions than a deployment would use today is left alone, and the last run's result names it. The same goes for a server whose current policy comes from a **policy set outside this project template** (for example a temporary incident policy, or another project template that covers the same server): automatic updates never replace it. The button above still offers these servers, because there a person decides.
 - **Approvals are never skipped.** Every automatic deployment is created through the same checks as a manual one. One that needs approval (a new server that joined after the policy was approved, a high-risk policy) is only created; it waits under Approvals and is then started by a person. One that needs no approval starts within a minute.
 - **A limit per run** ("At most N servers per run", default 20, at most 500). When more servers than that would change, nothing is deployed and the card says so, because that many changes at once usually mean a mistake (a wrong hostname pattern, a bulk import). Use the button after checking.
 - **No retries.** A server whose last deployment of the version failed or was cancelled is left to you.
@@ -584,9 +592,9 @@ Go to **Approvals** in the sidebar (a number next to it counts the versions wait
 
 **Actions per row:**
 
-- **Approve**: approves the version. The page sends the submission time it showed (`expectedSubmittedAt`); if the version was resubmitted since, the approval is refused (`409 version_changed`) and the list reloads. The approval stores a hash of the approved rules (`approved_rules_hash`).
+- **Approve**: approves the version; a version marked **HIGH RISK** asks once before it is approved straight from the list. The page sends the submission time it showed (`expectedSubmittedAt`) and a fingerprint of what it showed (`expectedReviewToken`: the rules, the base policy set, the add-on setting and the policy set's scope); if the version was resubmitted or any of these changed since, the approval is refused (`409 version_changed`) and the list reloads. Both are optional for API clients (`review_token` comes with `GET /api/policy-versions/pending-approval` and, for a waiting version, `GET /api/policy-versions/:id`). The approval stores a hash of the approved rules (`approved_rules_hash`).
 - **Reject**: opens a dialog asking for the **reason for rejection** (required). The author sees it and can fix and resubmit.
-- **View Rules**: opens a dialog with the version's rules (direction, action, protocol, ports, source, destination, comment), who asked and why, and **Approve** / **Reject** buttons. A collapsible **Impact analysis** compares the version with an earlier approved or deployed one on sample hosts (new allows, removed allows, new denies, removed denies per host). **Open full page** goes to the version page.
+- **View Rules**: opens a dialog with the version's rules (direction, action, protocol, ports, source and destination by name, "same project only", the interfaces a rule applies to, logging, comment), the servers the policy set is for, who asked and why, and **Approve** / **Reject** buttons. When the policy set builds on a base policy set or is an add-on policy, a box above the rules says so and shows the base rules. A collapsible **Impact analysis** compares the version with an earlier approved or deployed one on sample hosts (new allows, removed allows, new denies, removed denies per host). **Open full page** goes to the version page.
 
 ### Step 3: The author finds out
 
@@ -601,7 +609,23 @@ Every submission, approval and rejection is an Audit Log entry with the complete
 
 ### Approval Constraints
 
-- Nobody can approve their own changes: the approver must not be the creator, the submitter or anyone who edited the version (separation of duties). This applies to admins too.
+- Nobody can approve their own changes: the approver must not be the creator, the submitter or anyone who edited the version (separation of duties). This applies to admins too. A small team can turn this off, see below.
+- Changing a policy set's base (**Builds on**), its add-on setting or its scope counts as editing its versions that are not approved yet (draft, rejected, waiting).
+- For versions generated by a project template, whoever created the template or changed its lines or baseline since the policy set's last approved version was generated counts as an editor too, whoever clicked **Generate**. Changes that were already part of an approved version do not count, so two people can keep working: one changes the template and generates, the other approves.
+- Several ALLOW rules from the same internet-wide source that together open more than 10,000 ports are high-risk, like one rule with all those ports.
+
+### Small teams: approving your own changes
+
+By default every approval needs a second person. A team that does not have one can turn that off: **Admin → Approvals → Allow users to approve their own changes (small teams)** (admin only, off by default).
+
+- **Off:** a policy version, and a deployment that needs approval (high-risk, or hosts outside the policy set's scope), must be approved by someone who did not write it.
+- **On:** the person who wrote it may approve it. The approval steps stay the same; only the "not your own" rule is lifted.
+- **Roles are not merged.** Approving still needs the `approver` or `admin` role. For one person to create, approve and deploy, give that user `operator` and `approver` (or `admin`). A user with only `operator` still cannot approve.
+- **It stays visible.** Each such approval is marked `selfApproved` in the Audit Log (`POLICY_APPROVE`, `DEPLOYMENT_APPROVED`) and so reaches a SIEM. Changing the setting is an Audit Log entry too (`APPROVAL_SETTING_UPDATE`).
+- **Turning it off again** restores the rule at once, also for versions that are still waiting: who created and edited them is recorded in both modes.
+- The Approvals page marks your own waiting changes ("Your own change").
+
+With this on, one account can change firewalls alone. See [Security](security.md) before using it where a four-eyes control is expected.
 - Only users with `approver` or `admin` roles can approve or reject
 - Only DRAFT and REJECTED versions can be edited; APPROVED, DEPLOYED and PENDING_APPROVAL versions can be archived
 - Admins can create accounts and reset passwords, so an admin can in practice act as a second approver; separation of duties does not protect against an admin acting alone (both actions are in the audit log)
@@ -806,6 +830,8 @@ dbserver01 ansible_host=10.0.2.10 ansible_user=segmentra ansible_port=2222 ansib
 
 (`dbserver01` uses a password credential; its password is in `host_vars/dbserver01.yml`, not in the inventory.)
 
+A host whose name ends in `.yml`, `.yaml` or `.json` cannot be deployed with the Ansible executor: Ansible would read another host's settings file for it (a host `db1.yml` would get the passwords of `db1`). Such a host fails with a message, the other hosts of the deployment go on. Rename the host or use SSH Direct.
+
 ### What the Playbook Does
 
 The playbook (`infra/ansible-runner/playbooks/apply-firewall.yml`) runs these tasks on each host:
@@ -824,6 +850,14 @@ For `firewalld`/`ufw`, it delegates to `apply-manager.yml`: install the one-shot
 10. **Retention**: keep the newest 10 backups of each kind in `/var/backups/segmentra`
 
 Both the raw and the native-manager Ansible paths check reachability after applying, and revert by themselves if the host cannot be reached. All Ansible backends ignore canary/progressive gates.
+
+How a host's result is read from the run:
+
+- **Succeeded**: the run's summary shows no failure for the host, and the playbook printed its "applied" line for it. The second part matters when the run stops early: if every host of one batch fails or becomes unreachable, Ansible ends the playbook, and the hosts of the batches after it are reported as **Not deployed: the Ansible run stopped before it reached this host**. Retry deploys them.
+- **Failed, previous rules back**: the apply or the connection check failed and the rollback (or the unattended revert) restored the previous state. Also a host that failed before anything was changed (wrong password, host down, missing tool).
+- **Outcome unknown**: the host failed or became unreachable after its unattended revert was armed and Segmentra cannot confirm that the previous rules are back (rollback failed, revert lost or not finished, connection lost during the apply). The host is treated as possibly running the new rules, as with SSH Direct: a drift check tells, and a policy expiry still acts on it. When a host drops out like this, Segmentra keeps the host locked until its unattended revert has had time to fire (up to 3 to 4 minutes after the run), so a retry cannot be rolled back by it.
+
+A revert timer that disappeared before it could be cancelled (the host rebooted right after the apply) is reported as lost, by both executors, never as cancelled.
 
 ### Ansible Pros and Cons
 
@@ -1016,9 +1050,11 @@ The system analyzes all deployed policies on both the source and destination hos
 
 A host or gateway with an active learning or policy-test session is treated as accepting everything, with a note, because its enforced rules are replaced for the session.
 
+The simulation works from Segmentra's records, not from the host. Tags, VLANs and host addresses are read from today's inventory, while a host keeps the addresses it was deployed with until it is redeployed. When that can make a difference the result says **Not certain** (API: `uncertain: true`) and a note names the reason: the host's deployed rules are out of date, or a later deployment failed after its rules may already have been applied. Other notes say what is not evaluated: FORWARD rules on gateways for destinations that are not registered IoT devices, ports published by Docker containers, and which host was used when several share one management address.
+
 ### Policy Lookup (Search Tools)
 
-- **Search by IP**: Find all policy rules that reference a specific IP address
+- **Search by IP**: Find all policy rules that reference a specific IP address. A rule counts as deployed on a host when it is in the host's deployed version, in that deployment's base policy or in an add-on policy the host is in scope of (the list says which). Hosts whose deployed rules are out of date are marked
 - **Host Policies**: View all policies deployed to a specific host
 - **Policy Version Hosts**: See which hosts have a specific policy version deployed
 
@@ -1043,7 +1079,7 @@ Detect when hosts have been manually modified after a deployment.
 
 ### Scheduled Drift Detection
 
-Off by default. Set `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` (5 to 10080) on the API and the same read-only check runs for every host with a deployed policy, two hosts at a time. The Dashboard card **Firewall drift** (operators and admins) lists the drifted hosts with the time of the last run, and **Check now** runs it immediately. A host that becomes drifted gets a `COMPLIANCE_DRIFT_DETECTED` audit entry, and one `COMPLIANCE_DRIFT` notification is sent per run; `COMPLIANCE_DRIFT_RESOLVED` is recorded when it is compliant again. Hosts with a deployment or a log-only session in progress are skipped for that run. Nothing is repaired automatically: redeploy to put the rules back.
+Off by default. Set `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` (5 to 10080) on the API and the same read-only check runs for every host with a deployed policy, two hosts at a time. The Dashboard card **Firewall drift** (operators and admins) lists the drifted hosts with the time of the last run, and **Check now** runs it immediately. A host that becomes drifted gets a `COMPLIANCE_DRIFT_DETECTED` audit entry, and one `COMPLIANCE_DRIFT` notification is sent per run; `COMPLIANCE_DRIFT_RESOLVED` is recorded when it is compliant again. Hosts with a deployment or a log-only session in progress are skipped for that run. A host the check could not read (SSH unreachable, broken credential, nothing to compare with) is never shown as freshly checked: the card lists it under **Could not be checked** with the reason and its last real result, `GET /api/compliance/drift` returns these hosts as `unreadable`, and the run that first fails to read a host writes one `COMPLIANCE_DRIFT_UNREADABLE` audit entry and names the host in that run's `COMPLIANCE_DRIFT` notification. Such hosts are not counted as drifted. Nothing is repaired automatically: redeploy to put the rules back.
 
 ### Out-of-Date Policies
 
@@ -1070,7 +1106,7 @@ Go to **Integrations** in the sidebar (admin only) and click **+ New Integration
 | **SIEM (Syslog Forwarder)** | Forwards audit events to a syslog receiver over TCP (default for new integrations) or UDP. Config: `{"host": "siem.company.com", "port": 514, "protocol": "tcp", "facility": 13, "severity": 6}`. Over UDP Segmentra cannot tell whether events arrive, so lost events are never resent; the Integrations page marks UDP integrations "UDP: delivery not confirmed". Integrations created before this release without a `protocol` keep using UDP. Every Audit Log entry (deployments, SSH credentials, users and roles, approvals, inventory, LDAP, integrations, ...) is forwarded at least once to every enabled SIEM integration (a duplicate after a crash carries the same `eventId`); see [security.md](security.md) for how it works. |
 | **Threat Intelligence (AbuseIPDB)** | **Sync** downloads the AbuseIPDB blacklist into Segmentra's threat-intel entries. Config: `{"apiKey": "...", "confidenceMinimum": 90, "maxResults": 100, "expiryDays": 7, "autoBlock": false}`. The entries are shown under **Threat Intelligence**. With `autoBlock: true` and `autoBlockPolicySetId`, new malicious IPs are added as DENY rules to a DRAFT version of that policy set (an open auto-block draft is reused; IPs already blocked are skipped), which still needs approval and deployment. Accepted ranges: `confidenceMinimum` 25–100, `maxResults` 1–10000, `expiryDays` 1–365. |
 
-**SOAR** and **Vulnerability DB** are listed as *planned* and cannot be selected. **Test** checks the connection (for SIEM it sends a test message), **Sync** runs the threat-intel download, and the event log shows each test and sync. API keys and tokens are masked in API responses. When an integration's destination host changes, its secrets must be entered again (`400 secrets_required_for_new_destination`).
+**SOAR** and **Vulnerability DB** are listed as *planned* and cannot be selected. **Test** checks the connection (for SIEM it sends a test message), **Sync** runs the threat-intel download, and the event log shows each test and sync. API keys and tokens are masked in API responses. When an integration's destination host changes, its secrets must be entered again (`400 secrets_required_for_new_destination`). A URL is shown masked (`https://host/••••`): send it back unchanged to keep the stored one, or type the full URL; an edited masked URL is refused (`400 masked_url_edited`; the same for notification channels).
 
 ---
 
@@ -1102,7 +1138,7 @@ A policy set can be exported to, and imported from, a YAML or JSON document (tag
 2. Paste the document or pick a `.yaml`, `.yml` or `.json` file.
 3. Press **Check (dry run)**. Green: what would happen and the rules that would be added (`+`) or removed (`-`). Red: every problem with its path; fix the document and check again. Nothing is written yet.
 4. Press **Import as DRAFT**. The policy set is created, or gets a new DRAFT version if the rules differ; if they are the same you are told that nothing changed.
-5. Open the policy set, press **Submit for Approval**, and ask a different user to approve it under **Approvals**. You cannot approve a version you imported.
+5. Open the policy set, press **Submit for Approval**, and ask a different user to approve it under **Approvals**. You cannot approve a version you imported, unless **Allow users to approve their own changes** is on (Admin → Approvals).
 
 **Export.** Open a policy set and press **Export YAML** or **JSON** on a version.
 
@@ -1171,7 +1207,7 @@ Flow collectors, enforcement points (switch ACLs) and traffic baselines exist on
 3. Set **Policy Expires At** to the desired expiry date/time
 4. Choose **On Expiry**:
    - **Notify Only** — sends an alert; the rules stay active (default)
-   - **Remove** — automatically removes Segmentra's rules (`table inet segmentra`, or the `SEGMENTRA-*` chains and their jumps) from every host that still runs this deployment's policy
+   - **Remove** — automatically removes Segmentra's rules (`table inet segmentra`, or the `SEGMENTRA-*` chains and their jumps) from every host that still runs this deployment's policy. A host that is **disabled** in the inventory is not contacted: its result is *Failed* with "host is disabled; temporary rules were not removed", and the notification lists it, because the temporary rules may still be in place there
    - **Revert** — automatically redeploys the version of the same policy set that was last applied on each host before the expiring deployment (whatever that deployment's status is now, as long as its rules were not removed on expiry) to the hosts that ran it, as a new system-created deployment (no new approval, but that version must still be APPROVED or DEPLOYED)
 
 ### What Happens Automatically
@@ -1238,7 +1274,7 @@ This is the recommended approach for production environments as it keeps the ful
 
 The three policy events carry the approval trail: `POLICY_SUBMITTED` has the author's `reason` and `submittedBy`/`submittedAt`; `POLICY_APPROVED` has `approvedBy`/`approvedAt`, `requestedBy`/`requestedAt` and the author's reason as `requestReason`; `POLICY_REJECTED` has `rejectedBy`/`rejectedAt`, the rejection reason as `reason`, and the same `requestedBy`/`requestedAt`/`requestReason`.
 
-Available events: `POLICY_SUBMITTED`, `POLICY_APPROVED`, `POLICY_REJECTED`, `DEPLOYMENT_STARTED`, `DEPLOYMENT_COMPLETED`, `DEPLOYMENT_FAILED`, `COMPLIANCE_DRIFT`, `POLICY_EXPIRING_SOON`, `POLICY_EXPIRED`, `EXCESSIVE_RULES_DETECTED`, `AUDIT_RESTORE_FAILED` (a learning or policy-test restore failed; `kind` says which), `FIREWALL_SESSION_STARTED` (a learning or policy-test session put hosts into log-only mode). `COMPLIANCE_DRIFT` can be selected but is currently never sent. A subscription's optional filter (API) is applied: a JSON object whose keys name fields of the event body (dotted paths such as `host.name`); every key must match, an array value matches any of its elements, and an empty filter matches every event of the type.
+Available events: `POLICY_SUBMITTED`, `POLICY_APPROVED`, `POLICY_REJECTED`, `DEPLOYMENT_STARTED`, `DEPLOYMENT_COMPLETED`, `DEPLOYMENT_FAILED`, `COMPLIANCE_DRIFT`, `POLICY_EXPIRING_SOON`, `POLICY_EXPIRED`, `EXCESSIVE_RULES_DETECTED`, `AUDIT_RESTORE_FAILED` (a learning or policy-test restore failed; `kind` says which), `FIREWALL_SESSION_STARTED` (a learning or policy-test session put hosts into log-only mode). `COMPLIANCE_DRIFT` is sent by scheduled drift detection (once per run, for hosts that drifted or could not be checked), so it needs `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES`. A subscription's optional filter (API) is applied: a JSON object whose keys name fields of the event body (dotted paths such as `host.name`); every key must match, an array value matches any of its elements, and an empty filter matches every event of the type.
 
 Channels are sent in parallel, each within 25 seconds, with one retry after 2 seconds for timeouts, network errors, HTTP 429 and 5xx. Channel updates and deletions and subscription changes are audited (`NOTIFICATION_CHANNEL_UPDATE`, `NOTIFICATION_CHANNEL_DELETE`, `NOTIFICATION_RULE_ADD`, `NOTIFICATION_RULE_DELETE`).
 
@@ -1269,13 +1305,15 @@ Webhook URLs pointing to loopback, link-local or cloud-metadata addresses are re
 | Finding | Severity | Example |
 |---------|----------|---------|
 | Sensitive port open to any source | Critical | Port 22 (or RDP, databases, ...) ALLOW from any source |
-| All ports open to any | Critical | Protocol=any, ports=* from 0.0.0.0/0 |
+| All ports open to any | Critical | Protocol=any, ports=* from 0.0.0.0/0 (not ICMP: allowing ping from any source is not reported) |
 | Broad CIDR source | High | ALLOW from 10.0.0.0/8 (16M IPs) |
 | Any-protocol rule | High | Protocol=any with no port restriction |
 | ALL_INTERFACES + broad | High | Every interface exposed with wide-open rules |
-| Unmanaged hosts | Medium | Hosts with no policy ever deployed |
+| Unmanaged hosts | Medium | Hosts with no policy ever deployed, or whose policy was removed when it expired |
 | Stale policies | Medium | Last deployment > 90 days ago |
 | Duplicate rules | Low | Same rule in multiple policy sets |
+
+The scan reads the policy versions that are on hosts now (whatever their status: archiving a version does not remove its rules from the hosts), including their base and add-on policies, plus the newest approved version of every policy set. Older approved versions that are on no host are not scanned, so one rule is not reported once per old version.
 
 ---
 

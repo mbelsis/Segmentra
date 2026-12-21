@@ -94,6 +94,8 @@ export function InventoryPage() {
   
   // Modal state
   const [showAddHost, setShowAddHost] = useState(false);
+  const [savingHost, setSavingHost] = useState(false);
+  const savingHostRef = useRef(false);
 
   // Visualization modal state
   const [visualizationHost, setVisualizationHost] = useState<{ id: string; hostname: string } | null>(null);
@@ -445,23 +447,27 @@ export function InventoryPage() {
     setError(null);
   }
 
-  async function saveHost() {
+  // Returns whether the host was saved: the form closes only then, so a refused save keeps what was typed.
+  async function saveHost(): Promise<boolean> {
+    if (savingHostRef.current) return false;
     if (!hostname.trim()) {
       setError('Hostname is required');
-      return;
+      return false;
     }
     setError(null);
+    savingHostRef.current = true;
+    setSavingHost(true);
     try {
       const sshPortNum = parseInt(hostSshPort.trim(), 10);
       if (isNaN(sshPortNum) || sshPortNum < 1 || sshPortNum > 65535) {
         setError('SSH port must be a number between 1 and 65535');
-        return;
+        return false;
       }
       // Empty = sshd listens on the SSH port above (no port forward in between).
       const listenPortNum = hostSshListenPort.trim() === '' ? null : parseInt(hostSshListenPort.trim(), 10);
       if (listenPortNum !== null && (isNaN(listenPortNum) || listenPortNum < 1 || listenPortNum > 65535)) {
         setError('SSH listen port must be empty or a number between 1 and 65535');
-        return;
+        return false;
       }
 
       if (editingHost) {
@@ -522,8 +528,13 @@ export function InventoryPage() {
       }
       resetHostForm();
       loadHosts(); // Reload to get fresh data
+      return true;
     } catch (e: any) {
       setError(String(e?.message ?? e));
+      return false;
+    } finally {
+      savingHostRef.current = false;
+      setSavingHost(false);
     }
   }
 
@@ -717,9 +728,10 @@ export function InventoryPage() {
     setError(null);
     try {
       if (editingTag) {
+        // An emptied description is sent as '' so that it is cleared (omitting it keeps the old text).
         const r = await api.updateTag(editingTag, {
           name: tagName.trim(),
-          description: tagDescription.trim() || undefined
+          description: tagDescription.trim()
         });
         setTags((prev) => prev.map(t => t.id === editingTag ? r.tag : t));
       } else {
@@ -778,11 +790,12 @@ export function InventoryPage() {
     setVlanError(null);
     try {
       if (editingVlan) {
+        // An emptied field is sent as '' / null so that it is cleared (omitting it keeps the old value).
         const r = await api.updateVlan(editingVlan, {
           vlanTag: tagNum,
           name: vlanName.trim(),
-          description: vlanDescription.trim() || undefined,
-          subnet: vlanSubnet.trim() || undefined
+          description: vlanDescription.trim(),
+          subnet: vlanSubnet.trim() || null
         });
         setVlans((prev) => prev.map(v => v.id === editingVlan ? r.vlan : v));
       } else {
@@ -1044,9 +1057,11 @@ export function InventoryPage() {
                 )}
               </div>
             </div>
+            {/* The page-level banner is behind this overlay, so the form shows its own errors. */}
+            {error && <div className="error-banner" style={{ marginTop: 16 }}>{error}</div>}
             <div className="form-actions" style={{ marginTop: 16 }}>
-              <button disabled={!hostname.trim()} onClick={async () => { await saveHost(); setShowAddHost(false); }} className="btn-primary">
-                {editingHost ? 'Update' : 'Add'} Host
+              <button disabled={!hostname.trim() || savingHost} onClick={async () => { if (await saveHost()) setShowAddHost(false); }} className="btn-primary">
+                {savingHost ? 'Saving...' : `${editingHost ? 'Update' : 'Add'} Host`}
               </button>
               <button onClick={() => { resetHostForm(); setShowAddHost(false); }} className="btn-secondary">Cancel</button>
             </div>

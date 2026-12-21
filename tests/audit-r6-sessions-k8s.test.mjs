@@ -258,7 +258,7 @@ test('G-11: workload ids are validated; map-tag answers 404 for unknown workload
     assert.equal(res.statusCode, 200);
     const ev = calls.find((c) => /INSERT INTO audit_events/.test(c.sql));
     assert.equal(ev.params[1], 'K8S_WORKLOAD_TAG_MAP');
-    assert.equal(JSON.parse(ev.params[4]).tagName, 'web');
+    assert.equal(ev.params[5].tagName, 'web'); // auditRequest: [actor, action, type, id, ip, metadata]
   } finally {
     calls.restore();
   }

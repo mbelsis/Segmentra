@@ -5,14 +5,16 @@ import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { auditRequest } from '../services/audit.js';
 import {
-  ADMIN_ONLY_DATASETS, CSV_DATASETS, DEFAULT_PARAMS, FRAMEWORK_IDS, INTEGRITY_SCOPE, buildReport, csvDataset, redactReportContent, renderHtml,
-  verifyReportIntegrity, type FrameworkId,
+  ADMIN_ONLY_DATASETS, CSV_DATASETS, DEFAULT_PARAMS, FRAMEWORK_IDS, INTEGRITY_SCOPE, REPORT_HTML_CSP, buildReport, csvDataset, redactReportContent, renderHtml,
+  summaryFromContent, verifyReportIntegrity, type FrameworkId,
 } from '../services/compliance-report.js';
+import { LiveDriftInProgressError, liveDriftInProgress } from '../services/compliance-drift.js';
+import { decodeAuditCursor, encodeAuditCursor } from './audit.js';
 
 /**
  * Compliance evidence reports (docs/compliance-reports.md).
  *   POST /compliance/reports                       generate and store a snapshot
- *   GET  /compliance/reports                       list
+ *   GET  /compliance/reports?limit=&before=        list, newest first (before = nextCursor of the previous page)
  *   GET  /compliance/reports/:id?format=json|html|csv&dataset=...
  * Reports are immutable: there is no update or delete (and migration 049 rejects UPDATE/DELETE in the database).
  * Every read re-checks the stored content: HMAC-SHA256 keyed with the installation key for new reports, the plain
@@ -54,10 +56,19 @@ complianceReportsRouter.post('/', requireRole('operator', 'approver', 'admin'), 
   if (!(from < to)) return res.status(400).json({ error: 'invalid_period', message: '"from" must be before "to"' });
   if ((to.getTime() - from.getTime()) / 86_400_000 > MAX_PERIOD_DAYS) return res.status(400).json({ error: 'invalid_period', message: `the period is limited to ${MAX_PERIOD_DAYS} days` });
 
-  const report = await buildReport({
-    frameworks: b.frameworks as FrameworkId[], from, to, staleDays: b.staleDays, reviewDays: b.reviewDays,
-    credentialMaxAgeDays: b.credentialMaxAgeDays, inactiveUserDays: b.inactiveUserDays, liveDrift: b.liveDrift,
-  }, { username: req.auth!.username });
+  // One live drift check at a time: each one reads every managed host over SSH.
+  const liveDriftBusy = () => res.status(409).json({ error: 'live_drift_in_progress', message: 'A live drift check for another report is still running. Try again when it has finished, or generate the report without the live drift check.' });
+  if (b.liveDrift && liveDriftInProgress()) return liveDriftBusy();
+  let report: Awaited<ReturnType<typeof buildReport>>;
+  try {
+    report = await buildReport({
+      frameworks: b.frameworks as FrameworkId[], from, to, staleDays: b.staleDays, reviewDays: b.reviewDays,
+      credentialMaxAgeDays: b.credentialMaxAgeDays, inactiveUserDays: b.inactiveUserDays, liveDrift: b.liveDrift,
+    }, { username: req.auth!.username });
+  } catch (e) {
+    if (e instanceof LiveDriftInProgressError) return liveDriftBusy();
+    throw e;
+  }
 
   const title = b.title ?? `Compliance evidence ${from.toISOString().slice(0, 10)} to ${to.toISOString().slice(0, 10)}`;
   const { rows } = await pool.query(
@@ -74,15 +85,45 @@ complianceReportsRouter.post('/', requireRole('operator', 'approver', 'admin'), 
   res.status(201).json({ id: rows[0].id, title, createdAt: rows[0].created_at, sha256: report.sha256, summary: report.summary });
 });
 
-complianceReportsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (_req, res) => {
+export const REPORT_LIST_DEFAULT_LIMIT = 200;
+export const REPORT_LIST_MAX_LIMIT = 500;
+
+/** ?limit= of the report list: 1..REPORT_LIST_MAX_LIMIT, default REPORT_LIST_DEFAULT_LIMIT. */
+export function clampReportListLimit(raw: unknown): number {
+  const n = parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(n)) return REPORT_LIST_DEFAULT_LIMIT;
+  return Math.min(REPORT_LIST_MAX_LIMIT, Math.max(1, n));
+}
+
+// The list shows table columns (title, period, summary, generator) without checking them: the integrity values cover
+// the stored content only, and that is verified when a report is opened (INTEGRITY_SCOPE says so).
+complianceReportsRouter.get('/', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
+  const limit = clampReportListLimit(req.query.limit);
+  const params: any[] = [];
+  let where = '';
+  const before = String(req.query.before ?? '');
+  if (before) {
+    // Same (timestamp, id) cursor as GET /api/audit.
+    const cursor = decodeAuditCursor(before);
+    if (!cursor) return res.status(400).json({ error: 'invalid_cursor', message: 'before must be a nextCursor returned by this endpoint.' });
+    params.push(cursor.ts, cursor.id);
+    where = `WHERE (r.created_at, r.id) < ($1::timestamptz, $2::uuid)`;
+  }
+  params.push(limit + 1);
   const { rows } = await pool.query(
     `SELECT r.id, r.title, r.frameworks, r.period_from, r.period_to, r.summary, r.content_sha256,
             (r.content_hmac IS NULL) AS legacy_integrity,
             (r.content_hmac IS NULL AND NOT EXISTS (SELECT 1 FROM compliance_reports_legacy l WHERE l.report_id = r.id)) AS hmac_missing,
-            r.generated_by_username, r.created_at
-       FROM compliance_reports r ORDER BY r.created_at DESC LIMIT 200`
+            r.generated_by_username, r.created_at,
+            to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts
+       FROM compliance_reports r ${where} ORDER BY r.created_at DESC, r.id DESC LIMIT $${params.length}`,
+    params
   );
-  res.json({ reports: rows });
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last ? encodeAuditCursor(String(last._cursor_ts), String(last.id)) : null;
+  res.json({ reports: page.map(({ _cursor_ts, ...r }) => r), nextCursor, limit });
 });
 
 complianceReportsRouter.get('/:id', requireRole('viewer', 'operator', 'approver', 'admin'), async (req, res) => {
@@ -104,8 +145,9 @@ complianceReportsRouter.get('/:id', requireRole('viewer', 'operator', 'approver'
 
   if (format === 'html') {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    // A stand-alone page: no scripts, no external resources.
-    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+    // A stand-alone page: no scripts, no external resources, no forms. The page repeats the policy in a <meta>
+    // element because the UI opens it as a blob: URL, where this header does not apply.
+    res.setHeader('Content-Security-Policy', REPORT_HTML_CSP);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     return res.send(renderHtml(r, content, integrity));
   }
@@ -127,9 +169,12 @@ complianceReportsRouter.get('/:id', requireRole('viewer', 'operator', 'approver'
     return res.send(csv);
   }
   if (format !== 'json') return res.status(400).json({ error: 'invalid_format', formats: ['json', 'html', 'csv'] });
+  // Summary, period and generator are taken from the checked content, not from the table columns the integrity
+  // values do not cover (the columns are the fallback for a snapshot without them).
   res.json({
-    id: r.id, title: r.title, frameworks: r.frameworks, createdAt: r.created_at, generatedBy: r.generated_by_username,
-    period: { from: r.period_from, to: r.period_to }, summary: r.summary,
+    id: r.id, title: r.title, frameworks: r.frameworks, createdAt: r.created_at, generatedBy: stored?.generatedBy ?? r.generated_by_username,
+    period: stored?.period?.from && stored?.period?.to ? { from: stored.period.from, to: stored.period.to } : { from: r.period_from, to: r.period_to },
+    summary: summaryFromContent(stored) ?? r.summary,
     integrity: { ...integrity, scope: INTEGRITY_SCOPE }, datasets, content, ...(isAdmin ? {} : { redacted: ['access', 'credentials'] }),
   });
 });

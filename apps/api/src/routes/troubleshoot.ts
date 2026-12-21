@@ -1,5 +1,5 @@
 import { layeredRuleRows } from '../services/policy-layers.js';
-import { addonRowsForHost, addonVersionsOfHost, loadAddonContext, normalizeAddonIds } from '../services/policy-addons.js';
+import { addonMembership, addonRowsForHost, addonVersionsOfHost, loadAddonContext, normalizeAddonIds } from '../services/policy-addons.js';
 import { acquireHostLock, activeFirewallSession, describeActiveSession } from '../services/host-lock.js';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -47,10 +47,14 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
   //  2. the hosts / tags / VLANs the IP belongs to (TAG and VLAN only count ENABLED hosts, like the
   //     deployment compiler and services/source-resolver.ts; HOST is the host's mgmt_ip),
   //  3. the CIDR/HOST/TAG/VLAN-sourced rules of relevant versions: not ARCHIVED, or still active on a host.
+  // A host's ruleset is its deployment's own version plus that deployment's base version (policy layering) and the
+  // recorded add-on versions whose scope contains the host, so a rule counts as deployed through any of the three.
+  // `policy_outdated`: the out-of-date check found that this deployment no longer matches today's inventory.
   const currentRes = await pool.query(
-    `SELECT * FROM (
+    `SELECT cur.*, (st.host_id IS NOT NULL) AS policy_outdated FROM (
        SELECT DISTINCT ON (dh.host_id)
               d.id, d.status, d.created_at, d.started_at, d.finished_at, d.policy_version_id,
+              d.base_policy_version_id, d.addon_policy_version_ids,
               dh.host_id, h.hostname, h.mgmt_ip, dh.status AS host_status, dh.expiry_status
          FROM deployment_hosts dh
          JOIN deployments d ON d.id = dh.deployment_id
@@ -58,15 +62,11 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
         WHERE dh.status = 'SUCCEEDED' AND h.enabled = true
         ORDER BY dh.host_id, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC
      ) cur
+     LEFT JOIN host_policy_staleness st ON st.host_id = cur.host_id AND st.deployment_id = cur.id AND st.status <> 'current'
      WHERE cur.expiry_status IS DISTINCT FROM 'REMOVED'
      ORDER BY cur.hostname`
   );
-  const currentByVersion = new Map<string, any[]>();
-  for (const d of currentRes.rows) {
-    const key = String(d.policy_version_id);
-    if (!currentByVersion.has(key)) currentByVersion.set(key, []);
-    currentByVersion.get(key)!.push(d);
-  }
+  const currentByVersion = await hostsByEnforcedVersion(currentRes.rows);
 
   const ipOnly = ip.split('/')[0];
   const ipHostsRes = isValidIp(ipOnly)
@@ -140,7 +140,7 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
   // For each matching rule: the hosts where its version is the one currently active (a deploy replaces the
   // host's whole Segmentra ruleset).
   const results = matchingRules.map((rule: any) => {
-    const deploymentsRes = { rows: currentByVersion.get(String(rule.version_id)) ?? [] };
+    const deploymentsRes = { rows: currentByVersion.get(String(rule.version_id).toLowerCase()) ?? [] };
 
     return {
       rule: {
@@ -170,14 +170,23 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
         deploymentId: d.id,
         deploymentStatus: d.status,
         hostDeploymentStatus: d.host_status,
-        deployedAt: d.created_at
+        deployedAt: d.created_at,
+        // How the rule reached the host: its deployment's own version, the base policy or an add-on policy.
+        layer: d.layer,
+        policyOutdated: d.policy_outdated === true
       }))
     };
   });
 
+  const outdatedHostnames = [...new Set(results.flatMap((r) => r.deployedHosts.filter((h: any) => h.policyOutdated).map((h: any) => String(h.hostname))))];
+  const notes = byIpNotes(outdatedHostnames);
+
   res.json({
     ip,
     results,
+    notes,
+    // True when a listed host's deployed rules are known to differ from what today's inventory compiles to.
+    uncertain: outdatedHostnames.length > 0,
     ...(scanTruncated || resultsTruncated
       ? {
           truncated: true,
@@ -188,6 +197,51 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
       : {})
   });
 });
+
+/**
+ * Hosts per policy version that is part of their current ruleset. `current`: one row per host, its current deployment
+ * (policy_version_id, base_policy_version_id, addon_policy_version_ids, host_id). Each returned row is the deployment
+ * row plus `layer` ('own' | 'base' | 'addon'). Add-on membership is read for all hosts in one query and limited, per
+ * host, to the add-on versions its own deployment recorded (as GET /hosts/:hostId/policies does).
+ */
+export async function hostsByEnforcedVersion(current: any[], db: { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> } = pool): Promise<Map<string, any[]>> {
+  const byVersion = new Map<string, any[]>();
+  const add = (versionId: string, row: any, layer: 'own' | 'base' | 'addon') => {
+    const key = versionId.toLowerCase();
+    const list = byVersion.get(key) ?? [];
+    if (!byVersion.has(key)) byVersion.set(key, list);
+    if (!list.some((x) => String(x.host_id) === String(row.host_id))) list.push({ ...row, layer });
+  };
+  const recorded = new Map<string, { row: any; addonIds: Set<string> }>();
+  for (const d of current) {
+    add(String(d.policy_version_id), d, 'own');
+    if (d.base_policy_version_id) add(String(d.base_policy_version_id), d, 'base');
+    const addonIds = normalizeAddonIds(d.addon_policy_version_ids);
+    if (addonIds.length) recorded.set(String(d.host_id).toLowerCase(), { row: d, addonIds: new Set(addonIds) });
+  }
+  if (recorded.size > 0) {
+    const allAddonIds = [...new Set([...recorded.values()].flatMap((r) => [...r.addonIds]))];
+    const members = await addonMembership(db, allAddonIds, [...recorded.values()].map((r) => String(r.row.host_id)));
+    for (const m of members) {
+      const rec = recorded.get(m.hostId.toLowerCase());
+      if (rec && rec.addonIds.has(m.versionId.toLowerCase())) add(m.versionId, rec.row, 'addon');
+    }
+  }
+  return byVersion;
+}
+
+/** Notes of GET /policies/by-ip (exported for tests). */
+export function byIpNotes(outdatedHostnames: string[]): string[] {
+  const notes = ['Tag, VLAN and host sources are matched against today\'s inventory. A host keeps the addresses it was deployed with until it is redeployed.'];
+  if (outdatedHostnames.length > 0) {
+    const shown = outdatedHostnames.slice(0, 10).join(', ');
+    notes.push(
+      `The deployed rules of ${outdatedHostnames.length === 1 ? shown : `${outdatedHostnames.length} listed hosts (${shown}${outdatedHostnames.length > 10 ? ', ...' : ''})`} are out of date: ` +
+        'the inventory changed after the deployment, so what the host enforces may differ from this answer until it is redeployed.'
+    );
+  }
+  return notes;
+}
 
 /** GET /policies/by-ip: rules read from the database, and matches returned, at most. */
 export const BY_IP_MAX_SCANNED_RULES = 50_000;
@@ -278,7 +332,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
     const ids = normalizeAddonIds(dep.addon_policy_version_ids);
     if (ids.length === 0) continue;
     const ctx = await loadAddonContext(pool, String(dep.policy_version_id), [hostId], ids);
-    addonByDeployment.set(String(dep.id), { rows: addonRowsForHost(ctx, hostId), versions: addonVersionsOfHost(ctx, hostId) });
+    addonByDeployment.set(String(dep.id), { rows: addonRowsForHost(ctx, hostId, rulesByVersion.get(String(dep.policy_version_id)) ?? []), versions: addonVersionsOfHost(ctx, hostId) });
   }
 
   const results = deploymentRows.map((dep: any) => {
@@ -445,8 +499,63 @@ async function effectivePolicyForHost(hostId: string) {
   // Including the base layer this deployment put on the host (policy layering).
   const layered = await layeredRuleRows(pool, String(rows[0].policy_version_id), rows[0].base_policy_version_id ?? null);
   const addonIds = normalizeAddonIds(rows[0].addon_policy_version_ids);
-  if (addonIds.length) layered.push(...addonRowsForHost(await loadAddonContext(pool, String(rows[0].policy_version_id), [hostId], addonIds), hostId));
+  if (addonIds.length) layered.push(...addonRowsForHost(await loadAddonContext(pool, String(rows[0].policy_version_id), [hostId], addonIds), hostId, layered));
   return { policy: rows[0], rules: layered as SimRule[] };
+}
+
+/** What is known about how far a host's real ruleset may differ from the deployment the simulator evaluates. */
+export interface DeployedStateCaveat {
+  /** host_policy_staleness row of the evaluated deployment when it is not 'current'. */
+  stale: { status: string; outdated_since: string | Date | null } | null;
+  /** Start of a later attempt that failed after its rules may have reached the host (may_be_applied). */
+  maybeAppliedAt: string | Date | null;
+}
+
+async function deployedStateCaveat(hostId: string): Promise<DeployedStateCaveat> {
+  const { rows } = await pool.query(
+    `WITH last AS (
+       SELECT d.id, dh.expiry_status, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) AS at
+         FROM deployments d
+         JOIN deployment_hosts dh ON dh.deployment_id = d.id
+        WHERE dh.host_id = $1 AND dh.status = 'SUCCEEDED'
+        ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC
+        LIMIT 1
+     )
+     SELECT (SELECT json_build_object('status', s.status, 'outdated_since', s.outdated_since)
+               FROM host_policy_staleness s
+               JOIN last ON last.id = s.deployment_id
+              WHERE s.host_id = $1 AND s.status <> 'current' AND last.expiry_status IS DISTINCT FROM 'REMOVED') AS stale,
+            (SELECT max(COALESCE(dh.applied_at, dh.started_at, d.created_at))
+               FROM deployment_hosts dh
+               JOIN deployments d ON d.id = dh.deployment_id
+              WHERE dh.host_id = $1 AND dh.may_be_applied = true AND dh.status <> 'SUCCEEDED'
+                AND COALESCE(dh.applied_at, dh.started_at, d.created_at) > COALESCE((SELECT at FROM last), '-infinity'::timestamptz)) AS maybe_applied_at`,
+    [hostId]
+  );
+  const stale = rows[0]?.stale ?? null;
+  return { stale: typeof stale === 'string' ? JSON.parse(stale) : stale, maybeAppliedAt: rows[0]?.maybe_applied_at ?? null };
+}
+
+const isoOf = (d: string | Date | null | undefined): string | null => {
+  if (!d) return null;
+  const t = new Date(d);
+  return Number.isNaN(t.getTime()) ? null : t.toISOString();
+};
+
+/** Simulator notes for a host whose real ruleset may differ from the deployment that was evaluated (exported for tests). */
+export function deployedStateNotes(hostname: string, c: DeployedStateCaveat): string[] {
+  const notes: string[] = [];
+  if (c.stale?.status === 'outdated') {
+    const since = isoOf(c.stale.outdated_since);
+    notes.push(`${hostname}'s deployed rules are out of date${since ? ` since ${since}` : ''}: the inventory changed after the deployment. The answer shows what a redeployment would enforce; the host still has the addresses it was deployed with`);
+  } else if (c.stale) {
+    notes.push(`${hostname}'s deployed version no longer compiles with today's inventory, so the answer may differ from what the host enforces`);
+  }
+  if (c.maybeAppliedAt) {
+    const at = isoOf(c.maybeAppliedAt);
+    notes.push(`A later deployment to ${hostname} failed${at ? ` (${at})` : ''} after its rules may already have been applied: the host may enforce that deployment's rules, not the ones evaluated here`);
+  }
+  return notes;
 }
 
 /** Management SSH sources of the baseline (services/management-vlan.ts; throws when the setting is dangling). */
@@ -476,9 +585,12 @@ export function swarmBaselineMatch(
 }
 
 // Simulate communication between two IPs.
-// Mirrors the compiled firewall: rules are evaluated in order_index order and the FIRST match
+// Follows the compiled firewall: rules are evaluated in order_index order and the FIRST match
 // wins. Inbound on the destination: management SSH baseline first, default DROP. Outbound on
 // the source: default ACCEPT. A host without a deployed policy does not filter traffic.
+// Tag / VLAN / host sources and add-on membership are resolved against TODAY's inventory, while a host keeps the
+// address sets it was deployed with: when the out-of-date check or a failed later deployment says the two may
+// differ, the response carries a note and `uncertain: true` (deployedStateNotes). The decision itself is unchanged.
 troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admin'), async (req, res) => {
   const sourceIp = String(req.body.sourceIp ?? '').trim();
   const sourcePort = req.body.sourcePort ? parseInt(String(req.body.sourcePort), 10) : null;
@@ -501,11 +613,20 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   }
 
   // Compared as addresses (another spelling of an IPv6 address finds the same host), like /policies/by-ip.
-  const findHost = async (ip: string) =>
-    (await pool.query(
-      `SELECT id, hostname, mgmt_ip, ssh_port, ssh_listen_port FROM hosts WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) ORDER BY enabled DESC, hostname LIMIT 1`,
+  // Several hosts can share a management address (different SSH ports behind a NAT gateway): the first is evaluated
+  // and the response says which one and names the others.
+  const sharedAddressNotes: string[] = [];
+  const findHost = async (ip: string) => {
+    const { rows } = await pool.query(
+      `SELECT id, hostname, mgmt_ip, ssh_port, ssh_listen_port FROM hosts WHERE mgmt_ip IS NOT NULL AND host(mgmt_ip) = host($1::inet) ORDER BY enabled DESC, hostname LIMIT 6`,
       [ip]
-    )).rows[0] ?? null;
+    );
+    if (rows.length > 1) {
+      const others = rows.slice(1, 5).map((h: any) => `${h.hostname} (SSH port ${h.ssh_port ?? 22})`).join(', ');
+      sharedAddressNotes.push(`Several hosts use the address ${ip}: ${rows[0].hostname} was evaluated, not ${others}${rows.length > 5 ? ' and others' : ''}`);
+    }
+    return rows[0] ?? null;
+  };
   const sourceHost = await findHost(sourceIp);
   const destHost = await findHost(destIp);
   // A host with an active learning / policy-test session runs log-only rules that accept everything (G-15).
@@ -513,7 +634,14 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   const destSession = destHost ? await activeFirewallSession(destHost.id) : null;
 
   const resolve = createSourceResolver();
-  const notes: string[] = [];
+  const notes: string[] = [...sharedAddressNotes];
+  // Set when the deployed ruleset of an evaluated host may differ from what was evaluated.
+  let uncertain = false;
+  const noteDeployedState = async (host: { id: string; hostname: string }) => {
+    const stateNotes = deployedStateNotes(host.hostname, await deployedStateCaveat(String(host.id)));
+    if (stateNotes.length > 0) uncertain = true;
+    notes.push(...stateNotes);
+  };
 
   // `onHostId`: the host whose ruleset the rule is in (a "same project only" source is resolved for it).
   const ruleMatches = async (rule: SimRule, remoteIp: string, onHostId: string): Promise<boolean> => {
@@ -576,6 +704,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   if (sourceHost && sourceSession) {
     notes.push(`${sourceHost.hostname} is in a log-only ${sourceSession.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${sourceSession.status}): it accepts all traffic until the session ends; its deployed policy is not evaluated`);
   } else if (sourceHost) {
+    await noteDeployedState(sourceHost);
     const eff = await effectivePolicyForHost(sourceHost.id);
     if (eff) {
       sourceSide = { managed: true, decision: 'ALLOW', decidedBy: 'default_policy', defaultAction: 'ACCEPT', matchedRule: null, policyVersion: eff.policy };
@@ -603,9 +732,15 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   if (destHost && destSession) {
     notes.push(`${destHost.hostname} is in a log-only ${destSession.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${destSession.status}): it accepts all traffic until the session ends; its deployed policy is not evaluated`);
   } else if (destHost) {
+    await noteDeployedState(destHost);
     const eff = await effectivePolicyForHost(destHost.id);
     if (eff) {
       destSide = { managed: true, decision: 'DENY', decidedBy: 'default_policy', defaultAction: 'DROP', matchedRule: null, policyVersion: eff.policy };
+      // Ports published by containers are filtered in FORWARD (DNAT), which is not simulated.
+      const docker = await getDockerCompileInput(destHost.id);
+      if (docker.swarm || docker.dockerPublishedPorts) {
+        notes.push(`${destHost.hostname} runs Docker: the answer is for services of the host itself. Traffic to a port published by a container is forwarded (DNAT) and is not evaluated here`);
+      }
       const sshPort = Number(destHost.ssh_listen_port) || Number(destHost.ssh_port) || 22;
       let mgmt: string[];
       try {
@@ -652,6 +787,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
   for (const gw of await gatewaysProtecting(destIp)) {
     const gwSession = await activeFirewallSession(gw.id);
     if (gwSession) notes.push(`Gateway ${gw.hostname} is in a log-only ${gwSession.kind === 'learning' ? 'firewall learning session' : 'policy test'} (${gwSession.status}): it forwards all traffic until the session ends`);
+    if (!gwSession) await noteDeployedState(gw);
     const eff = gwSession ? null : await effectivePolicyForHost(gw.id);
     const gwHost = { id: gw.id, hostname: gw.hostname, mgmt_ip: gw.mgmt_ip };
     let r: GatewayResult = {
@@ -683,6 +819,20 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
       notes.push(`${destIp} is IoT device "${gw.asset_name}" assigned to gateway ${gw.hostname}, but no policy is deployed on that gateway: forwarded traffic is not filtered`);
     }
     gatewayResults.push(r);
+  }
+  // FORWARD rules to other destinations (a subnet, a host) are compiled on their gateways too, but nothing says which
+  // gateway this traffic passes, so they are not evaluated.
+  if (gatewayResults.length === 0) {
+    const fwd = await pool.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM policy_rules pr
+          WHERE pr.direction = 'FORWARD'
+            AND EXISTS (SELECT 1 FROM deployments d WHERE d.policy_version_id = pr.policy_version_id OR d.base_policy_version_id = pr.policy_version_id)
+       ) AS any_forward`
+    );
+    if (fwd.rows[0]?.any_forward === true) {
+      notes.push(`FORWARD rules on gateways are evaluated only for registered IoT devices: ${destIp} is not one, so a gateway between these addresses may still filter this traffic`);
+    }
   }
   const gatewayDeny = gatewayResults.find((g) => g.decision === 'DENY') ?? null;
 
@@ -727,6 +877,8 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
     blockingRules,
     allowingRules,
     allRules,
+    // The deployed rules of an evaluated host may differ from what was evaluated (see the notes).
+    uncertain,
     notes: Array.from(new Set(notes))
   });
 });

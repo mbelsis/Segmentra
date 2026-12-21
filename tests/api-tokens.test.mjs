@@ -106,6 +106,28 @@ test('administration, SSH credentials, password and token management are closed 
   } finally { calls.restore(); }
 });
 
+test('an absolute-form request line does not get past the closed paths', async () => {
+  const calls = stubPool(() => ({ rows: [userRow({ roles: ['admin'] })] }));
+  try {
+    // Node keeps the scheme and host in req.url for `GET http://x/api/admin/users HTTP/1.1`; Express still routes by path.
+    for (const [originalUrl, baseUrl, path] of [
+      ['http://x/api/admin/users', '/api', '/admin/users'],
+      ['HTTPS://evil.example:8080/api/ssh-credentials?x=1', '/api', '/ssh-credentials'],
+      ['http://x/api/auth/tokens', '', '/api/auth/tokens']
+    ]) {
+      const r = await new Promise((resolve) => {
+        const req = { method: 'GET', originalUrl, baseUrl, path, header: (n) => (n.toLowerCase() === 'authorization' ? `Bearer ${tokens.generateApiToken().token}` : undefined) };
+        const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { resolve({ status: this.statusCode, body: b }); return this; } };
+        auth.requireAuth(req, res, () => resolve({ status: 200, next: true }));
+      });
+      assert.equal(r.status, 403, originalUrl);
+      assert.equal(r.body.error, 'session_required', originalUrl);
+    }
+    assert.equal(calls.length, 0, 'refused before any lookup');
+    assert.deepEqual(auth.requestPaths({ originalUrl: 'http://x/api/hosts?a=1', baseUrl: '/api', path: '/hosts' }), ['/api/hosts?a=1', '/api/hosts']);
+  } finally { calls.restore(); }
+});
+
 test('requireSession refuses a request authenticated with an API token', async () => {
   const withToken = await run(auth.requireSession, { authState: { username: 'ci', roles: ['admin'], userId: 'u1', apiTokenId: 't1' } });
   assert.equal(withToken.status, 403);

@@ -46,13 +46,17 @@
  *
  * Delivery is at-least-once to the collector set as a whole but not per collector: with several
  * enabled SIEM integrations, an event that reached at least one of them is not retried for the
- * others.
+ * others. Collectors are sent to in parallel, and one that failed is skipped for a minute while another
+ * still takes the events (forwardAuditToSiem), so a collector that silently drops TCP connections does
+ * not slow the others down to one event per connect timeout.
  */
 import pg from 'pg';
 
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
-import { SIEM_FORWARDING_SINCE_KEY, forwardAuditToSiem, getEnabledSiemConfigs, markSiemForwardingStarted } from './siem-forwarder.js';
+import {
+  SIEM_FORWARDING_SINCE_KEY, forwardAuditToSiem, getEnabledSiemConfigs, markSiemForwardingStarted, resetSiemCollectorCooldownForTests,
+} from './siem-forwarder.js';
 
 const CHANNEL = 'segmentra_audit';
 /** How far back the catch-up sweep looks for events that were never forwarded (SEGMENTRA_SIEM_CATCHUP_MINUTES, default 24 h). */
@@ -105,6 +109,7 @@ export function resetSiemListenerStateForTests(): void {
   sweeping = false;
   stopping = false;
   forwardingMarked = false;
+  resetSiemCollectorCooldownForTests();
 }
 
 /** Claim one audit event and forward it. Returns true when this process sent it. */

@@ -62,6 +62,66 @@ const CONDITIONAL_UNIQUE_INDEXES = [
                   GROUP BY c.name, r.channel_id, r.event_type, md5(coalesce(r.filter::text, ''))
                  HAVING count(*) > 1 ORDER BY 1`,
     create: "CREATE UNIQUE INDEX notification_rules_channel_event_filter_key ON notification_rules (channel_id, event_type, md5(coalesce(filter::text, '')));"
+  },
+  {
+    index: 'uq_policy_sets_name_ci',
+    migration: '046',
+    what: 'policy set names that differ only in case',
+    duplicates: `SELECT lower(name) AS key, string_agg(name, ', ' ORDER BY name) AS rows
+                   FROM policy_sets GROUP BY lower(name) HAVING count(*) > 1 ORDER BY 1`,
+    create: 'CREATE UNIQUE INDEX uq_policy_sets_name_ci ON policy_sets (lower(name));'
+  },
+  {
+    index: 'uq_ssh_credentials_name_ci',
+    migration: '047',
+    what: 'SSH credential names that differ only in case',
+    duplicates: `SELECT lower(name) AS key, string_agg(name, ', ' ORDER BY name) AS rows
+                   FROM ssh_credentials GROUP BY lower(name) HAVING count(*) > 1 ORDER BY 1`,
+    create: 'CREATE UNIQUE INDEX uq_ssh_credentials_name_ci ON ssh_credentials (lower(name));'
+  },
+  {
+    index: 'uq_hosts_hostname_ci',
+    migration: '047',
+    what: 'hostnames that differ only in case',
+    duplicates: `SELECT lower(hostname) AS key, string_agg(hostname, ', ' ORDER BY hostname) AS rows
+                   FROM hosts GROUP BY lower(hostname) HAVING count(*) > 1 ORDER BY 1`,
+    create: 'CREATE UNIQUE INDEX uq_hosts_hostname_ci ON hosts (lower(hostname));'
+  },
+  {
+    index: 'uq_tags_name_ci',
+    migration: '047',
+    what: 'tag names that differ only in case',
+    duplicates: `SELECT lower(name) AS key, string_agg(name, ', ' ORDER BY name) AS rows
+                   FROM tags GROUP BY lower(name) HAVING count(*) > 1 ORDER BY 1`,
+    create: 'CREATE UNIQUE INDEX uq_tags_name_ci ON tags (lower(name));'
+  },
+  {
+    index: 'uq_host_interfaces_host_name',
+    migration: '047',
+    what: 'hosts with the same interface name more than once',
+    duplicates: `SELECT h.hostname || '/' || i.name AS key, count(*)::text || ' interfaces' AS rows
+                   FROM host_interfaces i JOIN hosts h ON h.id = i.host_id
+                  GROUP BY h.hostname, i.host_id, i.name HAVING count(*) > 1 ORDER BY 1`,
+    create: 'CREATE UNIQUE INDEX uq_host_interfaces_host_name ON host_interfaces (host_id, name);'
+  },
+  {
+    index: 'uq_host_interfaces_one_primary',
+    migration: '047',
+    what: 'hosts with more than one primary interface',
+    duplicates: `SELECT h.hostname AS key, string_agg(i.name, ', ' ORDER BY i.name) AS rows
+                   FROM host_interfaces i JOIN hosts h ON h.id = i.host_id
+                  WHERE i.is_primary GROUP BY h.hostname, i.host_id HAVING count(*) > 1 ORDER BY 1`,
+    create: 'CREATE UNIQUE INDEX uq_host_interfaces_one_primary ON host_interfaces (host_id) WHERE is_primary;'
+  },
+  {
+    // 053; replaces 052's address-only uq_hosts_mgmt_ip, which is not checked here.
+    index: 'uq_hosts_mgmt_ip_port',
+    migration: '053',
+    what: 'several hosts with the same management address and SSH port',
+    duplicates: `SELECT host(mgmt_ip) || ':' || ssh_port AS key, string_agg(hostname, ', ' ORDER BY hostname) AS rows
+                   FROM hosts WHERE mgmt_ip IS NOT NULL
+                  GROUP BY host(mgmt_ip), ssh_port HAVING count(*) > 1 ORDER BY 1`,
+    create: 'CREATE UNIQUE INDEX uq_hosts_mgmt_ip_port ON hosts ((host(mgmt_ip)), ssh_port) WHERE mgmt_ip IS NOT NULL;'
   }
 ];
 

@@ -589,6 +589,8 @@ export function validateCriteria(criteria: TagRuleCriteria): string[] {
   const regexCount = (criteria?.conditions ?? []).filter((c) => c?.operator === 'matches').length;
   if (regexCount > MAX_REGEX_CONDITIONS_PER_RULE) {
     problems.push(`at most ${MAX_REGEX_CONDITIONS_PER_RULE} "matches" (regex) conditions per rule (this one has ${regexCount})`);
+    // Stop here: every pattern below is a synchronous trial run, and a request may carry far more than the limit.
+    return problems;
   }
   (criteria?.conditions ?? []).forEach((c, idx) => {
     if (c.operator === 'matches') {

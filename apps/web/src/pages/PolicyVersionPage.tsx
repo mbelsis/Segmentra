@@ -1,10 +1,38 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 
 import { api, errorMessage, isApiError } from '../lib/api';
 import { useAuth, hasRole } from '../lib/auth-context';
 import { editableVersionId } from '../lib/edit-policy';
+import { LayerNotice } from '../components/ReviewRules';
 import { servicesForRule, type CatalogProtocol } from '../lib/iot-services';
+import type { SelectorNames } from '../lib/selector-names';
+
+const splitList = (text: string) => text.split(',').map((s) => s.trim()).filter(Boolean);
+
+/**
+ * A comma-separated list as a text field. The text the user types is kept as typed (so "eth0, " can be followed by
+ * the next name) and tidied when the field is left; `onChange` always gets the trimmed, non-empty items.
+ */
+function CommaListInput({ value, onChange, placeholder, disabled }: { value: string[]; onChange: (items: string[]) => void; placeholder?: string; disabled?: boolean }) {
+  const [text, setText] = useState(() => value.join(', '));
+  const [seen, setSeen] = useState(value);
+  // A list set from outside (loaded, another rule opened): show it, unless it is what the text already says.
+  if (seen !== value) {
+    setSeen(value);
+    if (splitList(text).join(',') !== value.join(',')) setText(value.join(', '));
+  }
+  return (
+    <input
+      type="text"
+      value={text}
+      onChange={(e) => { setText(e.target.value); onChange(splitList(e.target.value)); }}
+      onBlur={() => setText(splitList(text).join(', '))}
+      placeholder={placeholder}
+      disabled={disabled}
+    />
+  );
+}
 
 export function PolicyVersionPage() {
   const { versionId } = useParams();
@@ -18,6 +46,12 @@ export function PolicyVersionPage() {
   const [tags, setTags] = useState<any[]>([]);
   const [vlans, setVlans] = useState<any[]>([]);
   const [iotAssets, setIotAssets] = useState<any[]>([]);
+  const selectorNames = useMemo<SelectorNames>(() => ({
+    tags: new Map(tags.map((t: any) => [t.id, t.name])),
+    vlans: new Map(vlans.map((v: any) => [v.id, `${v.vlan_tag} ${v.name}`])),
+    hosts: new Map(hosts.map((h: any) => [h.id, h.hostname])),
+    assets: new Map(iotAssets.map((a: any) => [a.id, a.name]))
+  }), [tags, vlans, hosts, iotAssets]);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [managementVlan, setManagementVlan] = useState<any>(null);
   // undefined = not loaded / not visible to this user (setting is admin-only)
@@ -355,6 +389,9 @@ export function PolicyVersionPage() {
         </div>
       )}
 
+      {/* What the approval of this version also covers: the base policy set its rules are layered on */}
+      <LayerNotice version={{ ...version, policy_set_is_addon: false }} names={selectorNames} />
+
       {error && <div className="error-banner">{error}</div>}
 
       {/* Policy-level interface scope */}
@@ -377,25 +414,13 @@ export function PolicyVersionPage() {
         {policyInterfaceScopeType === 'INTERFACE_ROLE' && (
           <div className="form-group">
             <label>Roles (comma-separated)</label>
-            <input
-              type="text"
-              value={policyInterfaceScopeRoles.join(', ')}
-              onChange={(e) => setPolicyInterfaceScopeRoles(e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
-              placeholder="data, backup"
-              disabled={!canEdit}
-            />
+            <CommaListInput value={policyInterfaceScopeRoles} onChange={setPolicyInterfaceScopeRoles} placeholder="data, backup" disabled={!canEdit} />
           </div>
         )}
         {policyInterfaceScopeType === 'INTERFACE_NAME' && (
           <div className="form-group">
             <label>Interface Names (comma-separated)</label>
-            <input
-              type="text"
-              value={policyInterfaceScopeNames.join(', ')}
-              onChange={(e) => setPolicyInterfaceScopeNames(e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
-              placeholder="eth0, eth1"
-              disabled={!canEdit}
-            />
+            <CommaListInput value={policyInterfaceScopeNames} onChange={setPolicyInterfaceScopeNames} placeholder="eth0, eth1" disabled={!canEdit} />
           </div>
         )}
         {canEdit && (
@@ -698,23 +723,13 @@ export function PolicyVersionPage() {
                 {formInterfaceScopeType === 'INTERFACE_ROLE' && (
                   <div className="form-group">
                     <label>Roles (comma-separated)</label>
-                    <input
-                      type="text"
-                      value={formInterfaceScopeRoles.join(', ')}
-                      onChange={(e) => setFormInterfaceScopeRoles(e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
-                      placeholder="data, backup"
-                    />
+                    <CommaListInput value={formInterfaceScopeRoles} onChange={setFormInterfaceScopeRoles} placeholder="data, backup" />
                   </div>
                 )}
                 {formInterfaceScopeType === 'INTERFACE_NAME' && (
                   <div className="form-group">
                     <label>Interface Names (comma-separated)</label>
-                    <input
-                      type="text"
-                      value={formInterfaceScopeNames.join(', ')}
-                      onChange={(e) => setFormInterfaceScopeNames(e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
-                      placeholder="eth0, eth1"
-                    />
+                    <CommaListInput value={formInterfaceScopeNames} onChange={setFormInterfaceScopeNames} placeholder="eth0, eth1" />
                   </div>
                 )}
               </div>

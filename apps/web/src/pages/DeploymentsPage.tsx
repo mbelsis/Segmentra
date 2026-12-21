@@ -72,6 +72,10 @@ export function DeploymentsPage() {
   // the lockout safety-check result returned with the 201 for CANARY / PROGRESSIVE.
   const [createNotice, setCreateNotice] = useState<{ approvalReason: string | null; requiresApproval: boolean; safetyCheck: any | null } | null>(null);
   const [deployableVersions, setDeployableVersions] = useState<Array<{ id: string; label: string }>>([]);
+  const [deployableSets, setDeployableSets] = useState<Array<{ id: string; name: string }>>([]);
+  const [formPolicySetId, setFormPolicySetId] = useState('');
+  const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
 
   useEffect(() => {
     async function loadData() {
@@ -91,7 +95,8 @@ export function DeploymentsPage() {
     loadData();
   }, []);
 
-  // Only APPROVED or DEPLOYED versions can be deployed; offer them in a picker.
+  // Only APPROVED or DEPLOYED versions can be deployed. The policy sets come from one request (the list already
+  // counts their deployable versions); the versions are read for the chosen set only, not for every set.
   useEffect(() => {
     if (!showCreate) return;
     let cancelled = false;
@@ -99,20 +104,46 @@ export function DeploymentsPage() {
       try {
         const { policySets } = await api.policySets();
         // Add-on policies are never deployed by themselves (their rules ride along with the servers' own policies).
-        const lists = await Promise.all(policySets.filter((ps: any) => !ps.is_addon).map(async (ps: any) => {
-          const { versions } = await api.versions(ps.id);
-          return versions
-            .filter((v: any) => v.status === 'APPROVED' || v.status === 'DEPLOYED')
-            .sort((a: any, b: any) => b.version_number - a.version_number)
-            .map((v: any) => ({ id: v.id, label: `${ps.name} v${v.version_number} (${v.status})` }));
-        }));
-        if (!cancelled) setDeployableVersions(lists.flat());
+        const sets = policySets
+          .filter((ps) => !ps.is_addon && (ps.approved_count === undefined || Number(ps.approved_count) > 0))
+          .map((ps) => ({ id: String(ps.id), name: String(ps.name) }))
+          .sort((x: { name: string }, y: { name: string }) => x.name.localeCompare(y.name));
+        if (!cancelled) setDeployableSets(sets);
       } catch (e: any) {
         if (!cancelled) setError(String(e.message || e));
       }
     })();
     return () => { cancelled = true; };
   }, [showCreate]);
+
+  useEffect(() => {
+    setDeployableVersions([]);
+    setFormPolicyVersionId('');
+    if (!showCreate || !formPolicySetId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const { versions } = await api.versions(formPolicySetId);
+        if (cancelled) return;
+        const list = versions
+          .filter((v: any) => v.status === 'APPROVED' || v.status === 'DEPLOYED')
+          .sort((a: any, b: any) => b.version_number - a.version_number)
+          .map((v: any) => ({ id: v.id, label: `v${v.version_number} (${v.status})` }));
+        setDeployableVersions(list);
+        // The newest deployable version is what people want nearly every time.
+        if (list.length > 0) setFormPolicyVersionId(list[0].id);
+      } catch (e: any) {
+        if (!cancelled) setError(String(e.message || e));
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [showCreate, formPolicySetId]);
+
+  // A failed safety check belongs to the version, mode and targets it was run for: changing any of them clears it,
+  // so its banner and the disabled button do not outlive the choice that caused them.
+  useEffect(() => {
+    setSafetyCheck(null);
+  }, [formPolicyVersionId, formMode, formTargetType, formTagIds, formVlanIds, formHostIds]);
 
   // Debounce free-text search so we don't fire a request per keystroke.
   useEffect(() => {
@@ -169,6 +200,7 @@ export function DeploymentsPage() {
   }, [pollMs, loadDeployments]);
 
   function resetForm() {
+    setFormPolicySetId('');
     setFormPolicyVersionId('');
     setFormMode('CANARY');
     setFormTargetType('TAG');
@@ -186,11 +218,15 @@ export function DeploymentsPage() {
   }
 
   async function createDeployment() {
+    // A second click while the first request is in flight must not create a second deployment.
+    if (creatingRef.current) return;
     if (!formPolicyVersionId.trim()) {
       setError('Policy version ID is required');
       return;
     }
 
+    creatingRef.current = true;
+    setCreating(true);
     try {
       const targetQuery: any = {
         tags: [],
@@ -270,6 +306,9 @@ export function DeploymentsPage() {
       } else {
         setError(errorMsg);
       }
+    } finally {
+      creatingRef.current = false;
+      setCreating(false);
     }
   }
 
@@ -415,9 +454,19 @@ export function DeploymentsPage() {
           </div>
           <div className="form-grid">
             <div className="form-group">
+              <label>Policy Set *</label>
+              <select value={formPolicySetId} onChange={(e) => setFormPolicySetId(e.target.value)}>
+                <option value="">Select a policy set</option>
+                {deployableSets.map((ps) => <option key={ps.id} value={ps.id}>{ps.name}</option>)}
+              </select>
+              <small style={{ color: '#666', fontSize: '0.85em' }}>
+                Policy sets with an approved or deployed version.
+              </small>
+            </div>
+            <div className="form-group">
               <label>Policy Version *</label>
-              <select value={formPolicyVersionId} onChange={(e) => setFormPolicyVersionId(e.target.value)}>
-                <option value="">Select an approved or deployed version</option>
+              <select value={formPolicyVersionId} onChange={(e) => setFormPolicyVersionId(e.target.value)} disabled={!formPolicySetId}>
+                <option value="">{formPolicySetId ? 'Select an approved or deployed version' : 'Select a policy set first'}</option>
                 {deployableVersions.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
               </select>
               <small style={{ color: '#666', fontSize: '0.85em' }}>
@@ -740,9 +789,9 @@ export function DeploymentsPage() {
             <button 
               onClick={createDeployment} 
               className="btn-primary"
-              disabled={formMode === 'FULL' && safetyCheck && !safetyCheck.sshAccessPreserved && safetyCheck.errors.length > 0}
+              disabled={creating || (formMode === 'FULL' && safetyCheck && !safetyCheck.sshAccessPreserved && safetyCheck.errors.length > 0)}
             >
-              Create Deployment
+              {creating ? 'Creating...' : 'Create Deployment'}
             </button>
             <button onClick={resetForm} className="btn-secondary">Cancel</button>
           </div>

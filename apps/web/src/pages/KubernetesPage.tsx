@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { api, isApiError } from '../lib/api';
+import { useBusy } from '../lib/use-busy';
 import { useAuth, hasRole } from '../lib/auth-context';
 import { K8sCredentialFields } from '../components/K8sCredentialFields';
 import { K8S_AUTH_TYPES } from '../lib/k8s-auth-types';
@@ -26,6 +27,8 @@ export function KubernetesPage() {
   const [selectedManifest, setSelectedManifest] = useState<any>(null);
   const emptyForm = { name: '', description: '', apiServerUrl: '', authType: 'kubeconfig', cni: 'unknown', defaultNamespace: 'default', credentials: '', caCert: '', tlsSkipVerify: false };
   const [form, setForm] = useState(emptyForm);
+  const [creating, runCreate] = useBusy();
+  const [addingWorkload, runAddWorkload] = useBusy();
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [showCreds, setShowCreds] = useState(false);
@@ -121,7 +124,7 @@ export function KubernetesPage() {
 
   // A kubeconfig carries the API server URL; tokens need it typed in.
   const createNeedsUrl = !(form.authType === 'kubeconfig' && form.credentials.trim());
-  const createCluster = async () => {
+  const createCluster = () => runCreate(async () => {
     if (!form.name.trim() || (createNeedsUrl && !form.apiServerUrl.trim())) return;
     try {
       await api.k8s.createCluster({
@@ -133,7 +136,7 @@ export function KubernetesPage() {
       setForm(emptyForm);
       load();
     } catch (e: any) { setError(e.message); }
-  };
+  });
 
   const refreshCluster = async (id: string) => {
     const res = await api.k8s.cluster(id);
@@ -207,7 +210,8 @@ export function KubernetesPage() {
           : `Applied ${np.policy_name}${r.replaced ? ' (updated the existing policy)' : ' (created)'}${r.reconciled ? `. ${r.message ?? 'Confirmed by reading the policy back from the cluster.'}` : ''}`
       });
     } catch (e: any) {
-      if (/not created by Segmentra/i.test(e.message) && !opts.overwrite && !opts.dryRun
+      // Overwriting an unmanaged policy is admin-only in the API: only an admin is offered it.
+      if (isAdmin && /not created by Segmentra/i.test(e.message) && !opts.overwrite && !opts.dryRun
           && confirm(`${e.message}\n\nOverwrite it with the Segmentra policy?`)) {
         setBusyPolicy(null);
         return applyPolicy(np, { ...opts, overwrite: true });
@@ -251,14 +255,14 @@ export function KubernetesPage() {
     return out;
   };
 
-  const addWorkload = async () => {
+  const addWorkload = () => runAddWorkload(async () => {
     if (!selectedCluster || !wlForm.namespace.trim() || !wlForm.name.trim()) return;
     try {
       await api.k8s.createWorkload(selectedCluster.id, { namespace: wlForm.namespace.trim(), kind: wlForm.kind, name: wlForm.name.trim(), labels: parseLabels(wlForm.labels) });
       setShowAddWorkload(false); setWlForm(f => ({ ...f, name: '', labels: '' }));
       await refreshWorkloads();
     } catch (e: any) { setError(e.message); }
-  };
+  });
   const mapTag = async (w: any, tagId: string) => {
     if (!tagId) return;
     try { await api.k8s.mapWorkloadTag(w.id, tagId); await refreshWorkloads(); } catch (e: any) { setError(e.message); }
@@ -372,7 +376,7 @@ export function KubernetesPage() {
             Skip TLS certificate verification (insecure; prefer providing the CA certificate)
           </label>
           <div className="form-actions" style={{ marginTop: 12 }}>
-            <button onClick={createCluster} className="btn-primary" disabled={!form.name.trim() || (createNeedsUrl && !form.apiServerUrl.trim())}>Register Cluster</button>
+            <button onClick={createCluster} className="btn-primary" disabled={creating || !form.name.trim() || (createNeedsUrl && !form.apiServerUrl.trim())}>{creating ? 'Registering...' : 'Register Cluster'}</button>
             <button onClick={() => setShowCreate(false)} className="btn-secondary">Cancel</button>
           </div>
         </div>
@@ -476,7 +480,7 @@ export function KubernetesPage() {
                       <div style={{ fontSize: '11.5px', color: '#97846c', marginTop: 2 }}>For a Deployment use the pod template labels. At least one label is needed: an empty selector would match every pod in the namespace.</div>
                     </div>
                     <div className="form-actions">
-                      <button onClick={addWorkload} className="btn-primary" disabled={!wlForm.namespace.trim() || !wlForm.name.trim() || Object.keys(parseLabels(wlForm.labels)).length === 0}>Save workload</button>
+                      <button onClick={addWorkload} className="btn-primary" disabled={addingWorkload || !wlForm.namespace.trim() || !wlForm.name.trim() || Object.keys(parseLabels(wlForm.labels)).length === 0}>Save workload</button>
                       <button onClick={() => setShowAddWorkload(false)} className="btn-secondary">Cancel</button>
                     </div>
                   </div>
