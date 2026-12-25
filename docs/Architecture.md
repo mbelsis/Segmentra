@@ -133,7 +133,7 @@ infra/
       apply-firewall.yml
 packages/
   db/                          # node-pg-migrate migrations + scripts
-    migrations/                # 001_init.sql ... 050_session_restore_backoff_rules_hash.sql (plain SQL)
+    migrations/                # 001_init.sql ... 070_host_policy_snapshots.sql (plain SQL)
     scripts/
       migrate.js
       seed-roles.js            # Roles + initial admin user
@@ -920,7 +920,7 @@ CHECK constraints: `auth_method` `KEY` needs `private_key_secret_id`, `PASSWORD`
 - `status` — e.g. `PENDING|DEPLOYING|RUNNING|COLLECTING|COMPLETED|FAILED`
 - `duration_minutes`, `started_at`, `scheduled_end_at`, `completed_at`
 - `backup_path`, `log_file_path`, `raw_log_data` (jsonb) — aggregated flows plus a bounded sample of entries and raw lines (see [Firewall Learning](#firewall-learning-traffic-discovery))
-- `restore_retry_at` (timestamptz, nullable) — backoff of failed restores; `rules_hash` (text) — hash of the version's rules at test start (migration 050)
+- `restore_retry_at` (timestamptz, nullable) — backoff of failed restores; `rules_hash` (text) — hash of the ordered effective rules and interface scope at test start (migration 050). New tests include baseline and add-on policy layers. Older sessions hashed only the main version, so comparing them with layered policies can trigger a warning
 - `analysis_results` (jsonb) — matchedFlows, unmatchedFlows, unexpectedBlocks, unexpectedAllows, summary
 
 ### Kubernetes
@@ -1258,7 +1258,8 @@ A policy set marked `policy_sets.is_addon` (migration 069; `isAddon` on policy s
 - **Compile input:** every compile site calls `withAddons(db, ctx, hostId, rows, sharedSets)`. It returns the (layered) rules plus the host's add-on rules (`layer: 'addon'`, order indexes from `ADDON_ORDER_BASE` = 1,000,000, add-on sets in name order, the add-on version's interface scope written onto rules that used "the policy's scope") and the address sets in a fixed order: shared sets, the add-on rules' sets, then the host's "same project" sets. For a host no add-on applies to, rows and sets are exactly what they were, so its hash does not change.
 - **Which versions:** `deployments.addon_policy_version_ids` (sorted uuid array) is fixed at create: the newest approved version of every add-on set with a target host in its scope (`addonVersionIdsForDeployment`). The run start checks them again (`addonVersionProblem`: still approved, unchanged, still an add-on). Which of them apply to a host is its scope membership when the ruleset is compiled. Preview, safety check, policy tests and the out-of-date check use the current versions (`'current'`); Active Rules and a preview with `?deploymentId=` use what the deployment recorded.
 - **Approvals:** the switch is part of `versionContentHash` only when set. A host that joined an add-on's scope after the add-on version's approval, or whose add-on scope changed after it, is returned by `hostsOutsideScope` with reason `addon_joined_after_approval` / `addon_scope_changed_after_approval` and goes through the existing deployment approval, including coverage (`approved_out_of_scope_host_ids`) and withdrawal at start.
-- **Staleness:** a newer approved add-on version, or a host entering or leaving an add-on's scope, changes the recompiled hash, so the host is listed as out of date. Nothing deploys by itself (the project template auto-update, where enabled, treats it like any other `outdated` host).
+- **Staleness:** a newer approved add-on version, or a host entering or leaving an add-on's scope, changes the recompiled hash, so the host is listed as out of date. Project template automatic updates compare the ordered per-host add-on IDs and baseline before scheduling. A changed or unverifiable layer requires manual deployment.
+- **Migration 070.** SSH and Ansible write `deployment_hosts.applied_addon_version_ids` alongside success. An empty array records no add-ons. NULL means no snapshot. Historical views preserve the recorded order across scope and name changes. They still resolve address sets from current inventory. Older deployments with add-ons show an estimate. `deployments.automatic_update` marks template jobs for rechecking under the host lock. Open jobs from before the migration are identified from creation audit events. Review pending jobs manually if those events have been purged.
 - **Order numbers:** add-on rows are numbered from `ADDON_ORDER_BASE`, or from one after the highest order index of the rows they are added to when that is higher (`addonRowsForHost(ctx, hostId, ownRows)`), so they always sort after the policy's own rules. **Renaming** an add-on set that has an approved version is admin-only (`403 addon_rename_requires_admin`): the name decides the order between add-ons and is not in the approval hash.
 - **Expiry:** a REVERT copies the previous deployment's add-on versions, and "same version" also compares them.
 - **Limits:** no base and not a base (`assertAddonAllowed`, `assertBaseAllowed`), not a project-template set or baseline, not a set that was already deployed by itself (`409 addon_policy_has_deployments`). Nothing is added to an add-on version itself (preview or test of it). Not add-on-aware: policy-as-code, backup, Kubernetes generation, IoT coverage, excessive-rules audit, recommendation de-duplication.

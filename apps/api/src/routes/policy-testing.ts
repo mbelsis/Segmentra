@@ -255,16 +255,13 @@ policyTestingRouter.post('/start', requireRole('operator', 'approver', 'admin'),
     );
 
     // Step 2: Compile the SPECIFIC policy version in log-only mode
-    const { rows: rules } = await pool.query(
-      `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
-      [b.policyVersionId]
-    );
-    // What was tested: Analyze compares this with the version's rules at analysis time (G-13).
-    await pool.query(`UPDATE policy_test_sessions SET rules_hash = $2 WHERE id = $1`, [session.id, testedRulesHash(versions[0], rules)]);
     // What a deployment would put on the host: the version's rules on top of its base set's newest approved version.
     const layeredRules = await layeredRuleRows(pool, b.policyVersionId, await currentBaseVersionIdOrNull(pool, b.policyVersionId));
     // ...plus the add-on policies this host is in scope of (services/policy-addons.ts).
     layeredRules.push(...addonRowsForHost(await loadAddonContext(pool, b.policyVersionId, [String(host.id)], 'current'), String(host.id), layeredRules));
+
+    // Fingerprint the same ordered layers that the test compiles and analysis evaluates.
+    await pool.query(`UPDATE policy_test_sessions SET rules_hash = $2 WHERE id = $1`, [session.id, testedRulesHash(versions[0], layeredRules)]);
 
     // Resolve TAG/VLAN/HOST sources to IP sets (same pattern as render.ts)
     const sets: Record<string, string[]> = {};
@@ -639,7 +636,7 @@ policyTestingRouter.post('/sessions/:id/analyze', requireRole('operator', 'appro
     );
     const noSource = result.summary.totalFlows === 0 && stored.rows[0]?.log_source === 'none';
     const changedNote = result.rulesChangedSinceTest
-      ? ' Note: the rules of this policy version changed after the test started; the analysis uses the current rules, not the ones that were tested.'
+      ? ' Note: the effective policy rules changed after the test started. Analysis uses the current rules, including the baseline and add-ons.'
       : '';
     res.json({
       analysis: result,

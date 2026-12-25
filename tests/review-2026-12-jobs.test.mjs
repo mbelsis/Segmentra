@@ -174,7 +174,7 @@ test('03-1 overview: add-on versions are compared per host, over the add-ons who
     membership: [['a1', 'h1'], ['a2', 'h1'], ['a1', 'h2'], ['a2', 'h2'], ['b1', 'h3']],
     current: [
       cur('h1', { addon_policy_version_ids: ['a1'] }),        // a newer add-on version
-      cur('h2', { addon_policy_version_ids: ['a2', 'b1'] }),  // current; b1 was recorded for another host of the deployment
+      cur('h2', { addon_policy_version_ids: ['a2', 'b1'], applied_addon_version_ids: ['a2'] }),  // current; b1 was recorded for another host of the deployment
       cur('h3', { addon_policy_version_ids: [] })             // an add-on applies now that was not part of its deployment
     ]
   });

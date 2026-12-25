@@ -1,11 +1,11 @@
 import { layeredRuleRows } from '../services/policy-layers.js';
-import { addonMembership, addonRowsForHost, addonVersionsOfHost, loadAddonContext, normalizeAddonIds } from '../services/policy-addons.js';
+import { addonMembership, addonRowsForHost, addonVersionsOfHost, deploymentAddons, loadAddonContext, normalizeAddonIds } from '../services/policy-addons.js';
 import { acquireHostLock, activeFirewallSession, describeActiveSession } from '../services/host-lock.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
-import { compileHostPolicy, type SwarmProfile } from '@segmentra/compiler';
+import { compileHostPolicy, managementSshPort } from '@segmentra/compiler';
 import { startAuditSession, deployLogOnlyPolicy } from '@segmentra/executor';
 import { buildAuditHost, notifySessionStarted, resolveSessionBackend, restoreAuditSessionById } from '../services/audit-scheduler.js';
 import { cidrContains, hostIpOnly, isValidIp, portSpecIncludes } from '../services/ip-utils.js';
@@ -13,7 +13,8 @@ import { pagedSessionLog, sessionLogPage, sessionLogPageSql, sessionLogSummarySq
 import { getManagementVlanCidrs, isManagementVlanError } from '../services/management-vlan.js';
 import { createSourceResolver } from '../services/source-resolver.js';
 import { createDestinationResolver, gatewaysProtecting, getProtectedDestinations } from '../services/forward-rules.js';
-import { getDockerCompileInput } from '../services/swarm.js';
+export { swarmBaselineMatch } from '../services/swarm.js';
+import { getDockerCompileInput, swarmBaselineMatch } from '../services/swarm.js';
 import { getSshCredentialForHost, type MaterializedSshCredential } from '../services/ssh-credentials.js';
 import { managementSshSources } from '../services/safety-check.js';
 import { SESSION_TRAFFIC_RESTRICTED_MESSAGE, canSeeSessionTraffic, redactSessionLog, redactSessionRow, withoutHostPaths } from '../lib/session-data-access.js';
@@ -54,7 +55,7 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
     `SELECT cur.*, (st.host_id IS NOT NULL) AS policy_outdated FROM (
        SELECT DISTINCT ON (dh.host_id)
               d.id, d.status, d.created_at, d.started_at, d.finished_at, d.policy_version_id,
-              d.base_policy_version_id, d.addon_policy_version_ids,
+              d.base_policy_version_id, d.addon_policy_version_ids, dh.applied_addon_version_ids,
               dh.host_id, h.hostname, h.mgmt_ip, dh.status AS host_status, dh.expiry_status
          FROM deployment_hosts dh
          JOIN deployments d ON d.id = dh.deployment_id
@@ -201,7 +202,7 @@ troubleshootRouter.get('/policies/by-ip', async (req, res) => {
 /**
  * Hosts per policy version that is part of their current ruleset. `current`: one row per host, its current deployment
  * (policy_version_id, base_policy_version_id, addon_policy_version_ids, host_id). Each returned row is the deployment
- * row plus `layer` ('own' | 'base' | 'addon'). Add-on membership is read for all hosts in one query and limited, per
+ * row plus `layer` ('own' | 'base' | 'addon'). Legacy add-on membership is read in one query and limited, per
  * host, to the add-on versions its own deployment recorded (as GET /hosts/:hostId/policies does).
  */
 export async function hostsByEnforcedVersion(current: any[], db: { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> } = pool): Promise<Map<string, any[]>> {
@@ -216,6 +217,10 @@ export async function hostsByEnforcedVersion(current: any[], db: { query: (text:
   for (const d of current) {
     add(String(d.policy_version_id), d, 'own');
     if (d.base_policy_version_id) add(String(d.base_policy_version_id), d, 'base');
+    if (d.applied_addon_version_ids != null) {
+      for (const id of d.applied_addon_version_ids) add(id, d, 'addon');
+      continue;
+    }
     const addonIds = normalizeAddonIds(d.addon_policy_version_ids);
     if (addonIds.length) recorded.set(String(d.host_id).toLowerCase(), { row: d, addonIds: new Set(addonIds) });
   }
@@ -287,7 +292,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
   const DEPLOYMENTS_SQL = `SELECT DISTINCT d.*, pv.version_number, pv.status as version_status,
             ps.id as policy_set_id, ps.name as policy_set_name,
             dh.status as host_deployment_status, dh.started_at, dh.finished_at, dh.message,
-            dh.expiry_status, COALESCE(dh.applied_at, dh.finished_at) AS host_finished_at
+            dh.applied_addon_version_ids, dh.expiry_status, COALESCE(dh.applied_at, dh.finished_at) AS host_finished_at
      FROM deployments d
      JOIN deployment_hosts dh ON dh.deployment_id = d.id
      JOIN policy_versions pv ON pv.id = d.policy_version_id
@@ -326,11 +331,10 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
     else rulesByVersion.set(key, [r]);
   }
 
-  // Add-on policies each deployment recorded, limited to those this host is in scope of now.
+  // Only legacy rows need today's scope to reconstruct membership.
   const addonByDeployment = new Map<string, { rows: any[]; versions: Array<{ versionId: string; versionNumber: number; policySetName: string }> }>();
   for (const dep of deploymentRows as any[]) {
-    const ids = normalizeAddonIds(dep.addon_policy_version_ids);
-    if (ids.length === 0) continue;
+    const ids = deploymentAddons(dep);
     const ctx = await loadAddonContext(pool, String(dep.policy_version_id), [hostId], ids);
     addonByDeployment.set(String(dep.id), { rows: addonRowsForHost(ctx, hostId, rulesByVersion.get(String(dep.policy_version_id)) ?? []), versions: addonVersionsOfHost(ctx, hostId) });
   }
@@ -363,6 +367,7 @@ troubleshootRouter.get('/hosts/:hostId/policies', async (req, res) => {
         policySetName: dep.policy_set_name
       },
       basePolicyVersion: base ? { id: baseId, versionNumber: base.versionNumber, policySetName: base.name } : null,
+      addonMembershipUncertain: dep.applied_addon_version_ids == null && !!dep.addon_policy_version_ids?.length,
       addonPolicies: (addonByDeployment.get(String(dep.id))?.versions ?? []).map((v) => ({ id: v.versionId, versionNumber: v.versionNumber, policySetName: v.policySetName })),
       hostDeploymentStatus: dep.host_deployment_status,
       hostDeploymentMessage: dep.message,
@@ -483,7 +488,7 @@ type SimRule = {
  *  anything, so the host is treated as having no deployed policy. */
 async function effectivePolicyForHost(hostId: string) {
   const { rows } = await pool.query(
-    `SELECT d.policy_version_id, d.base_policy_version_id, d.addon_policy_version_ids, d.id AS deployment_id, d.status AS deployment_status, dh.expiry_status,
+    `SELECT d.policy_version_id, d.base_policy_version_id, d.addon_policy_version_ids, d.id AS deployment_id, d.status AS deployment_status, dh.expiry_status, dh.applied_addon_version_ids,
             pv.version_number, pv.status AS version_status, ps.name AS policy_set_name
        FROM deployments d
        JOIN deployment_hosts dh ON dh.deployment_id = d.id
@@ -498,8 +503,8 @@ async function effectivePolicyForHost(hostId: string) {
   if (!rows[0]) return null;
   // Including the base layer this deployment put on the host (policy layering).
   const layered = await layeredRuleRows(pool, String(rows[0].policy_version_id), rows[0].base_policy_version_id ?? null);
-  const addonIds = normalizeAddonIds(rows[0].addon_policy_version_ids);
-  if (addonIds.length) layered.push(...addonRowsForHost(await loadAddonContext(pool, String(rows[0].policy_version_id), [hostId], addonIds), hostId, layered));
+  const addonIds = deploymentAddons(rows[0]);
+  layered.push(...addonRowsForHost(await loadAddonContext(pool, String(rows[0].policy_version_id), [hostId], addonIds), hostId, layered));
   return { policy: rows[0], rules: layered as SimRule[] };
 }
 
@@ -514,7 +519,7 @@ export interface DeployedStateCaveat {
 async function deployedStateCaveat(hostId: string): Promise<DeployedStateCaveat> {
   const { rows } = await pool.query(
     `WITH last AS (
-       SELECT d.id, dh.expiry_status, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) AS at
+       SELECT d.id, dh.applied_addon_version_ids, dh.expiry_status, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) AS at
          FROM deployments d
          JOIN deployment_hosts dh ON dh.deployment_id = d.id
         WHERE dh.host_id = $1 AND dh.status = 'SUCCEEDED'
@@ -561,34 +566,11 @@ export function deployedStateNotes(hostname: string, c: DeployedStateCaveat): st
 /** Management SSH sources of the baseline (services/management-vlan.ts; throws when the setting is dangling). */
 const managementCidrs = () => getManagementVlanCidrs();
 
-/**
- * The compiler's Docker Swarm baseline (packages/compiler swarmAllows / swarmOutAllows) for one packet: 'in' = from
- * `peerIp` to this node, 'out' = from this node to `peerIp`. Returns the baseline label when it accepts the packet
- * (the peer is another node of the swarm and the port is a cluster port), else null. ESP cannot be simulated.
- */
-export function swarmBaselineMatch(
-  swarm: SwarmProfile | null | undefined,
-  way: 'in' | 'out',
-  peerIp: string,
-  protocol: string,
-  port: number | null
-): string | null {
-  if (!swarm || port === null) return null;
-  if (!swarm.peerCidrs.some((p) => cidrContains(p, peerIp))) return null;
-  const allows: Array<[string, string, number]> = way === 'in'
-    ? [
-        ...(swarm.role === 'manager' ? [['swarm_manager', 'tcp', 2377] as [string, string, number]] : []),
-        ['swarm_gossip_tcp', 'tcp', 7946], ['swarm_gossip_udp', 'udp', 7946], ['swarm_vxlan', 'udp', 4789]
-      ]
-    : [['swarm_out_manager', 'tcp', 2377], ['swarm_out_gossip_tcp', 'tcp', 7946], ['swarm_out_gossip_udp', 'udp', 7946], ['swarm_out_vxlan', 'udp', 4789]];
-  return allows.find(([, proto, p]) => proto === protocol && p === port)?.[0] ?? null;
-}
-
 // Simulate communication between two IPs.
 // Follows the compiled firewall: rules are evaluated in order_index order and the FIRST match
 // wins. Inbound on the destination: management SSH baseline first, default DROP. Outbound on
 // the source: default ACCEPT. A host without a deployed policy does not filter traffic.
-// Tag / VLAN / host sources and add-on membership are resolved against TODAY's inventory, while a host keeps the
+// Tag / VLAN / host sources and legacy add-on membership are resolved against TODAY's inventory, while a host keeps the
 // address sets it was deployed with: when the out-of-date check or a failed later deployment says the two may
 // differ, the response carries a note and `uncertain: true` (deployedStateNotes). The decision itself is unchanged.
 troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admin'), async (req, res) => {
@@ -741,7 +723,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
       if (docker.swarm || docker.dockerPublishedPorts) {
         notes.push(`${destHost.hostname} runs Docker: the answer is for services of the host itself. Traffic to a port published by a container is forwarded (DNAT) and is not evaluated here`);
       }
-      const sshPort = Number(destHost.ssh_listen_port) || Number(destHost.ssh_port) || 22;
+      const sshPort = managementSshPort({ sshPort: destHost.ssh_port, sshListenPort: destHost.ssh_listen_port });
       let mgmt: string[];
       try {
         mgmt = await managementCidrs();
@@ -758,7 +740,7 @@ troubleshootRouter.post('/simulate-communication', requireRole('operator', 'admi
         notes.push(`Management SSH baseline (tcp/${sshPort}) accepts this traffic before any policy rule`);
       } else {
         // Swarm nodes always accept the cluster ports from their peers, ahead of policy rules (compiler swarm_* baseline).
-        const swarmIn = swarmBaselineMatch((await getDockerCompileInput(destHost.id)).swarm, 'in', sourceIp, protocol, destPort);
+        const swarmIn = swarmBaselineMatch(docker.swarm, 'in', sourceIp, protocol, destPort);
         if (swarmIn) {
           destSide = { ...destSide, decision: 'ALLOW', decidedBy: 'baseline' };
           notes.push(`Docker Swarm baseline (${swarmIn}) on ${destHost.hostname} accepts this traffic from a peer node before any policy rule`);

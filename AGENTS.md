@@ -9,7 +9,7 @@ Segmentra is a Node.js workspace monorepo. Application code lives in `apps/`: `a
 - `npm run dev -w apps/web`: run the frontend locally with Vite.
 - `npm run build`: build all workspaces in dependency order (shared, compiler, executor, api, web).
 - `npm run lint`: run workspace lint scripts; today this is most useful in `apps/web`.
-- `npm run db:migrate`: apply PostgreSQL migrations from `packages/db/migrations` (plain `.sql` files only; add new ones as `NNN_description.sql`; the newest is `069`).
+- `npm run db:migrate`: apply PostgreSQL migrations from `packages/db/migrations` (plain `.sql` files only; add new ones as `NNN_description.sql`; the newest is `070`).
 - `npm run db:seed`: seed baseline roles, system tags and the initial `admin` user from `packages/db/scripts/seed-roles.js` (password from `SEGMENTRA_ADMIN_PASSWORD`; dev fallback `admin123`).
 - `npm run test:audit-r6` (also `test:audit-r4`, `test:audit-r5`, `test:security`, `test:review-fixes`): build, then run the `node:test` regression suites in `tests/*.test.mjs` (no running API needed).
 - `npm run test:integration:ssh-docker`: Docker-based end-to-end test of the SSH deployment path (see `tests/README.md`).

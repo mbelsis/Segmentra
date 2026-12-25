@@ -237,7 +237,7 @@ test('wiring: create refuses and records, the run checks, every compile site add
     assert.match(src(f), /addonRowsForHost\(/, `${f} includes the add-on rules`);
   }
   // Previews of a past deployment use what it recorded; everything else what a deployment created now would use.
-  assert.match(src('routes/policies/render.ts'), /addonIds: normalizeAddonIds\(d\.rows\[0\]\.addon_policy_version_ids\)/);
+  assert.match(src('routes/policies/render.ts'), /addonIds: deploymentAddons\(d\.rows\[0\]\)/);
   assert.match(src('services/policy-staleness.ts'), /loadAddonContext\(pool, versionKey, hostsOfVersion\.get\(versionKey\) \?\? \[\], 'current'\)/);
   const migration = fs.readFileSync(new URL('../packages/db/migrations/069_addon_policies.sql', import.meta.url), 'utf8');
   assert.match(migration, /policy_sets ADD COLUMN IF NOT EXISTS is_addon boolean NOT NULL DEFAULT false/);

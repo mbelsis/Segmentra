@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 
+export const MAX_CHANGE_SUMMARY = 2000;
+
 type Queryable = { query: (text: string, params?: any[]) => Promise<any> };
 
 /**

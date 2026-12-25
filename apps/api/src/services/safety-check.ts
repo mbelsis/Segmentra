@@ -1,7 +1,7 @@
 import { currentBaseVersionIdOrNull, layeredRuleRows } from './policy-layers.js';
 import net from 'node:net';
 
-import { compileHostPolicy, firewallBackend, rulesetSizeWarning, type InterfaceScope, type PolicyRule } from '@segmentra/compiler';
+import { compileHostPolicy, managementSshPort, firewallBackend, rulesetSizeWarning, type InterfaceScope, type PolicyRule } from '@segmentra/compiler';
 import { pool } from '../db/pool.js';
 import {
   cidrContains,
@@ -196,7 +196,7 @@ export async function checkDeploymentSafety(params: {
     if (!hostRes.rows[0]) continue;
     const host = hostRes.rows[0];
     // The port sshd listens on (hosts behind a port forward: ssh_listen_port), which is what the baseline rule opens.
-    const sshPort = Number(host.ssh_listen_port) || Number(host.ssh_port) || 22;
+    const sshPort = managementSshPort({ sshPort: host.ssh_port, sshListenPort: host.ssh_listen_port });
 
     // This host's "same project only" sets, and the rules as they evaluate on this host.
     const hostLayer = await withAddons(pool, addonCtx, String(host.id), rulesRes.rows as any[], sets);

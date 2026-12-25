@@ -10,7 +10,9 @@ import { useAuth, hasRole } from '../lib/auth-context';
  * the live ruleset read from the host next to the ruleset Segmentra expects to be there.
  */
 
+const uncertainAddons = 'This deployment has no per-host add-on record. Add-ons are estimated using current inventory and may differ from the rules applied.';
 type HostPolicy = {
+  addonMembershipUncertain?: boolean;
   deployment: { id: string; status: string; mode: string; createdAt: string; startedAt: string | null; finishedAt: string | null };
   policyVersion: { id: string; versionNumber: number; status: string; policySetName: string };
   basePolicyVersion?: { id: string; versionNumber: number; policySetName: string } | null;
@@ -315,7 +317,7 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
                       <div><span className="active-rules-label">Deployment</span><code>{shortId(current.deployment.id)}</code> ({current.deployment.mode}, host status <span style={{ color: statusColor(current.hostDeploymentStatus) }}>{current.hostDeploymentStatus}</span>)</div>
                     </div>
                     <p className="active-rules-muted">
-                      These are the access-control rules Segmentra last applied successfully to this host. Allowed traffic returns to the
+                      {current.addonMembershipUncertain ? <strong>{uncertainAddons}</strong> : 'These are the access-control rules Segmentra last applied successfully to this host.'} Allowed traffic returns to the
                       system's own chains; everything else in Segmentra's chains is handled by the policy's deny rules and the host baseline.
                     </p>
                     {renderRulesTable(current.rules)}
@@ -477,7 +479,7 @@ export function HostActiveRulesPanel({ hostId, hostname, canOperate, onClose }: 
                           </tr>
                           {expandedHistory.has(p.deployment.id) && (
                             <tr>
-                              <td colSpan={5}>{renderRulesTable(p.rules)}</td>
+                              <td colSpan={5}>{p.addonMembershipUncertain && <strong>{uncertainAddons}</strong>}{renderRulesTable(p.rules)}</td>
                             </tr>
                           )}
                         </Fragment>

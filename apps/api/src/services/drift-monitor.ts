@@ -85,6 +85,7 @@ const SYSTEM_ENTITY_ID = '00000000-0000-0000-0000-000000000000';
  * only takes conclusive statuses, so the error of a host that never had one lives here; after a restart the next run
  * fills it again (until then such a host is listed without an error text).
  */
+let skippedSessions = new Set<string>();
 let unreadableWithoutRow = new Map<string, string>();
 /** When the last run of this process finished. */
 let lastRunFinishedAt: Date | null = null;
@@ -133,17 +134,25 @@ async function doRun(opts: DriftRunOptions): Promise<DriftRunSummary> {
   const detected: Array<{ hostId: string; hostname: string; reason: string | null; message: string | null }> = [];
   const becameUnreadable: Array<{ hostId: string; hostname: string; error: string }> = [];
   const previousWithoutRow = unreadableWithoutRow;
+  const sessions = new Set<string>();
   const nowWithoutRow = new Map<string, string>();
 
   // The check of `host` did not conclude. `expected`: a log-only session is running, which is not a failure to report.
   const recordUnreadable = async (host: any, note: string, expected: boolean) => {
+    if (expected) {
+      const id = String(host.id);
+      sessions.add(id);
+      const before = previousWithoutRow.get(id);
+      if (host.previous_status == null && before !== undefined) nowWithoutRow.set(id, before);
+      return;
+    }
     const error = String(note).slice(0, 1000);
     // checked_at stays: it is the time of the last conclusive result.
     await pool.query(`UPDATE host_drift_status SET last_error = $2 WHERE host_id = $1`, [host.id, error]);
     const hadRow = host.previous_status != null;
     if (!hadRow) nowWithoutRow.set(String(host.id), error);
     const knownBefore = hadRow ? host.previous_error != null : previousWithoutRow.has(String(host.id));
-    if (!knownBefore && !expected) becameUnreadable.push({ hostId: host.id, hostname: host.hostname, error });
+    if (!knownBefore) becameUnreadable.push({ hostId: host.id, hostname: host.hostname, error });
   };
 
   await runWithConcurrency(hosts, DRIFT_CHECK_CONCURRENCY, async (host: any) => {
@@ -202,6 +211,7 @@ async function doRun(opts: DriftRunOptions): Promise<DriftRunSummary> {
     }
   });
 
+  skippedSessions = sessions;
   unreadableWithoutRow = nowWithoutRow;
   lastRunFinishedAt = new Date();
   summary.newlyUnreadable = becameUnreadable.map((u) => u.hostname);
@@ -274,7 +284,7 @@ export interface UnreadableHost {
  */
 export function selectUnreadable(
   rows: Array<{ hostId: string; hostname: string; status: string | null; lastError: string | null; checkedAt: string | Date | null; deployedAt: string | Date | null }>,
-  ctx: { withoutRow: Map<string, string>; lastRunAt: Date | null }
+  ctx: { sessions?: Set<string>; withoutRow: Map<string, string>; lastRunAt: Date | null }
 ): UnreadableHost[] {
   const out: UnreadableHost[] = [];
   for (const r of rows) {
@@ -285,7 +295,7 @@ export function selectUnreadable(
     }
     const known = ctx.withoutRow.get(String(r.hostId));
     const seenByARun = ctx.lastRunAt !== null && (r.deployedAt == null || new Date(r.deployedAt).getTime() < ctx.lastRunAt.getTime());
-    if (known !== undefined || seenByARun) out.push({ hostId: r.hostId, hostname: r.hostname, error: known ?? null, status: null, lastConclusiveAt: null });
+    if (known !== undefined || (seenByARun && !ctx.sessions?.has(String(r.hostId)))) out.push({ hostId: r.hostId, hostname: r.hostname, error: known ?? null, status: null, lastConclusiveAt: null });
   }
   return out;
 }
@@ -302,7 +312,7 @@ export async function listUnreadableHosts(): Promise<UnreadableHost[]> {
   // After a restart nothing is known in memory: the newest stored result says when a run last got through.
   const stored = rows[0]?.lastStoredAt ? new Date(rows[0].lastStoredAt) : null;
   const lastRunAt = lastRunFinishedAt && stored ? (lastRunFinishedAt > stored ? lastRunFinishedAt : stored) : lastRunFinishedAt ?? stored;
-  return selectUnreadable(rows, { withoutRow: unreadableWithoutRow, lastRunAt });
+  return selectUnreadable(rows, { sessions: skippedSessions, withoutRow: unreadableWithoutRow, lastRunAt });
 }
 
 /** Stored drift status of all hosts that have one, drifted first (GET /api/compliance/drift). */

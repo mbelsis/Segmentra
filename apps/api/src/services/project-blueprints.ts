@@ -21,7 +21,7 @@ import { OPEN_VERSION_STATUSES, recordPolicySetChangeEditor, recordPolicyVersion
 import { ruleCommentSchema } from '../lib/rule-validation.js';
 import { hostProjectSql } from './host-projects.js';
 import { isValidCidr, isValidPortSpec } from './ip-utils.js';
-import { addonMembership, currentAddonVersions, normalizeAddonIds } from './policy-addons.js';
+import { addonMembership, currentAddonVersions, sameAppliedAddons } from './policy-addons.js';
 import { assertBaseAllowed, newestApprovedVersion, PolicyLayerError } from './policy-layers.js';
 import { createDraftVersion, insertRule, loadVersionRules, lockPolicySetAndGetBase } from './policy-version-clone.js';
 import { applyPolicy, ImportError, normalizeDocument, POLICY_API_VERSION, type ApplyResult } from './policy-as-code.js';
@@ -449,7 +449,7 @@ export function rolloutStateOf(input: {
       reason: input.current
         ? `Has no rules from this project template yet (it runs "${input.current.policySetName ?? 'another policy'}")${runsOtherPolicy ? '. Automatic updates do not replace another policy' : ''}`
         : 'New server: it has no rules yet',
-      runsOtherPolicy, rulesChanged: false
+      runsOtherPolicy, rulesChanged: input.current?.layersChanged === true
     };
   }
   if (input.current.policyVersionId !== input.deployableVersionId) {
@@ -473,33 +473,19 @@ export function rolloutStateOf(input: {
   return { state: 'current', reason: 'Up to date', ...plain };
 }
 
-/**
- * For automatic updates: the hosts whose current deployment recorded other add-on versions than a deployment created
- * today would give them. Compared per host, over the add-on sets whose scope contains the host today: a new, archived
- * or switched-off add-on version, or an add-on the host joined since, all count as changed; an add-on recorded only
- * for another host of the same deployment does not.
- */
+// Compare ordered, per-host snapshots. Today's membership alone cannot detect departures.
 async function hostsWithChangedAddons(db: Queryable, currentByHost: Map<string, any>): Promise<Set<string>> {
   const changed = new Set<string>();
-  const hostIds = [...currentByHost.keys()];
-  if (hostIds.length === 0) return changed;
-  const today = new Set((await currentAddonVersions(db)).map((v) => v.versionId.toLowerCase()));
-  const recorded = new Map<string, string[]>();
-  for (const [hostId, cur] of currentByHost) recorded.set(hostId, normalizeAddonIds(cur.addon_policy_version_ids));
-  const all = normalizeAddonIds([...today, ...[...recorded.values()].flat()]);
-  if (all.length === 0) return changed;
+  if (!currentByHost.size) return changed;
+  const today = (await currentAddonVersions(db)).map((v) => v.versionId);
   const memberOf = new Map<string, Set<string>>();
-  for (const m of await addonMembership(db, all, hostIds)) {
+  for (const m of await addonMembership(db, today, [...currentByHost.keys()])) {
     if (!memberOf.has(m.hostId)) memberOf.set(m.hostId, new Set());
-    memberOf.get(m.hostId)!.add(m.versionId.toLowerCase());
+    memberOf.get(m.hostId)!.add(m.versionId);
   }
-  for (const hostId of hostIds) {
-    const mine = memberOf.get(hostId) ?? new Set<string>();
-    const rec = new Set(recorded.get(hostId) ?? []);
-    for (const v of mine) {
-      // in the host's scope: used today but not recorded, or recorded but no longer the version in use
-      if (today.has(v) !== rec.has(v)) { changed.add(hostId); break; }
-    }
+  for (const [hostId, cur] of currentByHost) {
+    const next = today.filter((id) => memberOf.get(hostId)?.has(id));
+    if (!sameAppliedAddons(cur.applied_addon_version_ids, cur.addon_policy_version_ids, next)) changed.add(hostId);
   }
   return changed;
 }
@@ -567,6 +553,7 @@ export async function blueprintOverview(db: Queryable, id: string) {
 
   // Rollout: what every covered host runs today, what the out-of-date check last said, and deployments still open.
   const coveredIds = [...new Set([...coveredByName.values()].flat().map((h) => h.id))];
+  const heldForExpiry = new Set<string>();
   const currentByHost = new Map<string, any>();
   const stalenessByHost = new Map<string, any>();
   const openByHostVersion = new Map<string, any>();
@@ -575,14 +562,17 @@ export async function blueprintOverview(db: Queryable, id: string) {
   if (coveredIds.length > 0) {
     for (const r of (await db.query(
       `SELECT DISTINCT ON (dh.host_id) dh.host_id, dh.deployment_id, dh.expiry_status, d.policy_version_id, pv.version_number, ps.id AS policy_set_id, ps.name AS policy_set_name,
-              ps.blueprint_id, d.base_policy_version_id, d.addon_policy_version_ids
+              ps.blueprint_id, d.base_policy_version_id, d.addon_policy_version_ids, dh.applied_addon_version_ids, d.expires_at
          FROM deployment_hosts dh
          JOIN deployments d ON d.id = dh.deployment_id
          JOIN policy_versions pv ON pv.id = d.policy_version_id
          JOIN policy_sets ps ON ps.id = pv.policy_set_id
         WHERE dh.host_id = ANY($1::uuid[]) AND dh.status = 'SUCCEEDED'
         ORDER BY dh.host_id, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC`, [coveredIds]
-    )).rows) if (r.expiry_status !== 'REMOVED') currentByHost.set(r.host_id, r);
+    )).rows) {
+      if (r.expires_at || r.expiry_status === 'REMOVED') heldForExpiry.add(r.host_id);
+      if (r.expiry_status !== 'REMOVED') currentByHost.set(r.host_id, r);
+    }
     for (const r of (await db.query(
       `SELECT host_id, deployment_id, status, message FROM host_policy_staleness WHERE host_id = ANY($1::uuid[])`, [coveredIds]
     )).rows) stalenessByHost.set(r.host_id, r);
@@ -661,7 +651,8 @@ export async function blueprintOverview(db: Queryable, id: string) {
           // false until the auto-tagging rule has run for this host (a few minutes at most, or disabled hosts)
           tagged,
           // where the host stands against the approved version, and a deployment of that version still open for it
-          rollout: rollout.state, rolloutReason: rollout.reason,
+          rollout: rollout.state, expiryProtected: heldForExpiry.has(h.id),
+          rolloutReason: heldForExpiry.has(h.id) ? 'Last deployment is time-limited or was removed on expiry. Manual deployment required.' : rollout.reason,
           // left to a person by automatic updates (see rolloutStateOf); the card above treats them like any other
           runsOtherPolicy: rollout.runsOtherPolicy, rulesChanged: rollout.rulesChanged,
           openDeployment: open ? { id: open.id, status: open.status, awaitsApproval: open.awaits_approval === true } : null,

@@ -146,17 +146,41 @@ export async function addonVersionIdsForDeployment(db: Queryable, mainVersionId:
 }
 
 /**
- * Everything needed to add the add-on rules for `hostIds`. `versionIds`: the ids a deployment recorded, or 'current'
- * (what a deployment created now would use: previews, tests, the safety check and the out-of-date check).
+ * Use current versions for previews and tests, deployment-wide IDs when compiling,
+ * and an ordered per-host snapshot for historical results.
  */
-export async function loadAddonContext(db: Queryable, mainVersionId: string, hostIds: string[], versionIds: string[] | 'current'): Promise<AddonContext> {
+export type AddonSelection = string[] | 'current' | { applied: string[] };
+
+export function deploymentAddons(row: { applied_addon_version_ids?: string[] | null; addon_policy_version_ids?: string[] }): AddonSelection {
+  return row.applied_addon_version_ids == null
+    ? normalizeAddonIds(row.addon_policy_version_ids)
+    : { applied: row.applied_addon_version_ids };
+}
+
+/** Unknown membership in an older deployment with add-ons requires manual review. */
+export function sameAppliedAddons(snapshot: string[] | null | undefined, recorded: string[], next: string[]): boolean {
+  if (snapshot == null) return !recorded?.length && next.length === 0;
+  return snapshot.length === next.length && snapshot.every((id, i) => id.toLowerCase() === next[i].toLowerCase());
+}
+
+export async function loadAddonContext(db: Queryable, mainVersionId: string, hostIds: string[], versionIds: AddonSelection): Promise<AddonContext> {
   if (hostIds.length === 0) return EMPTY_ADDON_CONTEXT;
-  if (versionIds !== 'current' && versionIds.length === 0) return EMPTY_ADDON_CONTEXT;
+  const applied = typeof versionIds === 'object' && !Array.isArray(versionIds) ? versionIds.applied : null;
+  if (applied && hostIds.length !== 1) throw new Error('An applied add-on snapshot belongs to one host');
   if (versionIds === 'current' && (await versionIsAddon(db, mainVersionId))) return EMPTY_ADDON_CONTEXT;
-  const versions = versionIds === 'current' ? await currentAddonVersions(db) : await versionsByIds(db, versionIds);
+  let versions = versionIds === 'current' ? await currentAddonVersions(db)
+    : await versionsByIds(db, Array.isArray(versionIds) ? versionIds : versionIds.applied);
+  if (applied) {
+    const byId = new Map(versions.map((v) => [v.versionId, v]));
+    versions = applied.map((id) => {
+      const version = byId.get(id);
+      if (!version) throw new Error('Missing applied add-on version ' + id);
+      return version;
+    });
+  }
   if (versions.length === 0) return EMPTY_ADDON_CONTEXT;
   const ids = versions.map((v) => v.versionId);
-  const members = await addonMembership(db, ids, hostIds);
+  const members = applied ? ids.map((versionId) => ({ versionId, hostId: hostIds[0] })) : await addonMembership(db, ids, hostIds);
   if (members.length === 0) return EMPTY_ADDON_CONTEXT;
   const membersByHost = new Map<string, Set<string>>();
   for (const m of members) {

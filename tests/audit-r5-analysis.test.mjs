@@ -266,7 +266,7 @@ test('analyzePolicyTest: VLAN sources are member mgmt_ips, IPv6 mgmt SSH fallbac
     if (/FROM policy_test_sessions/.test(sql)) return { rows: [{ id: 's', host_id: 'h', policy_version_id: 'v', raw_log_data: { flows } }] };
     if (/FROM policy_rules/.test(sql)) return { rows: [{ id: 'r1', order_index: 1, direction: 'IN', action: 'ALLOW', protocol: 'tcp', ports: '8080', source_type: 'VLAN', source_value: VLAN, use_policy_interface_scope: true }] };
     if (/FROM policy_versions/.test(sql)) return { rows: [{ interface_scope_type: 'ALL_INTERFACES' }] };
-    if (/SELECT ssh_port, mgmt_ip FROM hosts/.test(sql)) return { rows: [{ ssh_port: 22, mgmt_ip: '2001:db8::5' }] };
+    if (/SELECT ssh_port, ssh_listen_port, mgmt_ip FROM hosts/.test(sql)) return { rows: [{ ssh_port: 2222, ssh_listen_port: 22, mgmt_ip: '2001:db8::5' }] };
     if (/FROM host_interfaces/.test(sql)) return { rows: [{ name: 'eth0', role: 'data', enabled: true }] };
     if (/FROM hosts WHERE vlan_id = \$1/.test(sql)) return { rows: [{ mgmt_ip: '10.5.0.10' }] };
     if (/FROM vlans WHERE id/.test(sql)) return { rows: [{ subnet: '10.5.0.0/16' }] };

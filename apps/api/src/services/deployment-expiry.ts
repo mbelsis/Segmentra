@@ -103,6 +103,7 @@ interface ExpiringHost {
   /** Per-host expiry result recorded by an earlier (interrupted) attempt, if any. */
   expiry_status: string | null;
   expiry_message?: string | null;
+  persistence_status?: string | null;
   hostname: string;
   mgmt_ip: string | null;
   ssh_port: number | null;
@@ -146,7 +147,7 @@ async function heartbeat(deploymentId: string) {
  */
 async function loadHosts(dep: any): Promise<ExpiringHost[]> {
   const { rows } = await pool.query(
-    `SELECT dh.host_id, dh.status, dh.may_be_applied, dh.expiry_status, dh.expiry_message, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend, h.enabled,
+    `SELECT dh.host_id, dh.status, dh.may_be_applied, dh.expiry_status, dh.expiry_message, dh.persistence_status, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend, h.enabled,
             (${SUPERSEDING_SQL}) AS superseded_by
      FROM deployment_hosts dh
      JOIN deployments d ON d.id = dh.deployment_id
@@ -163,7 +164,7 @@ async function notifyExpiry(dep: any, outcome: ExpiryOutcome, extra: Record<stri
   const subjects: Record<string, string> = {
     NOTIFIED: `Policy expired: ${label}`,
     REMOVED: `Policy expired and removed from all hosts: ${label}`,
-    REMOVE_PARTIAL: `Policy expired — NOT removed from some hosts: ${label}`,
+    REMOVE_PARTIAL: `Policy expired — live removal or boot cleanup incomplete: ${label}`,
     REMOVE_FAILED: `Policy expired — automatic removal FAILED: ${label}`,
     NOTHING_TO_REMOVE: `Policy expired — no hosts needed removal: ${label}`,
     REMOVE_NOT_VERIFIED: `Policy expired — NOT removed, outcome on its hosts is unknown: ${label}`,
@@ -224,7 +225,13 @@ export function removeUnknownOutcomeMessage(prev: Pick<PreviousRow, 'deployment_
 }
 
 /** Overall REMOVE result (pure; unit-tested). `unverified`: hosts left alone, see REMOVE_UNKNOWN_OUTCOME_PREFIX. */
-export function summarizeRemove(c: { removed: number; failed: number; skipped: number; unverified: number }): { result: string; message: string } {
+export function bootRemoval(p?: { status: string; warnings: string[]; state?: string | null }) {
+  if (p?.status === 'removed') return { status: 'removed', message: 'Removed from boot configuration' };
+  const reason = p?.warnings.join(' | ') || p?.state || p?.status || 'no executor report';
+  return { status: 'unknown', message: 'Boot cleanup unverified. Rules may return after reboot | ' + reason };
+}
+
+export function summarizeRemove(c: { removed: number; failed: number; skipped: number; unverified: number; bootUnverified?: number }): { result: string; message: string } {
   const attempted = c.removed + c.failed;
   const unverifiedNote = c.unverified
     ? ` ${c.unverified} host(s) were NOT touched: this deployment's outcome on them is unknown and an earlier, still valid policy may be what they run; verify them and redeploy or clean up by hand.`
@@ -234,11 +241,12 @@ export function summarizeRemove(c: { removed: number; failed: number; skipped: n
       ? { result: 'REMOVE_NOT_VERIFIED', message: `Nothing was removed.${unverifiedNote}` }
       : { result: 'NOTHING_TO_REMOVE', message: 'No host still ran this policy; nothing was removed.' };
   }
-  const result = c.failed === 0 ? (c.unverified ? 'REMOVE_PARTIAL' : 'REMOVED') : c.removed === 0 ? 'REMOVE_FAILED' : 'REMOVE_PARTIAL';
+  const result = c.failed === 0 ? (c.unverified || c.bootUnverified ? 'REMOVE_PARTIAL' : 'REMOVED') : c.removed === 0 ? 'REMOVE_FAILED' : 'REMOVE_PARTIAL';
   return {
     result,
     message: `Removed Segmentra rules from ${c.removed}/${attempted} host(s)${c.skipped ? `, ${c.skipped} skipped` : ''}.` +
-      (c.failed ? ' Hosts where removal failed still enforce the expired policy and need manual cleanup.' : '') + unverifiedNote,
+      (c.failed ? ' Hosts where removal failed still enforce the expired policy and need manual cleanup.' : '') + unverifiedNote +
+      (c.bootUnverified ? ' Boot cleanup unverified on ' + c.bootUnverified + ' host(s). Check saved firewall rules before reboot.' : ''),
   };
 }
 
@@ -248,6 +256,7 @@ export const REMOVE_HOST_DISABLED_MESSAGE = 'host is disabled; temporary rules w
 export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ outcome: ExpiryOutcome; details: Record<string, unknown> }> {
   const counts = { removed: 0, failed: 0, skipped: 0, unverified: 0 };
   const failures: string[] = [];
+  const bootUnverified: string[] = [];
   const unverifiedHosts: string[] = [];
   // Disabled means Segmentra leaves the host alone (deployments and the REVERT deployment skip it too). FAILED, not
   // SKIPPED: the expired rules may still be enforced there, and the notification must say so.
@@ -281,7 +290,11 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
 
   for (const h of hosts) {
     // Resumed after an interruption: hosts already done are counted, not processed again (FAILED ones are retried).
-    if (h.expiry_status === 'REMOVED') { counts.removed++; continue; }
+    if (h.expiry_status === 'REMOVED') {
+      counts.removed++;
+      if (h.persistence_status !== 'removed') bootUnverified.push(h.hostname);
+      continue;
+    }
     if (h.expiry_status === 'SKIPPED') {
       if (String(h.expiry_message ?? '').startsWith(REMOVE_UNKNOWN_OUTCOME_PREFIX)) { counts.unverified++; unverifiedHosts.push(h.hostname); }
       else counts.skipped++;
@@ -354,6 +367,7 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
     if (enabledNow === false) { await failDisabled(h); continue; }
 
     let cred: MaterializedSshCredential | null = null;
+    let boot = bootRemoval();
     let success = false;
     let message: string;
     let exitCode: number | null = null;
@@ -372,16 +386,9 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
       exitCode = r.exitCode;
       const lastErr = String(r.stderr || '').trim().split('\n').filter(Boolean).pop() ?? '';
       message = r.success ? 'Segmentra rules removed' : `Removal failed (exit ${r.exitCode})${lastErr ? `: ${lastErr}` : ''}`;
-      if (r.success && r.persistence && r.persistence.status !== 'unknown') {
-        // Segmentra's part of the distribution's boot configuration is removed as well.
-        const pw = [...r.persistence.warnings.filter((w) => !w.startsWith('unsupported_distro'))];
-        if (r.persistence.status === 'removed') message += ' (also removed from the boot configuration)';
-        else if (pw.length) message += ` (boot configuration: ${pw.join('; ')})`;
-        await pool.query(
-          `UPDATE deployment_hosts SET persistence_status='removed', persistence_message=$3
-           WHERE deployment_id=$1 AND host_id=$2`,
-          [dep.id, h.host_id, truncate(`Removed by the expiry REMOVE action; the rules do not come back after a reboot`, 2000)]
-        );
+      if (success) {
+        boot = bootRemoval(r.persistence);
+        message += ' (' + boot.message + ')';
       }
     } catch (e: any) {
       message = `Removal failed: ${e?.message ?? String(e)}`;
@@ -389,12 +396,21 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
       cred?.cleanup();
     }
 
-    if (success) counts.removed++;
-    else {
+    if (success) {
+      counts.removed++;
+      if (boot.status !== 'removed') bootUnverified.push(h.hostname);
+      // Save both outcomes together so an interrupted expiry cannot lose the warning.
+      await pool.query(
+        `UPDATE deployment_hosts SET expiry_status='REMOVED', expiry_message=$3, expiry_processed_at=now(),
+                persistence_status=$4, persistence_method=NULL, persistence_message=$5
+         WHERE deployment_id=$1 AND host_id=$2`,
+        [dep.id, h.host_id, truncate(message), boot.status, truncate(boot.message, 2000)]
+      );
+    } else {
+      await setHostExpiry(dep.id, h.host_id, 'FAILED', message);
       counts.failed++;
       failures.push(`${h.hostname}: ${truncate(message, 200)}`);
     }
-    await setHostExpiry(dep.id, h.host_id, success ? 'REMOVED' : 'FAILED', message);
     await createAuditEvent({
       actorUserId: null,
       action: success ? 'POLICY_EXPIRY_RULES_REMOVED' : 'POLICY_EXPIRY_REMOVE_FAILED',
@@ -415,10 +431,11 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
     }
   }
 
+  if (bootUnverified.length) Object.assign(counts, { bootUnverified: bootUnverified.length });
   const { result, message } = summarizeRemove(counts);
   return {
     outcome: { action: 'REMOVE', result, processedAt: new Date().toISOString(), message, hostCounts: { total: hosts.length, ...counts } },
-    details: { ...(failures.length ? { failures } : {}), ...(unverifiedHosts.length ? { hostsNotRemovedOutcomeUnknown: unverifiedHosts } : {}) },
+    details: { ...(bootUnverified.length ? { bootUnverified } : {}), ...(failures.length ? { failures } : {}), ...(unverifiedHosts.length ? { hostsNotRemovedOutcomeUnknown: unverifiedHosts } : {}) },
   };
 }
 
@@ -446,7 +463,7 @@ const REMOVED_AFTER_SQL = (h: string, d: string) => `
 export const PREVIOUS_PER_HOST_SQL = `
   SELECT DISTINCT ON (dhp.host_id)
          dhp.host_id, d.id AS deployment_id, d.policy_version_id, pv.version_number, pv.status AS version_status,
-         d.expires_at, d.expiry_action, ps.name AS policy_set_name,
+         d.expires_at, d.expiry_action, ps.name AS policy_set_name, d.base_policy_version_id, d.addon_policy_version_ids,
          (d.policy_version_id = de.policy_version_id
           AND d.base_policy_version_id IS NOT DISTINCT FROM de.base_policy_version_id
           AND d.addon_policy_version_ids = de.addon_policy_version_ids) AS same_version
@@ -468,6 +485,8 @@ export interface PreviousRow {
   host_id: string;
   deployment_id: string;
   policy_version_id: string;
+  base_policy_version_id?: string | null;
+  addon_policy_version_ids?: string[];
   version_number: number | null;
   version_status: string;
   expires_at: Date | string | null;
@@ -847,13 +866,22 @@ export async function handleRevert(dep: any, hosts: ExpiringHost[]): Promise<{ o
  */
 export async function pendingRevertsToVersion(versionId: string): Promise<Array<{ id: string; expires_at: string }>> {
   const { rows: deps } = await pool.query(
-    `SELECT d.id, d.expires_at FROM deployments d
+    `SELECT d.id, d.expires_at, NULL::uuid[] AS needed FROM deployments d
       WHERE d.expiry_action = 'REVERT' AND d.expired = false AND d.expires_at IS NOT NULL
         AND ${EXPIRING_SOON_SQL('d')}
-      ORDER BY d.expires_at ASC`
+      UNION ALL
+     SELECT d.id, d.expires_at, ARRAY[r.policy_version_id, r.base_policy_version_id] || r.addon_policy_version_ids AS needed
+       FROM deployments r JOIN deployments d ON d.id = r.revert_of_deployment_id
+      WHERE r.status IN ('QUEUED', 'SCHEDULED', 'PAUSED', 'RUNNING')
+      ORDER BY expires_at ASC`
   );
   const out: Array<{ id: string; expires_at: string }> = [];
+  const needsVersion = (ids: (string | null | undefined)[]) => ids.some((id) => id?.toLowerCase() === versionId.toLowerCase());
   for (const d of deps) {
+    if (d.needed) {
+      if (needsVersion(d.needed)) out.push({ id: String(d.id), expires_at: d.expires_at });
+      continue;
+    }
     const hostRes = await pool.query(
       `SELECT dh.host_id FROM deployment_hosts dh JOIN deployments d ON d.id = dh.deployment_id
         WHERE dh.deployment_id = $1 AND ${MAY_RUN_RULES_SQL('dh')} AND (${SUPERSEDING_SQL}) IS NULL`,
@@ -863,9 +891,9 @@ export async function pendingRevertsToVersion(versionId: string): Promise<Array<
     if (hostIds.length === 0) continue;
     const prev = await pool.query(PREVIOUS_PER_HOST_SQL, [d.id, hostIds]);
     // Hosts that keep what they run (alreadyOnPrevious) need no revert deployment, so they need no version either.
-    if (prev.rows.some((r: any) => String(r.policy_version_id) === versionId && !alreadyOnPrevious(r))) out.push({ id: String(d.id), expires_at: d.expires_at });
+    if (prev.rows.some((r: PreviousRow) => !alreadyOnPrevious(r) && needsVersion([r.policy_version_id, r.base_policy_version_id, ...(r.addon_policy_version_ids ?? [])]))) out.push({ id: String(d.id), expires_at: d.expires_at });
   }
-  return out;
+  return [...new Map(out.map((d) => [d.id, d])).values()];
 }
 
 /**

@@ -80,13 +80,22 @@ async function run() {
     if (!pick.length) die(all ? 'no policy sets' : `no policy set named or with id "${args[0] ?? ''}"`);
     if (!all && pick.length > 1) die(`${pick.length} policy sets are named "${args[0]}"; use the id`);
     if (all && !dir) die('--all needs -d <dir>');
-    if (dir) mkdirSync(dir, { recursive: true });
+    const filename = (s) => `${s.name.replace(/[^A-Za-z0-9._-]+/g, '_')}.${format === 'json' ? 'json' : 'yaml'}`;
+    if (dir) {
+      const owners = new Map();
+      for (const s of pick) {
+        const key = filename(s).toLowerCase();
+        if (owners.has(key)) die('Export filename collision for "' + owners.get(key) + '" and "' + s.name + '" at ' + filename(s) + '. Export separately with -o.');
+        owners.set(key, s.name);
+      }
+      mkdirSync(dir, { recursive: true });
+    }
     for (const s of pick) {
       const q = `?format=${format}${version ? `&version=${encodeURIComponent(version)}` : ''}`;
       const r = await fetch(`${base}/policy-sets/${s.id}/export${q}`, { headers: auth });
-      if (!r.ok) { console.error(`export of "${s.name}" failed: ${r.status} ${await r.text()}`); continue; }
+      if (!r.ok) { process.exitCode = 1; console.error(`export of "${s.name}" failed: ${r.status} ${await r.text()}`); continue; }
       const text = await r.text();
-      if (dir) { const f = join(dir, `${s.name.replace(/[^A-Za-z0-9._-]+/g, '_')}.${format === 'json' ? 'json' : 'yaml'}`); writeFileSync(f, text); console.log(`exported ${s.name} v${r.headers.get('x-segmentra-version')} (${r.headers.get('x-segmentra-version-status')}) -> ${f}`); }
+      if (dir) { const f = join(dir, filename(s)); writeFileSync(f, text); console.log(`exported ${s.name} v${r.headers.get('x-segmentra-version')} (${r.headers.get('x-segmentra-version-status')}) -> ${f}`); }
       else if (outFile) { writeFileSync(outFile, text); console.log(`exported ${s.name} -> ${outFile}`); }
       else process.stdout.write(text);
     }

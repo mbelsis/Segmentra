@@ -72,6 +72,25 @@ const as = (role, extra = {}) => ({ auth: { userId: null, username: role, roles:
 
 const eligible = (sql) => /FROM hosts h/.test(sql) && /host_drift_status s/.test(sql);
 
+test('a session preserves failure state and the first subsequent error alerts exactly once', async () => {
+  const host = { id: 'check', hostname: 'check', previous_status: 'compliant', previous_error: null };
+  const calls = stubPool((sql, params) => {
+    if (eligible(sql)) return { rows: [{ ...host }] };
+    if (sql.includes('UPDATE host_drift_status')) host.previous_error = params[1];
+  });
+  const run = async (session) => (await drift.runDriftMonitor({
+    lock: async () => async () => {},
+    check: async () => session ? { status: 'unknown', activeSession: { kind: 'learning' } } : { status: 'error', error: 'timeout' }
+  })).newlyUnreadable;
+  try {
+    assert.deepEqual(await run(true), []);
+    assert.deepEqual(await run(false), ['check']);
+    assert.deepEqual(await run(true), []);
+    assert.equal(host.previous_error, 'timeout');
+    assert.deepEqual(await run(false), []);
+  } finally { calls.restore(); }
+});
+
 test('09-3 drift run: an unreadable host keeps its last conclusive time, is audited once per run and named in the notification', async () => {
   const hosts = [
     { id: 'h-ok', hostname: 'a-ok', previous_status: 'compliant', previous_error: null },
@@ -100,7 +119,7 @@ test('09-3 drift run: an unreadable host keeps its last conclusive time, is audi
     assert.deepEqual([...summary.newlyUnreadable].sort(), ['b-down', 'e-throws'], 'already-known failures and log-only sessions are not reported again');
 
     const updates = calls.filter((c) => /UPDATE host_drift_status/.test(c.sql));
-    assert.deepEqual(updates.map((c) => c.params[0]).sort(), ['h-down', 'h-session', 'h-still-down', 'h-throws']);
+    assert.deepEqual(updates.map((c) => c.params[0]).sort(), ['h-down', 'h-still-down', 'h-throws']);
     for (const u of updates) assert.doesNotMatch(u.sql, /checked_at/, 'checked_at is the time of the last conclusive result');
     assert.equal(updates.find((c) => c.params[0] === 'h-throws').params[1], 'credential could not be decrypted');
 
@@ -523,6 +542,10 @@ test('09-10a/b dashboard: its own role check; skipped hosts count as progress, d
   try {
     const res = mockRes();
     await stats(as('viewer'), res);
+    const expiring = calls.find((c) => c.sql.includes("interval '7 days'") && c.sql.includes('expires_at')).sql;
+    assert.match(expiring, /expires_at > now\(\)/);
+    assert.match(expiring, /EXISTS .*deployment_hosts edh/);
+    assert.match(expiring, /may_be_applied/);
     assert.equal(res.body.currentDeployments[0].progressPercent, 75);
     assert.equal(res.body.currentDeployments[0].skippedHosts, 1);
     assert.match(calls.find((c) => /FROM iot_assets/.test(c.sql)).sql, /WHERE enabled = true/);

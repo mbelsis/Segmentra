@@ -463,11 +463,15 @@ function prepareSets(sets: Record<string, string[]>): PreparedSets {
 
 type MgmtBaseline = { port: number; v4: string[]; v6: string[]; fallbackV4: boolean; fallbackV6: boolean };
 
-function prepareMgmt(input: CompileInput): MgmtBaseline {
+export function managementSshPort(host: Pick<CompileInput['host'], 'sshPort' | 'sshListenPort'>): number {
   // The rule runs on the host: it must match the port sshd listens on there, not the forwarded port Segmentra dials.
-  const connectPort = validateSshPort(input.host.sshPort);
-  const port = input.host.sshListenPort === undefined || input.host.sshListenPort === null
-    ? connectPort : validateSshPort(input.host.sshListenPort, 'SSH listen port');
+  const connectPort = validateSshPort(host.sshPort);
+  return host.sshListenPort == null
+    ? connectPort : validateSshPort(host.sshListenPort, 'SSH listen port');
+}
+
+function prepareMgmt(input: CompileInput): MgmtBaseline {
+  const port = managementSshPort(input.host);
   const addrs = dedupeAddrs((input.baseline?.mgmtSshCidrs ?? []).map((c) => parseAddr(c, 'management SSH CIDR')));
   const v4 = addrs.filter((a) => a.family === 4).map((a) => a.text);
   const v6 = addrs.filter((a) => a.family === 6).map((a) => a.text);
@@ -613,7 +617,7 @@ function forwardingEnabled(input: CompileInput, prot: ProtectedDests): boolean {
 type SwarmAllow = { label: string; proto: 'tcp' | 'udp' | 'esp'; port?: number };
 
 /** Ports a Swarm node needs from its peers: 2377/tcp (managers), 7946/tcp+udp, 4789/udp, ESP if encrypted. */
-function swarmAllows(sw: SwarmProfile): SwarmAllow[] {
+export function swarmAllows(sw: SwarmProfile): SwarmAllow[] {
   const allows: SwarmAllow[] = [
     { label: 'swarm_gossip_tcp', proto: 'tcp', port: 7946 },
     { label: 'swarm_gossip_udp', proto: 'udp', port: 7946 },
@@ -629,7 +633,7 @@ function swarmAllows(sw: SwarmProfile): SwarmAllow[] {
  * list does not say which peers are managers, so 2377 is allowed towards all peers on every node. Labels differ from the
  * inbound ones (swarm_out_*).
  */
-function swarmOutAllows(sw: SwarmProfile): SwarmAllow[] {
+export function swarmOutAllows(sw: SwarmProfile): SwarmAllow[] {
   const allows: SwarmAllow[] = [
     { label: 'swarm_out_manager', proto: 'tcp', port: 2377 },
     { label: 'swarm_out_gossip_tcp', proto: 'tcp', port: 7946 },

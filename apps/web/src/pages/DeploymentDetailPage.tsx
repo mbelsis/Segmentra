@@ -381,7 +381,7 @@ export function DeploymentDetailPage() {
             const resultLabels: Record<string, string> = {
               NOTIFIED: 'Notified',
               REMOVED: 'Rules removed',
-              REMOVE_PARTIAL: 'Not removed from some hosts',
+              REMOVE_PARTIAL: 'Live removal or boot cleanup incomplete',
               REMOVE_NOT_VERIFIED: 'Not removed: outcome on the hosts unknown',
               NOTHING_TO_REVERT: 'No revert needed',
               REMOVE_FAILED: 'Removal failed',
