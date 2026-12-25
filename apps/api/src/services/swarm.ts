@@ -1,7 +1,7 @@
-import type { SwarmProfile } from '@segmentra/compiler';
+import { swarmAllows, swarmOutAllows, type SwarmProfile } from '@segmentra/compiler';
 
 import { pool } from '../db/pool.js';
-import { hostIpOnly } from './ip-utils.js';
+import { cidrContains, hostIpOnly } from './ip-utils.js';
 
 /**
  * Docker-related compiler input of a host: its Swarm profile (with the addresses of the other nodes
@@ -31,4 +31,21 @@ export async function getDockerCompileInput(hostId: string): Promise<{ swarm: Sw
     };
   }
   return { swarm, dockerPublishedPorts: Boolean(h.docker_published_ports) };
+}
+
+/**
+ * The compiler's Docker Swarm baseline (packages/compiler swarmAllows / swarmOutAllows) for one packet: 'in' = from
+ * `peerIp` to this node, 'out' = from this node to `peerIp`. Returns the baseline label when it accepts the packet
+ * (the peer is another node of the swarm and the port is a cluster port), else null.
+ */
+export function swarmBaselineMatch(
+  swarm: SwarmProfile | null | undefined,
+  way: 'in' | 'out',
+  peerIp: string,
+  protocol: string,
+  port: number | null
+): string | null {
+  if (!swarm || !swarm.peerCidrs.some((p) => cidrContains(p, peerIp))) return null;
+  const allows = way === 'in' ? swarmAllows(swarm) : swarmOutAllows(swarm);
+  return allows.find((a) => a.proto === protocol && (a.port ?? null) === port)?.label ?? null;
 }

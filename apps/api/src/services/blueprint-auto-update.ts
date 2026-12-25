@@ -27,6 +27,7 @@
  * deployed; a host whose last deployment of the version failed or was cancelled is left to a person.
  */
 import { pool } from '../db/pool.js';
+import { sameAppliedAddons } from './policy-addons.js';
 import { blueprintOverview } from './project-blueprints.js';
 
 export const AUTO_UPDATE_DEFAULT_MINUTES = 5;
@@ -39,6 +40,34 @@ export function autoUpdateIntervalMinutes(raw = process.env.SEGMENTRA_TEMPLATE_A
   if (!Number.isFinite(n) || n < 0) return AUTO_UPDATE_DEFAULT_MINUTES;
   if (n === 0) return 0;
   return Math.min(1440, Math.max(1, Math.round(n)));
+}
+
+/**
+ * Called under the executor's host lock. A queued job may have waited for approval
+ * or another deployment. Never supersede a temporary policy or undo its removal.
+ */
+export async function checkAutomaticRefresh(deploymentId: string, hostId: string, compiledAddons: string[]): Promise<void> {
+  const { rows } = await pool.query(
+    `SELECT d.expires_at, dh.expiry_status, dh.applied_addon_version_ids, d.addon_policy_version_ids,
+            d.base_policy_version_id IS NOT DISTINCT FROM job.base_policy_version_id AS same_base,
+            ps.blueprint_id = target.blueprint_id AS same_template,
+            ps.id <> target.id OR d.policy_version_id = job.policy_version_id AS compatible_version
+       FROM deployment_hosts dh
+       JOIN deployments d ON d.id = dh.deployment_id
+       JOIN policy_versions pv ON pv.id = d.policy_version_id
+       JOIN policy_sets ps ON ps.id = pv.policy_set_id
+       JOIN deployments job ON job.id = $1
+       JOIN policy_versions wanted ON wanted.id = job.policy_version_id
+       JOIN policy_sets target ON target.id = wanted.policy_set_id
+      WHERE dh.host_id = $2 AND dh.status = 'SUCCEEDED'
+      ORDER BY COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC LIMIT 1`,
+    [deploymentId, hostId]
+  );
+  const last = rows[0];
+  if (last && (last.expires_at || last.expiry_status === 'REMOVED' || !last.same_template || !last.compatible_version
+      || !last.same_base || !sameAppliedAddons(last.applied_addon_version_ids, last.addon_policy_version_ids, compiledAddons))) {
+    throw new Error('Automatic update stopped because the last policy is temporary, removed or has different layers. Review the host and deploy manually.');
+  }
 }
 
 export interface AutoUpdateJob {
@@ -62,6 +91,7 @@ export interface AutoUpdatePlan {
   rulesChanged: string[];
   /** hosts left to a person: their current policy comes from a policy set outside this project template */
   otherPolicy: string[];
+  expiryProtected: string[];
 }
 
 /** What one run would deploy (pure, for tests). `serverNames` is the overview's list. */
@@ -70,6 +100,7 @@ export function planAutoUpdate(serverNames: any[], maxHosts: number): AutoUpdate
   const notRetried: string[] = [];
   const rulesChanged: string[] = [];
   const otherPolicy: string[] = [];
+  const expiryProtected: string[] = [];
   let total = 0;
   for (const n of serverNames) {
     if (!n.deployable || !n.policySet) continue;
@@ -78,7 +109,8 @@ export function planAutoUpdate(serverNames: any[], maxHosts: number): AutoUpdate
       const kind = h.rollout === 'outdated' ? 'update' : h.rollout === 'new' ? 'new' : null;
       if (!kind) continue;
       // Never a rule change, never over a policy from elsewhere: both stay a person's click (see the header).
-      if (kind === 'update' && h.rulesChanged) { rulesChanged.push(h.hostname); continue; }
+      if (h.expiryProtected) { expiryProtected.push(h.hostname); continue; }
+      if (h.rulesChanged) { rulesChanged.push(h.hostname); continue; }
       if (kind === 'new' && h.runsOtherPolicy) { otherPolicy.push(h.hostname); continue; }
       if (h.openDeployment) continue;
       if (h.lastAttemptFailed) { notRetried.push(h.hostname); continue; }
@@ -93,7 +125,7 @@ export function planAutoUpdate(serverNames: any[], maxHosts: number): AutoUpdate
       });
     }
   }
-  return { jobs, total, overLimit: total > maxHosts, notRetried, rulesChanged, otherPolicy };
+  return { jobs, total, overLimit: total > maxHosts, notRetried, rulesChanged, otherPolicy, expiryProtected };
 }
 
 export interface AutoUpdateRunResult {
@@ -125,8 +157,9 @@ export async function runBlueprintAutoUpdate(blueprintId: string): Promise<AutoU
     const overview = await blueprintOverview(pool, row.id);
     const plan = planAutoUpdate(overview?.serverNames ?? [], Number(row.auto_update_max_hosts));
     const left = [
+      plan.expiryProtected.length ? ' Manual deployment required after a time-limited or removed policy on ' + short(plan.expiryProtected) + '.' : '',
       plan.notRetried.length ? ` Left to a person, because their last deployment failed or was cancelled: ${short(plan.notRetried)}.` : '',
-      plan.rulesChanged.length ? ` Left to a person, because the baseline or an add-on policy changed (rule changes are never deployed automatically): ${short(plan.rulesChanged)}.` : '',
+      plan.rulesChanged.length ? ` Left to a person, because the baseline or add-ons changed or cannot be verified (rule changes are never deployed automatically): ${short(plan.rulesChanged)}.` : '',
       plan.otherPolicy.length ? ` Left to a person, because they run a policy that is not from this project template: ${short(plan.otherPolicy)}.` : ''
     ].join('');
     if (plan.total === 0) {

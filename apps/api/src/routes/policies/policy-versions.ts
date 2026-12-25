@@ -8,6 +8,7 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { comparePolicyVersions, usedLinearReorderDetection } from '../../services/policy-diff.js';
 import { isPolicyVersionHighRisk } from '../../services/high-risk.js';
 import {
+  MAX_CHANGE_SUMMARY,
   RULE_ORDER_SQL,
   inheritVersionEditors,
   lockPolicySetNextVersionNumber,
@@ -69,7 +70,7 @@ policyVersionsRouter.get('/policy-sets/:id/versions', requireRole('viewer', 'ope
 });
 
 const createVersionSchema = z.object({
-  changeSummary: z.string().max(2000).optional(),
+  changeSummary: z.string().max(MAX_CHANGE_SUMMARY).optional(),
   interfaceScopeType: interfaceScopeTypeSchema.default('ALL_INTERFACES'),
   interfaceScopeRoles: interfaceRolesSchema.optional(),
   interfaceScopeNames: interfaceNamesSchema.optional()
@@ -760,7 +761,7 @@ policyVersionsRouter.post('/policy-versions/:versionId/archive', requireRole('op
       const list = pending.map((d) => `${d.id} (expires ${new Date(d.expires_at).toISOString()})`).join(', ');
       return res.status(409).json({
         error: 'version_needed_for_revert',
-        message: `This version cannot be archived: when deployment ${list} expires, its REVERT action puts this version back on some of its hosts. Archive it after that expiry, or change the plan for that deployment first.`,
+        message: `This version cannot be archived: the REVERT action for deployment ${list} needs this main, baseline or add-on version. Wait for the revert to finish or change the plan first.`,
         deploymentIds: pending.map((d) => d.id)
       });
     }

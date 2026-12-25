@@ -216,7 +216,7 @@ async function main() {
     check('the policy is enforced on all three', ['a', 'b', 'n'].every((h) => traffic(h) === OPEN_V1), ['a', 'b', 'n'].map((h) => traffic(h)).join('; '));
     const d = await waitExpired(dep.id);
     const o = outcomeOf(d);
-    check('the outcome is REMOVED, 3 of 3', o.result === 'REMOVED' && o.hostCounts?.removed === 3, JSON.stringify(o).slice(0, 200));
+    check('all 3 removed live, boot cleanup unsupported on Alpine', o.result === 'REMOVE_PARTIAL' && o.hostCounts?.bootUnverified === 3 && o.hostCounts?.removed === 3, JSON.stringify(o).slice(0, 200));
     check('every host is marked REMOVED', (await hostRows(dep.id)).every((r) => r.expiry_status === 'REMOVED'));
     check('Segmentra\'s rules are gone from every host', ['a', 'b', 'n'].every((h) => segmentraRules(h) === ''));
     check('the INPUT jump is gone (iptables)', !/SEGMENTRA/.test(inHost('a', 'iptables', '-S', 'INPUT').stdout));
@@ -226,7 +226,7 @@ async function main() {
     check('Active Rules no longer shows a current policy', (await activeOn('a')) === null, JSON.stringify(await activeOn('a')).slice(0, 120));
     check('the audit log has one removal per host', (await auditFor(op, 'POLICY_EXPIRY_RULES_REMOVED', dep.id)).length === 3);
     const hooks = await webhooksFor('POLICY_EXPIRED', dep.id);
-    check('one POLICY_EXPIRED webhook with result REMOVED', hooks.length === 1 && hooks[0].data.result === 'REMOVED', JSON.stringify(hooks).slice(0, 200));
+    check('one POLICY_EXPIRED webhook with result REMOVE_PARTIAL', hooks.length === 1 && hooks[0].data.result === 'REMOVE_PARTIAL', JSON.stringify(hooks).slice(0, 200));
   }
 
   section('3. REVERT: the previous version comes back; a host that never ran it keeps the expired one');
@@ -347,7 +347,7 @@ async function main() {
     compose('start', 'api');
     for (let i = 0; i < 60; i += 1) { try { if ((await fetch(`${apiBase}/health`)).ok) break; } catch { /* starting */ } await sleep(2000); }
     const d = await waitExpired(dep.id);
-    check('after the restart the job catches up and removes them', outcomeOf(d).result === 'REMOVED' && segmentraRules('a') === '' && traffic('a') === ALL_OPEN, `${outcomeOf(d).result} ${traffic('a')}`);
+    check('after the restart the job catches up and removes them', outcomeOf(d).result === 'REMOVE_PARTIAL' && outcomeOf(d).hostCounts?.bootUnverified === 1 && segmentraRules('a') === '' && traffic('a') === ALL_OPEN, `${outcomeOf(d).result} ${traffic('a')}`);
     check('one webhook, not two', (await webhooksFor('POLICY_EXPIRED', dep.id)).length === 1);
   }
 

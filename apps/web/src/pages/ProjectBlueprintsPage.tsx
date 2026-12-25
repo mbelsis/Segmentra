@@ -704,7 +704,7 @@ export function ProjectBlueprintsPage() {
                     </div>
                     <p style={{ fontSize: '12.5px', color: '#78644e', margin: '6px 0 0' }}>
                       When on, Segmentra does the click above by itself every few minutes, but only for <strong>new servers</strong> and <strong>servers that are out of date</strong>: a server joined, left or changed address, or a setting the rules depend on changed (management VLAN, a server's own settings, a Segmentra upgrade).
-                      Rule changes are never deployed automatically: a newer policy version, a new baseline version and a new add-on version are left to you, and so is a server that runs a policy from outside this project template. Approvals still apply: a deployment that needs one (new servers, high-risk policies) is created and waits.
+                      Rule changes are never deployed automatically: a newer policy version, a new baseline version and a new add-on version are left to you, and so is a server that runs a policy from outside this project template. Time-limited policies, removals on expiry and changes to add-on membership also require manual deployment. A deployment that needs one (new servers, high-risk policies) is created and waits.
                       Nothing is deployed when more servers than the limit would change in one run, and a server whose last deployment failed or was cancelled is left to you.
                       {!isAdmin && ' Only an admin can turn this on or off.'}
                     </p>

@@ -3,7 +3,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 
 import { pool } from '../db/pool.js';
-import { MAX_ORDER_INDEX, RULE_ORDER_SQL, containsNul, recordPolicySetChangeEditor, recordPolicyVersionEditor } from '../lib/policy-editors.js';
+import { MAX_CHANGE_SUMMARY, MAX_ORDER_INDEX, RULE_ORDER_SQL, containsNul, recordPolicySetChangeEditor, recordPolicyVersionEditor } from '../lib/policy-editors.js';
 import {
   INTERFACE_NAME_REGEX,
   INTERFACE_ROLE_REGEX,
@@ -98,7 +98,7 @@ export const policyDocumentSchema = z
       .object({
         scope: scopeSchema,
         interfaceScope: interfaceScopeSchema.optional(),
-        changeSummary: z.string().max(500).nullable().optional(),
+        changeSummary: z.string().max(MAX_CHANGE_SUMMARY).nullable().optional(),
         // Each rule is validated on its own (see normalizeDocument) so one malformed rule does not hide the others.
         rules: z.array(z.unknown()).max(MAX_RULES),
       })
@@ -398,15 +398,24 @@ function versionScopeKey(v: { interface_scope_type: string; interface_scope_role
 
 export type RuleDiff = { added: string[]; removed: string[]; reordered: boolean; unchanged: number };
 
+function describeInterfaces([type, roles, names]: [string, string[] | null, string[] | null]): string {
+  return [type, ...(roles ?? []), ...(names ?? [])].join(' ');
+}
+
 function describeKey(key: string, refs: Refs): string {
-  const [direction, action, protocol, ports, st, sv, dt, dv, , comment] = JSON.parse(key) as any[];
+  const [direction, action, protocol, ports, st, sv, dt, dv, log, comment, inherit, type, roles, names, sameProject] = JSON.parse(key) as any[];
   const nameOf = (t: string | null, v: string | null) => {
     if (!t || v == null) return '';
     const m: Record<string, Map<string, string>> = { TAG: refs.tagName, VLAN: refs.vlanName, HOST: refs.hostName, IOT_ASSET: refs.assetName };
     return t === 'CIDR' ? v : `${t.toLowerCase()}:${m[t]?.get(v) ?? v}`;
   };
+  const details = [
+    sameProject ? 'same project only' : '',
+    inherit ? '' : 'interfaces ' + describeInterfaces([type, roles, names]),
+    log === 'NONE' ? '' : 'log ' + log
+  ].filter(Boolean).map((text) => ' [' + text + ']').join('');
   const dest = direction === 'FORWARD' ? ` -> ${nameOf(dt, dv)}` : '';
-  return `${action} ${direction} ${protocol}${ports ? `/${ports}` : ''} from ${nameOf(st, sv)}${dest}${comment ? ` (${comment})` : ''}`;
+  return `${action} ${direction} ${protocol}${ports ? `/${ports}` : ''} from ${nameOf(st, sv)}${dest}${details}${comment ? ` (${comment})` : ''}`;
 }
 
 export function diffRules(current: RuleLike[], desired: RuleLike[], refs: Refs): RuleDiff {
@@ -613,6 +622,9 @@ export async function applyPolicy(
     if (sameContent(await loadVersionRules(client, d.id), d)) return matched(d);
   }
 
+  if (base && versionScopeKey(base) !== desiredScopeKey) {
+    changes.push('interface scope: ' + describeInterfaces(JSON.parse(versionScopeKey(base))) + ' -> ' + describeInterfaces(JSON.parse(desiredScopeKey)));
+  }
   const versionId = await createDraftVersion(client, {
     policySetId: set.id, versionNumber: locked.nextVersionNumber, changeSummary: summary, createdBy: opts.userId,
     base: { id: '', version_number: 0, status: 'DRAFT', interface_scope_type: policy.interfaceScope.type, interface_scope_roles: policy.interfaceScope.roles, interface_scope_names: policy.interfaceScope.names },

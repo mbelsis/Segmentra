@@ -10,16 +10,18 @@ import { getDockerCompileInput } from '../../services/swarm.js';
 import { getManagementVlanCidrs, isManagementVlanError } from '../../services/management-vlan.js';
 import { RULE_ORDER_SQL } from '../../lib/policy-editors.js';
 import { isSameProjectRule, sourceSetName } from '../../services/host-projects.js';
-import { loadAddonContext, normalizeAddonIds, withAddons } from '../../services/policy-addons.js';
+import { type AddonSelection, loadAddonContext, deploymentAddons, withAddons } from '../../services/policy-addons.js';
 
 export const policyRenderRouter = Router();
 policyRenderRouter.use(requireAuth);
 
 /** The base version and the add-on versions a preview uses: those of `deploymentId` when given, else today's. */
-async function layersForRender(versionId: string, deploymentId: string | null): Promise<{ baseId: string | null; addonIds: string[] | 'current' }> {
+async function layersForRender(versionId: string, hostId: string, deploymentId: string | null): Promise<{ baseId: string | null; addonIds: AddonSelection }> {
   if (deploymentId && /^[0-9a-f-]{36}$/i.test(deploymentId)) {
-    const d = await pool.query(`SELECT base_policy_version_id, addon_policy_version_ids FROM deployments WHERE id = $1 AND policy_version_id = $2`, [deploymentId, versionId]);
-    if (d.rows[0]) return { baseId: d.rows[0].base_policy_version_id ?? null, addonIds: normalizeAddonIds(d.rows[0].addon_policy_version_ids) };
+    const d = await pool.query(`SELECT d.base_policy_version_id, d.addon_policy_version_ids, dh.applied_addon_version_ids
+      FROM deployments d JOIN deployment_hosts dh ON dh.deployment_id = d.id
+      WHERE d.id = $1 AND d.policy_version_id = $2 AND dh.host_id = $3`, [deploymentId, versionId, hostId]);
+    if (d.rows[0]) return { baseId: d.rows[0].base_policy_version_id ?? null, addonIds: deploymentAddons(d.rows[0]) };
   }
   return { baseId: await currentBaseVersionIdOrNull(pool, versionId), addonIds: 'current' };
 }
@@ -27,7 +29,7 @@ async function layersForRender(versionId: string, deploymentId: string | null): 
 policyRenderRouter.get('/policy-versions/:versionId/render/host/:hostId', requireRole('operator', 'approver', 'admin'), async (req, res) => {
   const { versionId, hostId } = req.params;
 
-  const layers = await layersForRender(versionId, typeof req.query.deploymentId === 'string' ? req.query.deploymentId : null);
+  const layers = await layersForRender(versionId, hostId, typeof req.query.deploymentId === 'string' ? req.query.deploymentId : null);
   const [hostRes, ifRes, vRes, rRes] = await Promise.all([
     pool.query(`SELECT id, hostname, mgmt_ip, ssh_port, ssh_listen_port, firewall_backend FROM hosts WHERE id=$1`, [hostId]),
     pool.query(`SELECT name, role, enabled FROM host_interfaces WHERE host_id=$1`, [hostId]),

@@ -193,6 +193,12 @@ jobs:
 
 The Segmentra server must be reachable from the runner (self-hosted runners for an on-premises install). Segregation of duties is preserved: the CI account only creates drafts, a different person approves them in Segmentra, and deployment is a separate step.
 
+## Export and review checks
+
+- `export --all -d DIR` checks every filename before writing. Names that would coincide after sanitizing or ignoring case abort the batch. Use separate `-o` paths for those sets. A failed HTTP export returns exit code 1, including partial batches. Check the exit code before relying on the directory.
+- YAML and JSON accept `spec.changeSummary` up to 2,000 characters, matching the version editor.
+- A plan lists the old and new interface scope even if the rules are unchanged. Rule differences show same-project restrictions, explicit interface overrides and enabled logging.
+
 ## API
 
 | Endpoint | Role | Purpose |

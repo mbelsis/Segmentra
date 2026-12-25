@@ -14,7 +14,8 @@ import { ansibleRunPrintsMarkers, ansibleRunStarted, parseAnsibleHostMarkers, pa
 
 import { PolicyLayerError, baseVersionProblem, currentBaseVersionId, layeredRuleRows } from '../services/policy-layers.js';
 import { isSameProjectRule, sourceSetName } from '../services/host-projects.js';
-import { addonScopeIssues, addonVersionIdsForDeployment, addonVersionProblem, loadAddonContext, normalizeAddonIds, versionIsAddon, withAddons } from '../services/policy-addons.js';
+import { checkAutomaticRefresh } from '../services/blueprint-auto-update.js';
+import { addonVersionsOfHost, addonScopeIssues, addonVersionIdsForDeployment, addonVersionProblem, loadAddonContext, normalizeAddonIds, versionIsAddon, withAddons } from '../services/policy-addons.js';
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
 import { clampPagination, countHostStatuses, finalDeploymentStatus, hostDeploymentTimeoutMs, isSafeAnsibleUsername, type FinalDeploymentStatus, type HostStatusCounts } from '../lib/deployment-status.js';
@@ -1298,10 +1299,10 @@ export async function createDeploymentRecord(
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, requires_approval, approval_reason, base_policy_version_id, addon_policy_version_ids)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::uuid[])
+      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, automatic_update, requires_approval, approval_reason, base_policy_version_id, addon_policy_version_ids)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$16,$12,$13,$14,$15::uuid[])
        RETURNING *`,
-      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason, basePolicyVersionId, addonPolicyVersionIds]
+      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason, basePolicyVersionId, addonPolicyVersionIds, Boolean(opts.automatic)]
     );
     deployment = rows[0];
     await client.query(
@@ -1867,7 +1868,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
   const inventoryEntries: Array<{ hostId: string; name: string; head: string; tail: string }> = [];
   const ruleFiles: Array<{ name: string; content: string }> = [];
   const hostPolicyHashes: Map<string, string> = new Map(); // host_id -> policy hash
-  const hostPolicyFiles: Map<string, { path: string; ip6Path?: string; backend: FirewallBackend }> = new Map();
+  const hostPolicyFiles: Map<string, { path: string; ip6Path?: string; backend: FirewallBackend; addonIds: string[] }> = new Map();
   writeBundleFile(path.join(bundleDir, 'segmentra-manager.py'), SEGMENTRA_MANAGER_PY);
   const ansibleSecrets = opts.ansible ? new AnsibleSecrets(bundleDir, deploymentId) : null;
 
@@ -2030,6 +2031,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
       }
       hostPolicyFiles.set(h.id, {
         path: policyFileHostPath,
+        addonIds: addonVersionsOfHost(addonCtx, String(h.id)).map((v) => v.versionId),
         ip6Path: ip6PolicyFileHostPath,
         backend: compiled.backend
       });
@@ -2106,6 +2108,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
     bundleDir,
     hostPolicyHashes,
     hostPolicyFiles,
+    automaticUpdate: dep.automatic_update === true,
     hostRows: hostRows.rows as any[],
     warnings,
     cleanupSecrets: () => ansibleSecrets?.cleanup(),
@@ -2338,7 +2341,7 @@ async function executeDeploymentStartInner(
     const executor = executorRes.rows[0]?.value ?? 'ansible';
 
     // Hosts stay PENDING until their own deployment begins (so the stale-timeout only applies to hosts actually running)
-    const { bundleDir, hostPolicyHashes, hostPolicyFiles, hostRows, warnings, cleanupSecrets, ansibleAgentKeys, writeInventory } =
+    const { bundleDir, hostPolicyHashes, hostPolicyFiles, automaticUpdate, hostRows, warnings, cleanupSecrets, ansibleAgentKeys, writeInventory } =
       await generateBundle(deploymentId, { ansible: executor !== 'ssh', readinessCheckedHostIds: opts.readinessCheckedHostIds });
     try {
 
@@ -2487,6 +2490,7 @@ async function executeDeploymentStartInner(
         // (it may have been paused or stopped while we waited for the lock).
         let claimed = false;
         try {
+          if (automaticUpdate) await checkAutomaticRefresh(deploymentId, h.id, hostPolicyFiles.get(h.id)!.addonIds);
           const claim = await pool.query(
             `UPDATE deployment_hosts SET status='RUNNING', started_at=now(), finished_at=NULL, message=NULL
              WHERE deployment_id=$1 AND host_id=$2 AND status='PENDING'
@@ -2549,11 +2553,12 @@ async function executeDeploymentStartInner(
            SET status=$2, finished_at=now(), message=$3, applied_hash=$5, applied_live_hash=$6,
                persistence_status=$7, persistence_method=$8, persistence_message=$9, rollback_performed=$10,
                may_be_applied = may_be_applied OR $11::boolean,
+               applied_addon_version_ids = CASE WHEN $2 = 'SUCCEEDED' THEN $12::uuid[] ELSE NULL END,
                applied_at = CASE WHEN $2 = 'SUCCEEDED' THEN now()
                                  WHEN $11::boolean THEN ${UNKNOWN_OUTCOME_APPLIED_AT_SQL}
                                  ELSE applied_at END
            WHERE deployment_id=$1 AND host_id=$4`,
-          [deploymentId, result.success ? 'SUCCEEDED' : 'FAILED', message, h.id, policyHash, liveHash, persistStatus, persistMethod, persistMessage, !result.success && result.rolledBack === true, sshFailureMayBeApplied(result)]
+          [deploymentId, result.success ? 'SUCCEEDED' : 'FAILED', message, h.id, policyHash, liveHash, persistStatus, persistMethod, persistMessage, !result.success && result.rolledBack === true, sshFailureMayBeApplied(result), policyFile.addonIds]
         );
         } finally {
           await releaseHostLock();
@@ -2633,6 +2638,9 @@ async function executeDeploymentStartInner(
           );
         }
         bundleHostIds = bundleHostIds.filter((id) => !superseded.has(id));
+      }
+      if (automaticUpdate) {
+        for (const id of bundleHostIds) await checkAutomaticRefresh(deploymentId, id, hostPolicyFiles.get(id)!.addonIds);
       }
       // Secrets only now, with the host locks held and right before the playbook (never during the lock wait).
       // No host left (expired, or every host superseded): no secret is written at all.
@@ -2739,9 +2747,9 @@ async function executeDeploymentStartInner(
       if (hostOk) {
         await pool.query(
           `UPDATE deployment_hosts
-           SET status='SUCCEEDED', finished_at=now(), message='ok', applied_hash=$3, applied_at=now()
+           SET status='SUCCEEDED', finished_at=now(), message='ok', applied_hash=$3, applied_at=now(), applied_addon_version_ids=$4::uuid[]
            WHERE deployment_id=$1 AND host_id=$2 AND status <> 'SKIPPED'`,
-          [deploymentId, hostId, hostPolicyHashes.get(hostId) || null]
+          [deploymentId, hostId, hostPolicyHashes.get(hostId) || null, hostPolicyFiles.get(hostId)!.addonIds]
         );
         const baseline = await recordLiveBaseline(deploymentId, deployableHosts.find((h: any) => h.id === hostId), hostPolicyFiles.get(hostId)?.backend);
         if (!baseline.unreachable) {

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 
+import { EXPIRING_SOON_SQL } from '../services/deployment-expiry.js';
 import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 
@@ -223,9 +224,9 @@ dashboardRouter.get('/dashboard/stats', async (_req, res) => {
 
   // Expiring deployments (within 7 days)
   const expiringRes = await pool.query(
-    `SELECT COUNT(*)::int as count FROM deployments
-     WHERE expires_at IS NOT NULL AND expires_at <= now() + interval '7 days' AND expired = false
-     AND status IN ('SUCCEEDED', 'PARTIAL')`
+    `SELECT COUNT(*)::int as count FROM deployments d
+     WHERE d.expires_at > now() AND d.expires_at <= now() + interval '7 days' AND d.expired = false
+     AND ${EXPIRING_SOON_SQL('d')}`
   );
   const expiringDeployments = expiringRes.rows[0].count;
 

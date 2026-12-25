@@ -4,7 +4,7 @@ An overview of the path from an empty installation to enforced firewall rules. F
 
 ## The whole flow
 
-Segmentra never changes a firewall on its own. Every change goes through the same path, and **nothing is deployed automatically after an approval**: a person has to create and start the deployment (or schedule it).
+Normally a person creates and starts or schedules a deployment after approval. An admin can enable automatic updates on a project template. Segmentra then creates eligible deployments and schedules those that need no further approval. Time-limited policies, expired removals and changed add-on membership require a manual deployment. Scheduled expiry actions also run automatically.
 
 ```
 1 Build the inventory  ->  2 Policy set + scope  ->  3 Version + rules  ->  4 Approval  ->  5 Deployment  ->  6 Verify & operate
@@ -23,7 +23,7 @@ A policy set decides **where** its rules apply: all hosts with certain **tags**,
 Each change is a new version. Add allow/deny rules (direction, protocol, ports, source; on gateways also FORWARD rules with a destination or IoT device). Before asking for approval you can check the effect with **Policy Impact Analysis**, **Troubleshoot** (would this traffic be allowed?) and the **Security Audit** for risky rules.
 
 **4. Request approval** (*Submit for Approval*, then *Approvals*)
-The author submits the version with an optional reason; it becomes `PENDING_APPROVAL` and read-only. A second person with the `approver` or `admin` role (never the author) reviews the rules and either approves or rejects with a reason. A rejected version is fixed and resubmitted; the author sees the outcome on the Dashboard and next to the policy set. Everything is written to the audit log, and the **notification channels** (Slack or webhook) can alert reviewers and authors.
+The author submits the version with an optional reason; it becomes `PENDING_APPROVAL` and read-only. An `approver` or `admin` reviews the rules and approves or rejects with a reason. By default a different person must approve. Administrators can enable self-approval. A rejected version is fixed and resubmitted; the author sees the outcome on the Dashboard and next to the policy set. Everything is written to the audit log, and the **notification channels** (Slack or webhook) can alert reviewers and authors.
 
 **5. Deploy it: a separate, manual step** (*Deployments*)
 After approval the version is only `APPROVED`; no rule is on any host yet. An operator or admin then:

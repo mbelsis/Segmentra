@@ -2,7 +2,8 @@ import { currentBaseVersionIdOrNull, layeredRuleRows } from './policy-layers.js'
 import { addonRowsForHost, loadAddonContext } from './policy-addons.js';
 import { createHash } from 'node:crypto';
 
-import { parseRuleAddresses } from '@segmentra/compiler';
+import { getDockerCompileInput, swarmBaselineMatch } from './swarm.js';
+import { managementSshPort, parseRuleAddresses } from '@segmentra/compiler';
 
 import { pool } from '../db/pool.js';
 import { createDestinationResolver, getProtectedDestinations } from './forward-rules.js';
@@ -217,11 +218,6 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
   const session = sessions[0];
   if (session.status !== undefined && !['COLLECTING', 'COMPLETED'].includes(session.status)) throw notAnalyzable(session.status);
 
-  // Get policy rules
-  const { rows: ownRules } = await pool.query(
-    `SELECT * FROM policy_rules WHERE policy_version_id = $1 ORDER BY order_index ASC, id ASC`,
-    [session.policy_version_id]
-  );
   // Verdicts are judged against what a deployment would enforce: the base set's rules first (policy layering).
   const rules = await layeredRuleRows(pool, String(session.policy_version_id), await currentBaseVersionIdOrNull(pool, String(session.policy_version_id)));
   // ...and the add-on policies the tested host is in scope of.
@@ -231,7 +227,7 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
     [session.policy_version_id]
   );
   const v = versionRows[0] ?? {};
-  const rulesChangedSinceTest = session.rules_hash ? session.rules_hash !== testedRulesHash(v, ownRules) : null;
+  const rulesChangedSinceTest = session.rules_hash ? session.rules_hash !== testedRulesHash(v, rules) : null;
   // Same mapping as the deployment compile: anything but ALL_INTERFACES / INTERFACE_NAME is INTERFACE_ROLE.
   const policyScope: Scope =
     v.interface_scope_type === 'ALL_INTERFACES'
@@ -240,7 +236,7 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
         ? { type: 'INTERFACE_NAME', names: (v.interface_scope_names ?? []) as string[] }
         : { type: 'INTERFACE_ROLE', roles: (v.interface_scope_roles ?? []) as string[] };
 
-  const { rows: hostRows } = await pool.query(`SELECT ssh_port, mgmt_ip FROM hosts WHERE id = $1`, [session.host_id]);
+  const { rows: hostRows } = await pool.query(`SELECT ssh_port, ssh_listen_port, mgmt_ip FROM hosts WHERE id = $1`, [session.host_id]);
   const { rows: ifRows } = await pool.query(`SELECT name, role, enabled FROM host_interfaces WHERE host_id = $1`, [session.host_id]);
   const interfaces = ifRows.map((i: any) => ({ name: String(i.name), role: String(i.role ?? ''), enabled: !!i.enabled }));
 
@@ -265,7 +261,8 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
   // Baseline of every compiled policy (see packages/compiler): SSH from the management sources
   // (incl. the per-family "any" fallbacks) is always allowed before any policy rule, and outbound
   // traffic is allowed by default.
-  const sshPort = Number(hostRows[0]?.ssh_port) || 22;
+  const sshPort = managementSshPort({ sshPort: hostRows[0]?.ssh_port, sshListenPort: hostRows[0]?.ssh_listen_port });
+  const { swarm } = await getDockerCompileInput(session.host_id);
   const { rows: mgmtRows } = await pool.query(
     `SELECT v.subnet FROM system_settings s JOIN vlans v ON v.id::text = s.value WHERE s.key = 'management_vlan_id'`
   );
@@ -291,6 +288,16 @@ export async function analyzePolicyTest(sessionId: string): Promise<AnalysisResu
 
     if (isMgmtSsh(flow)) {
       result.matchedFlows.push({ flow, matchedRule: { comment: 'baseline: management SSH (always allowed)' }, expectedAction: 'ALLOW' });
+      result.summary.matched++;
+      continue;
+    }
+
+    const swarmRule = flow.direction === 'FORWARD' ? null : swarmBaselineMatch(
+      swarm, flow.direction === 'IN' ? 'in' : 'out', flow.direction === 'IN' ? flow.sourceIp : flow.destinationIp,
+      flow.protocol, flow.destinationPort ?? null
+    );
+    if (swarmRule) {
+      result.matchedFlows.push({ flow, matchedRule: { comment: 'baseline: ' + swarmRule }, expectedAction: 'ALLOW' });
       result.summary.matched++;
       continue;
     }
