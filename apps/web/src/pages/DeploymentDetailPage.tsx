@@ -211,7 +211,7 @@ export function DeploymentDetailPage() {
             <button
               className="btn-small"
               style={{ background: '#8b6914', color: 'white' }}
-              onClick={() => runAction(() => api.approveDeployment(deployment.id), 'Approve this deployment so it can be started?')}
+              onClick={() => runAction(() => api.approveDeployment(deployment.id, deployment.approval_reason ?? null), 'Approve this deployment so it can be started?')}
             >
               Approve
             </button>

@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
+import { databaseMismatch, runSql } from '../lib/test-database.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const apiBase = process.env.SEGMENTRA_API ?? 'http://localhost:8080/api';
@@ -51,8 +52,6 @@ function forgetHostKey(port) {
   if (readFileSync(kh, 'utf8') !== readFileSync(tmp, 'utf8')) writeFileSync(kh, readFileSync(tmp));
   rmSync(dirname(tmp), { recursive: true, force: true });
 }
-const dbContainer = () => (docker('ps', '--format', '{{.Names}}').stdout.split('\n').find((n) => /segmentra.*db/i.test(n) && !/swarm/.test(n)) ?? '').trim();
-const psql = (sql) => spawnSync('docker', ['exec', dbContainer(), 'psql', '-U', 'segmentra', '-d', 'segmentra', '-tAc', sql], { encoding: 'utf8' });
 
 async function main() {
   if (docker('info').status !== 0) throw new Error('Docker is not available');
@@ -215,7 +214,7 @@ async function main() {
     for (const a of leftovers.filter((x) => /^(plc-line|sensor|cov-nogw|cov-noip)-/.test(x.name) && x.name.endsWith(suffix))) await raw('DELETE', `/iot-assets/${a.id}`, { token: op });
     for (const c of [GW, D1, D2]) docker('rm', '-f', '-v', c);
     docker('network', 'rm', NET);
-    if (ouiInserted && dbContainer()) psql(`DELETE FROM oui_vendors WHERE vendor = '${FIXTURE_VENDOR}'`);
+    if (ouiInserted && !(await databaseMismatch(apiBase, admin))) runSql(`DELETE FROM oui_vendors WHERE vendor = '${FIXTURE_VENDOR}'`);
     // the lab's SSH host key is new each run: forget the entry Segmentra recorded for the test port. Work on a copy:
     // `ssh-keygen -R` would overwrite the user's known_hosts.old backup.
     forgetHostKey(SSH_PORT);

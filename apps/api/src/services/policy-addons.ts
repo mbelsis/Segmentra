@@ -21,6 +21,7 @@
  */
 import { addDestinationSets, destinationSetName } from './forward-rules.js';
 import { isSameProjectRule, sameProjectSets, sourceSetName } from './host-projects.js';
+import { lockPolicyLayering } from './policy-layers.js';
 
 type Queryable = { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> };
 
@@ -375,6 +376,7 @@ export class AddonPolicyError extends Error {
 export async function assertAddonAllowed(db: Queryable, policySetId: string | null, baseSetId: string | null): Promise<void> {
   if (baseSetId) throw new AddonPolicyError('addon_policy_invalid', 'An add-on policy cannot build on a base policy set. Remove the base first.');
   if (!policySetId) return;
+  await lockPolicyLayering(db);
   const { rows } = await db.query(
     `SELECT ps.blueprint_id,
             (SELECT count(*)::int FROM policy_sets d WHERE d.base_policy_set_id = ps.id) AS dependents,

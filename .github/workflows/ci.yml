@@ -1,0 +1,51 @@
+# Build, lint and tests for every pull request and every push to main. The suites that need lab hosts, a Kubernetes
+# cluster or virtual machines are run by hand (see tests/README.md).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run lint
+      - name: Third-party notices are up to date
+        run: npm run licenses:check
+      - name: Unit and regression tests
+        run: node --test tests/*.test.mjs
+
+  database:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Migrations and routes against a real PostgreSQL
+        run: npm run test:integration:audit-2026-12-28

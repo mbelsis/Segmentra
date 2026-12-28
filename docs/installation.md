@@ -592,7 +592,7 @@ docker compose up -d        # production: the API re-runs migrations + seed on s
 | `SEGMENTRA_TEMPLATE_AUTO_UPDATE_INTERVAL_MINUTES` | No | `5` | How often project templates with automatic updates turned on (admin, per project template) deploy to new servers and out-of-date address lists. `0` = never run automatically. 1–1440. |
 | `SEGMENTRA_DRIFT_CHECK_INTERVAL_MINUTES` | No | off | Scheduled drift detection: a read-only SSH check of every host with a deployed policy, this often (5 to 10080 minutes). Not set or `0`: only the on-demand checks run |
 | `SEGMENTRA_METRICS_TOKEN` | No | off | Turns on `GET /api/metrics` (Prometheus text format, counts only) for scrapers that send this value as a bearer token; at least 16 characters |
-| `SEGMENTRA_SMTP_URL` | No | - | SMTP server for email notification channels: `smtp://user:pass@host:587` (STARTTLS required) or `smtps://host:465` |
+| `SEGMENTRA_SMTP_URL` | No | - | SMTP server for email notification channels: `smtp://user:pass@host:587` (STARTTLS required) or `smtps://host:465`. Options in the query string that change TLS (such as `?ignoreTLS=true`) are ignored; use `SEGMENTRA_SMTP_ALLOW_PLAINTEXT` |
 | `SEGMENTRA_SMTP_FROM` | No | - | Sender address of notification emails, e.g. `Segmentra <segmentra@example.com>` |
 | `SEGMENTRA_SMTP_ALLOW_PLAINTEXT` | No | `false` | `true` lets `smtp://` send without STARTTLS, for a relay on a trusted network that offers no TLS |
 

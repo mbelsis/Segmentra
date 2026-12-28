@@ -45,8 +45,9 @@ export function autoUpdateIntervalMinutes(raw = process.env.SEGMENTRA_TEMPLATE_A
 /**
  * Called under the executor's host lock. A queued job may have waited for approval
  * or another deployment. Never supersede a temporary policy or undo its removal.
+ * Returns why this host must be left out, or null. The other hosts of the update go ahead.
  */
-export async function checkAutomaticRefresh(deploymentId: string, hostId: string, compiledAddons: string[]): Promise<void> {
+export async function automaticRefreshProblem(deploymentId: string, hostId: string, compiledAddons: string[]): Promise<string | null> {
   const { rows } = await pool.query(
     `SELECT d.expires_at, dh.expiry_status, dh.applied_addon_version_ids, d.addon_policy_version_ids,
             d.base_policy_version_id IS NOT DISTINCT FROM job.base_policy_version_id AS same_base,
@@ -66,8 +67,9 @@ export async function checkAutomaticRefresh(deploymentId: string, hostId: string
   const last = rows[0];
   if (last && (last.expires_at || last.expiry_status === 'REMOVED' || !last.same_template || !last.compatible_version
       || !last.same_base || !sameAppliedAddons(last.applied_addon_version_ids, last.addon_policy_version_ids, compiledAddons))) {
-    throw new Error('Automatic update stopped because the last policy is temporary, removed or has different layers. Review the host and deploy manually.');
+    return 'Automatic update stopped because the last policy is temporary, removed or has different layers. Review the host and deploy manually.';
   }
+  return null;
 }
 
 export interface AutoUpdateJob {

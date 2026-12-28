@@ -3,12 +3,12 @@
 // (default http://localhost:8080/api, admin/admin123; see SEGMENTRA_API, SEGMENTRA_ADMIN_USER, SEGMENTRA_ADMIN_PASSWORD):
 //   - troubleshoot: the effective policy of a host after its version is archived, and after expiry REMOVE
 //   - host lock + restore guard: mutual exclusion per host, and "did a deployment succeed since the session started?"
-// The Docker database container (name matches /segmentra.*db/) is used to seed deployment rows. It leaves its users, host,
+// The API's own database (tests/lib/test-database.mjs) is used to seed deployment rows. It leaves its users, host,
 // policy set and deployment rows in the development database.
-import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
+import { databaseMismatch, psql, testDatabaseUrl } from '../lib/test-database.mjs';
 
 const apiBase = process.env.SEGMENTRA_API ?? 'http://localhost:8080/api';
 const adminUser = process.env.SEGMENTRA_ADMIN_USER ?? 'admin';
@@ -29,12 +29,11 @@ async function ensureUser(admin, username, role) {
   await raw('POST', '/admin/users', { token: admin, body: { username, displayName: username, password: 'ReviewFix-pass-123!', roles: [role], isActive: true } });
   return login(username, 'ReviewFix-pass-123!');
 }
-const dbContainer = () => (spawnSync('docker', ['ps', '--format', '{{.Names}}'], { encoding: 'utf8' }).stdout.split('\n').find((n) => /segmentra.*db/i.test(n) && !/swarm/.test(n)) ?? '').trim();
-const psql = (sql) => { const r = spawnSync('docker', ['exec', dbContainer(), 'psql', '-U', 'segmentra', '-d', 'segmentra', '-tAc', sql], { encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
 
 async function main() {
-  if (!dbContainer()) throw new Error('the Segmentra database container was not found');
   const admin = await login(adminUser, adminPass);
+  const mismatch = await databaseMismatch(apiBase, admin);
+  if (mismatch) throw new Error(mismatch);
   const op = await ensureUser(admin, 'rf-operator', 'operator');
   const appr = await ensureUser(admin, 'rf-approver', 'approver');
 
@@ -47,7 +46,7 @@ async function main() {
   await api('POST', `/policy-versions/${v.id}/rules`, { token: op, body: { orderIndex: 10, direction: 'IN', action: 'ALLOW', protocol: 'tcp', ports: '8443', sourceType: 'CIDR', sourceValue: '10.9.0.0/16', logMode: 'NONE', usePolicyInterfaceScope: true, comment: 'rf' } });
   await api('POST', `/policy-versions/${v.id}/submit-approval`, { token: op, body: {} });
   await api('POST', `/policy-versions/${v.id}/approve`, { token: appr, body: {} });
-  const depId = psql(`INSERT INTO deployments (policy_version_id, mode, target_query, status, finished_at) VALUES ('${v.id}', 'FULL', '{}'::jsonb, 'SUCCEEDED', now() - interval '1 minute') RETURNING id`).split('\n')[0];
+  const depId = psql(`INSERT INTO deployments (policy_version_id, mode, target_query, status, finished_at, created_by) VALUES ('${v.id}', 'FULL', '{}'::jsonb, 'SUCCEEDED', now() - interval '1 minute', (SELECT id FROM users WHERE username = 'rf-operator')) RETURNING id`).split('\n')[0];
   psql(`INSERT INTO deployment_hosts (deployment_id, host_id, status, finished_at) VALUES ('${depId}', '${host.id}', 'SUCCEEDED', now() - interval '1 minute')`);
 
   const sim = async (src = '10.9.1.1') => (await api('POST', '/troubleshoot/simulate-communication', { token: op, body: { sourceIp: src, destIp: ip, destPort: 8443, protocol: 'tcp' } }));
@@ -114,7 +113,7 @@ async function main() {
   }
 
   console.log('\nHost lock and restore guard');
-  process.env.DATABASE_URL ??= 'postgres://segmentra:segmentra@127.0.0.1:15432/segmentra';
+  process.env.DATABASE_URL = testDatabaseUrl();
   process.env.JWT_SECRET ??= 'x'.repeat(40);
   const lock = await import(pathToFileURL(resolve(root, 'apps/api/dist/services/host-lock.js')).href);
   const { pool } = await import(pathToFileURL(resolve(root, 'apps/api/dist/db/pool.js')).href);

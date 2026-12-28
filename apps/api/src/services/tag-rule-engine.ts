@@ -803,10 +803,14 @@ export async function previewCriteria(criteria: TagRuleCriteria): Promise<Array<
   return hosts.filter((h) => evaluateCriteria(criteria, h, matcher)).map((h) => ({ id: h.id, hostname: h.hostname }));
 }
 
-/** Remove every host_tags row a rule assigned (used when a rule is disabled, retargeted or deleted). */
-export async function removeRuleAssignedTags(ruleId: string, db: Pick<PoolClient, 'query'> = pool): Promise<number> {
-  const { rowCount } = await db.query(`DELETE FROM host_tags WHERE source = 'rule' AND source_rule_id = $1`, [ruleId]);
-  await db.query(`UPDATE tag_rule_results SET matched = false, evaluated_at = now() WHERE tag_rule_id = $1`, [ruleId]);
+/**
+ * Remove every host_tags row a rule assigned (used when a rule is disabled, retargeted or deleted), or only those of
+ * disabled hosts, which a re-evaluation does not look at (used when its criteria change).
+ */
+export async function removeRuleAssignedTags(ruleId: string, db: Pick<PoolClient, 'query'> = pool, opts: { disabledHostsOnly?: boolean } = {}): Promise<number> {
+  const only = opts.disabledHostsOnly ? ` AND host_id IN (SELECT id FROM hosts WHERE enabled = false)` : '';
+  const { rowCount } = await db.query(`DELETE FROM host_tags WHERE source = 'rule' AND source_rule_id = $1${only}`, [ruleId]);
+  await db.query(`UPDATE tag_rule_results SET matched = false, evaluated_at = now() WHERE tag_rule_id = $1${only}`, [ruleId]);
   return rowCount ?? 0;
 }
 

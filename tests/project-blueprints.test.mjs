@@ -105,7 +105,7 @@ test('generate reuses the policy import and never approves or deploys; routes ar
   const svc = fs.readFileSync(new URL('../apps/api/dist/services/project-blueprints.js', import.meta.url), 'utf8');
   assert.match(svc, /applyPolicy\(client, policy, \{ userId: opts\.userId, updateScope: false/);
   // (the overview reads deployments.approved_by to show "waits for approval"; it writes none of these)
-  assert.ok(!/approved_at|approved_by\s*=|approved_rules_hash|INSERT INTO deployments|UPDATE (policy_versions|deployments)/.test(svc), 'no approval and no deployment in the service');
+  assert.ok(!/approved_at|approved_by\s*=|approved_rules_hash\s*=|INSERT INTO deployments|UPDATE (policy_versions|deployments)/.test(svc), 'no approval and no deployment in the service');
   assert.match(svc, /ruleTagScopeGuard\(client\)/, 'non-admins go through the credential-scope guard');
   assert.match(svc, /credentialScopedIds\('TAG'/);
   const routes = fs.readFileSync(new URL('../apps/api/dist/routes/project-blueprints.js', import.meta.url), 'utf8');

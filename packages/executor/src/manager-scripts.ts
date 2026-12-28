@@ -251,18 +251,23 @@ def ensure_reload_safe():
         if fw('--direct', option) != fw('--direct', option, permanent=True):
             raise RuntimeError('firewalld has unsaved direct rules; refusing reload')
 
+def drop_unused_ufw_chains():
+    # A reload leaves chains it does not know about: SEGMENTRA-FWD after a policy without FORWARD rules, all of them once
+    # Segmentra's block is gone. Nothing jumps to them any more, but they would count as a difference from the saved rules.
+    for path, tool in zip(UFW_FILES, ('iptables', 'ip6tables')):
+        saved = block(path.read_text())
+        for chain in ('SEGMENTRA-IN', 'SEGMENTRA-OUT', 'SEGMENTRA-FWD'):
+            if not re.search('^:' + chain + ' ', saved, re.M):
+                run(tool, '-F', chain, optional=True)
+                run(tool, '-X', chain, optional=True)
+
 def restore_state(backend, state):
     if backend == 'ufw':
         changes = [(path, replace_block(path.read_text(), state[str(path)])) for path in UFW_FILES]
         for path, content in changes:
             atomic(path, content)
         run('ufw', 'reload')
-        # A reload leaves chains it does not know about. Without Segmentra's block nothing jumps to them, so delete them.
-        for path, tool in zip(UFW_FILES, ('iptables', 'ip6tables')):
-            if not state[str(path)]:
-                for chain in ('SEGMENTRA-IN', 'SEGMENTRA-OUT', 'SEGMENTRA-FWD'):
-                    run(tool, '-F', chain, optional=True)
-                    run(tool, '-X', chain, optional=True)
+        drop_unused_ufw_chains()
     else:
         for name in NAMES:
             path = POLICY_DIR / (name + '.xml')
@@ -291,6 +296,7 @@ def apply_policy(backend, policy):
         for path, content in changes:
             atomic(path, content)
         run('ufw', 'reload')
+        drop_unused_ufw_chains()
     else:
         policies = policy['policies']
         if not set(policies).issubset(NAMES) or not {'segmentra-in', 'segmentra-out'}.issubset(policies):

@@ -344,13 +344,14 @@ export function DeploymentsPage() {
     }
   }
 
-  async function approveDeployment(deploymentId: string) {
-    if (!confirm('Approve this deployment so it can be started?')) return;
+  async function approveDeployment(deploymentId: string, shownReason: string | null) {
+    if (!confirm(`Approve this deployment so it can be started?${shownReason ? `\n\nWhy an approval is needed:\n${shownReason}` : ''}`)) return;
     try {
-      await api.approveDeployment(deploymentId);
+      await api.approveDeployment(deploymentId, shownReason);
       loadDeployments();
     } catch (e: any) {
       setError(errorMessage(e));
+      loadDeployments(); // the reason may have changed (409 approval_scope_changed)
     }
   }
 
@@ -996,7 +997,7 @@ export function DeploymentsPage() {
                 <td>
                   <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                     {canApprove && d.requires_approval && !d.approved_by && ['QUEUED', 'SCHEDULED'].includes(d.status) && (
-                      <button onClick={() => approveDeployment(d.id)} className="btn-small" style={{ background: '#8b6914', color: 'white' }}>Approve</button>
+                      <button onClick={() => approveDeployment(d.id, d.approval_reason ?? null)} className="btn-small" style={{ background: '#8b6914', color: 'white' }}>Approve</button>
                     )}
                     {canOperate && d.status === 'QUEUED' && (
                       <button

@@ -178,6 +178,10 @@ export function buildCommonSshOptions(host: SshTarget, knownHostsPath?: string):
   const kh = resolveKnownHosts(knownHostsPath);
   const opts = [
     '-o', `UserKnownHostsFile=${kh.path}`,
+    // Always a new connection: with ControlMaster in the user's ssh config, the "can I still log in?" check after an apply
+    // would run over the connection that was open before the new rules.
+    '-o', 'ControlMaster=no',
+    '-o', 'ControlPath=none',
     '-o', `StrictHostKeyChecking=${kh.strict ? 'yes' : 'accept-new'}`,
     '-o', 'LogLevel=ERROR',
     '-o', 'ConnectTimeout=15',

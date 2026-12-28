@@ -187,7 +187,7 @@ function riskDb(rule, extra = {}) {
   return stubDb((sql) => {
     if (/FROM policy_versions/.test(sql)) return { rows: [{ interface_scope_type: 'INTERFACE_ROLE' }] };
     if (/FROM policy_rules/.test(sql)) return { rows: [{ action: 'ALLOW', protocol: 'tcp', ports: '443', source_type: 'CIDR', source_value: '10.1.2.0/24', direction: 'IN', destination_type: null, destination_value: null, ...rule }] };
-    if (/SELECT DISTINCT ssh_port FROM hosts WHERE enabled/.test(sql)) return { rows: (extra.sshPorts ?? []).map((p) => ({ ssh_port: p })) };
+    if (/SELECT DISTINCT p AS ssh_port FROM hosts/.test(sql)) return { rows: (extra.sshPorts ?? []).map((p) => ({ ssh_port: p })) };
     if (/SELECT subnet FROM vlans WHERE id = \$1::uuid/.test(sql)) return { rows: [{ subnet: extra.vlanSubnet ?? '10.0.0.0/8' }] };
     if (/JOIN host_tags ht/.test(sql)) return { rows: (extra.tagAddresses ?? []).map((ip) => ({ ip })) };
     if (/management_vlan_id/.test(sql)) return { rows: [] };

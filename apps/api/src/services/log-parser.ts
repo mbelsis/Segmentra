@@ -293,8 +293,10 @@ function parseLogLine(rawLine: string): ParsedLogEntry | null {
 
   const label = (ruleLabel ?? '').toLowerCase();
   // iptables log prefixes are truncated to 29 chars ("FW-AUDIT: ALLOW: establishe").
-  const established = label.startsWith('establish');
-  const loopback = label === 'loopback' || inIf === 'lo' || outIf === 'lo';
+  // Only the baseline rules write "ALLOW: <label>" with a colon; a policy rule's comment follows the action directly.
+  const baseline = /^(?:FW-AUDIT|SEGMENTRA):\s*(?:ALLOW|ACCEPT):/.test(afterPrefix);
+  const established = baseline && label.startsWith('establish');
+  const loopback = (baseline && label === 'loopback') || inIf === 'lo' || outIf === 'lo';
 
   return {
     timestamp,

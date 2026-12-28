@@ -145,6 +145,35 @@ try {
     assert.equal(removed.success, true, JSON.stringify(removed));
     assert.equal(removed.persistence?.status, 'removed', JSON.stringify(removed));
     assert.equal(JSON.parse(command('read')).present, false);
+
+    // A policy without FORWARD rules after one with them: the forward chain must not stay behind (the apply was refused).
+    if (backend === 'ufw') {
+      const forward = { orderIndex: 2, direction: 'FORWARD', action: 'ALLOW', protocol: 'tcp', ports: '502', sourceType: 'CIDR', sourceValue: '10.1.0.0/24', destinationType: 'CIDR', destinationValue: '10.2.0.0/24', destination: { kind: 'CIDR' }, remote: { kind: 'CIDR' }, usePolicyInterfaceScope: true, logMode: 'NONE' };
+      const plain = input(backend);
+      const chains = () => docker('exec', container, 'sh', '-c', 'iptables -S | grep -c -- "SEGMENTRA-FWD" || true');
+      writeFileSync(policyFilePath, compileHostPolicy({ ...plain, rules: [...plain.rules, forward] }).text, { mode: 0o600 });
+      await deploy();
+      assert.notEqual(chains(), '0');
+      writeFileSync(policyFilePath, compileHostPolicy(plain).text, { mode: 0o600 });
+      await deploy();
+      assert.equal(chains(), '0');
+    }
+
+    // An expiry removal through the wrong backend (it was changed in the inventory) must fail, not report success.
+    if (backend === 'ufw') {
+      const wrong = await removeSegmentraPolicy({ ...host, backend: 'nftables' }, { ...sshOptions, verifyNothingLeft: true });
+      assert.equal(wrong.success, false, JSON.stringify(wrong));
+      assert.match(wrong.stderr, /still active on the host in another firewall backend: .*ufw/);
+      assert.equal(JSON.parse(command('read')).present, true);
+      const right = await removeSegmentraPolicy(host, { ...sshOptions, verifyNothingLeft: true });
+      assert.equal(right.success, true, JSON.stringify(right));
+      assert.equal(JSON.parse(command('read')).present, false);
+      report(container, `${backend}: forward-chain cleanup and removal verification passed`);
+    } else {
+      await deploy();
+      const right = await removeSegmentraPolicy(host, { ...sshOptions, verifyNothingLeft: true });
+      assert.equal(right.success, true, JSON.stringify(right));
+    }
     // Once Segmentra is removed, native administrator allows govern traffic again.
     if (backend === 'firewalld') {
       docker('exec', container, 'firewall-cmd', '--permanent', '--zone=public', '--add-port=5433/tcp');

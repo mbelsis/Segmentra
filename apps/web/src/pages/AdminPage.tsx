@@ -192,6 +192,9 @@ export function AdminPage() {
 
   // Management VLAN setting
   const [managementVlan, setManagementVlan] = useState<any>(null);
+  // Saving a setting that was never loaded would replace it with the form's defaults.
+  const [mgmtVlanError, setMgmtVlanError] = useState<string | null>('');
+  const [ldapError, setLdapError] = useState<string | null>('');
   const [vlans, setVlans] = useState<any[]>([]);
   const [selectedManagementVlanId, setSelectedManagementVlanId] = useState<string>('');
 
@@ -209,19 +212,25 @@ export function AdminPage() {
 
   async function loadData() {
     try {
-      const [ldapRes, sshRes, executorRes, mgmtVlanRes, vlansRes] = await Promise.all([
-        api.ldapSettings().catch(() => ({ ldapSettings: null })),
+      const [ldapRes, sshRes, executorRes, mgmtVlanRes] = await Promise.all([
+        api.ldapSettings().then(
+          (r) => ({ ok: true as const, ldapSettings: r.ldapSettings }),
+          (e: any) => ({ ok: false as const, error: String(e?.message ?? e) })
+        ),
         api.sshCredentials().catch(() => ({ sshCredentials: [] })),
         api.executorSetting().then(
           (r) => ({ ok: true as const, executor: r.executor }),
           (e: any) => ({ ok: false as const, error: String(e?.message ?? e) })
         ),
-        api.managementVlanSetting().catch(() => ({ managementVlan: null })),
-        api.vlans().catch(() => ({ vlans: [] }))
+        Promise.all([api.managementVlanSetting(), api.vlans()]).then(
+          ([m, v]) => ({ ok: true as const, managementVlan: m.managementVlan, vlans: v.vlans }),
+          (e: any) => ({ ok: false as const, error: String(e?.message ?? e) })
+        )
       ]);
       
-      const ldapSettings = ldapRes.ldapSettings;
-      setLdap(ldapSettings);
+      const ldapSettings = ldapRes.ok ? ldapRes.ldapSettings : null;
+      setLdapError(ldapRes.ok ? null : `Could not load the current directory settings: ${ldapRes.error}`);
+      if (ldapRes.ok) setLdap(ldapSettings);
       api.groupMaps().then((r) => setGroupMaps(r.maps || [])).catch(() => setGroupMaps([]));
       
       if (ldapSettings) {
@@ -248,9 +257,14 @@ export function AdminPage() {
         setExecutorError(`Could not load the current executor setting: ${executorRes.error}`);
       }
       
-      setManagementVlan(mgmtVlanRes.managementVlan);
-      setVlans(vlansRes.vlans || []);
-      setSelectedManagementVlanId(mgmtVlanRes.managementVlan?.id || '');
+      if (mgmtVlanRes.ok) {
+        setManagementVlan(mgmtVlanRes.managementVlan);
+        setVlans(mgmtVlanRes.vlans || []);
+        setSelectedManagementVlanId(mgmtVlanRes.managementVlan?.id || '');
+        setMgmtVlanError(null);
+      } else {
+        setMgmtVlanError(`Could not load the current management VLAN: ${mgmtVlanRes.error}`);
+      }
 
       // Load users
       try {
@@ -891,7 +905,10 @@ export function AdminPage() {
         <p style={{ marginBottom: 20, color: '#666', fontSize: '0.9em' }}>
           Every deployed ruleset keeps SSH to the host open so that Segmentra and administrators are never locked out. With a management VLAN, SSH (each host's SSH port) is allowed from that VLAN's subnet, regardless of other firewall rules. With no management VLAN, SSH is allowed from any source.
         </p>
-        {!managementVlan && (
+        {mgmtVlanError && (
+          <div className="error-banner">{mgmtVlanError} <button type="button" className="btn-small" onClick={() => loadData()}>Retry</button></div>
+        )}
+        {!managementVlan && mgmtVlanError === null && (
           <div style={{ marginBottom: 16, padding: 10, background: '#fff3cd', borderRadius: 4, fontSize: '0.9em' }}>
             ⚠️ No management VLAN is set. Deployed hosts accept SSH on their SSH port from <strong>any source</strong>. Select a VLAN to limit SSH to the management network.
           </div>
@@ -913,7 +930,7 @@ export function AdminPage() {
               ))}
             </select>
             <small>
-              {managementVlan
+              {mgmtVlanError !== null ? 'Current: not loaded.' : managementVlan
                 ? `Current: ${managementVlan.name} (VLAN ${managementVlan.vlan_tag})${managementVlan.subnet ? ` - Subnet: ${managementVlan.subnet}` : ' - No subnet configured'}`
                 : 'Current: none. SSH is allowed from any source.'}
               {' '}Changes apply to a host with its next deployment.
@@ -935,7 +952,8 @@ export function AdminPage() {
           <button
             onClick={saveManagementVlanSetting}
             className="btn-primary"
-            disabled={loading}
+            disabled={loading || mgmtVlanError !== null}
+            title={mgmtVlanError !== null ? 'Current setting has not been loaded' : undefined}
           >
             {loading ? 'Saving...' : 'Save Management VLAN Setting'}
           </button>
@@ -952,6 +970,9 @@ export function AdminPage() {
       {/* LDAP Settings */}
       <div className="card">
         <h3>LDAP / Active Directory Settings</h3>
+        {ldapError && (
+          <div className="error-banner">{ldapError} <button type="button" className="btn-small" onClick={() => loadData()}>Retry</button></div>
+        )}
         {ldap && (
           <div style={{
             background: '#f5f5f5',
@@ -1098,7 +1119,8 @@ export function AdminPage() {
           <button
             onClick={saveLdapSettings}
             className="btn-primary"
-            disabled={loading || !url.trim() || !baseDn.trim()}
+            disabled={loading || ldapError !== null || !url.trim() || !baseDn.trim()}
+            title={ldapError !== null ? 'Current settings have not been loaded' : undefined}
           >
             {loading ? 'Saving...' : 'Save LDAP Settings'}
           </button>

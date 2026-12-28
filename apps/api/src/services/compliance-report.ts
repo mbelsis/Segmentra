@@ -250,8 +250,10 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
   }
 
   return {
-    inventory: { hostsTotal: hosts.length, hostsEnabled: enabled.length, managed: managed.length, unmanaged: unmanaged.length, stale: stale.length, byBackend, hosts: cap(hostRows) },
-    policy: { policySets: sets.length, withApproved: sets.filter((s) => s.approved_versions > 0).length, versionsByStatus, notReviewed: cap(notReviewed), reviewDays: p.reviewDays },
+    inventory: { hostsTotal: hosts.length, hostsEnabled: enabled.length, managed: managed.length, unmanaged: unmanaged.length, stale: stale.length, byBackend, hosts: cap(hostRows),
+      // Lists of their own: the first 500 hosts by name may hold none of them.
+      unmanagedHosts: cap(hostRows.filter((h) => h.state === 'unmanaged')), staleHosts: cap(hostRows.filter((h) => h.state === 'stale')) },
+    policy: { policySets: sets.length, withApproved: sets.filter((s) => s.approved_versions > 0).length, versionsByStatus, notReviewed: cap(notReviewed), notReviewedCount: notReviewed.length, reviewDays: p.reviewDays },
     changes: {
       versionsTouched: changes.length, approvedInPeriod: approvedInPeriod.length,
       rejectedInPeriod: changes.filter((c) => c.rejected_at && new Date(c.rejected_at) >= p.from && new Date(c.rejected_at) <= p.to).length,
@@ -270,10 +272,11 @@ export async function collectEvidence(p: ReportParams, now = new Date()) {
     selfApproval: { allowed: selfApprovalSetting, approvalsInPeriod: selfApprovalCounts.self_approved ?? 0, settingChangesInPeriod: selfApprovalCounts.setting_changes ?? 0 },
     posture: { lastScanAt: scan?.created_at ?? null, scanAgeDays: scan ? days(now.getTime() - new Date(scan.created_at).getTime()) : null, summary: scanSummary },
     audit: { events: auditTotals.events, actors: auditTotals.actors, firstAt: auditTotals.first_at, lastAt: auditTotals.last_at, privilegedEvents: privileged, authEvents: authTotal, authByAction, byAction: auditByAction.map((r) => ({ action: r.action, count: r.n })) },
-    access: { users: users.length, active: activeUsers.length, roleCounts, admins: roleCounts['admin'] ?? 0, ldapEnabled: !!ldap?.enabled, inactiveDays: p.inactiveUserDays, inactive: cap(inactiveUsers) },
-    credentials: { ssh: credRows.length, maxAgeDays: p.credentialMaxAgeDays, older: cap(oldCreds), all: cap(credRows) },
-    iot: { assets: enabledAssets.length, gateways: gwCount, byCriticality: assetsByCrit, coverage: { summary: cov.summary, zones: cov.zones }, coverageRows: cap(covRows), unprotected: cap(unprotectedAssets.map((a) => ({ name: a.name, type: a.asset_type, criticality: a.criticality, zone: a.zone, ip: a.ip_address }))), all: cap(assets.map((a) => ({ name: a.name, type: a.asset_type, criticality: a.criticality, zone: a.zone, ip: a.ip_address, enabled: a.enabled, gateways: a.gateways }))) },
-    kubernetes: { clusters: clusters.length, withCredentials: clusters.filter((c) => c.has_credentials).length, tlsNotVerified: clusters.filter((c) => c.effective_tls_skip_verify).length, cniUnknown: clusters.filter((c) => c.cni === 'unknown').length, policiesByStatus: k8sByStatus, driftedPolicies: k8sPolicies.filter((r) => r.live_state === 'DRIFTED').length },
+    access: { users: users.length, active: activeUsers.length, roleCounts, admins: roleCounts['admin'] ?? 0, ldapEnabled: !!ldap?.enabled, inactiveDays: p.inactiveUserDays, inactive: cap(inactiveUsers), inactiveCount: inactiveUsers.length },
+    credentials: { ssh: credRows.length, maxAgeDays: p.credentialMaxAgeDays, older: cap(oldCreds), olderCount: oldCreds.length, all: cap(credRows) },
+    iot: { assets: enabledAssets.length, gateways: gwCount, byCriticality: assetsByCrit, coverage: { summary: cov.summary, zones: cov.zones }, coverageRows: cap(covRows), notProtectedRows: cap(covRows.filter((a) => a.state !== 'PROTECTED')), cleartextRows: cap(covRows.filter((a) => a.cleartext)),
+      unprotectedCount: unprotectedAssets.length, unprotected: cap(unprotectedAssets.map((a) => ({ name: a.name, type: a.asset_type, criticality: a.criticality, zone: a.zone, ip: a.ip_address }))), all: cap(assets.map((a) => ({ name: a.name, type: a.asset_type, criticality: a.criticality, zone: a.zone, ip: a.ip_address, enabled: a.enabled, gateways: a.gateways }))) },
+    kubernetes: { clusters: clusters.length, withCredentials: clusters.filter((c) => c.has_credentials).length, tlsNotVerified: clusters.filter((c) => c.effective_tls_skip_verify).length, cniUnknown: clusters.filter((c) => c.cni === 'unknown').length, policiesByStatus: k8sByStatus, driftedPolicies: k8sPolicies.filter((r) => r.status === 'APPLIED' && ['DRIFTED', 'MISSING'].includes(r.live_state)).length },
     swarm: { nodes: swarmHosts.length, clusters: swarmByCluster, withPublishedPortEnforcement: swarmHosts.filter((h) => h.docker_published_ports).length },
     drift,
   };
@@ -305,9 +308,9 @@ export function buildMetrics(e: Evidence, p: ReportParams): Record<string, Metri
     noHosts ? 'no enabled hosts in the inventory: coverage cannot be measured' : `${covered} of ${e.inventory.hostsEnabled} enabled hosts (${e.inventory.unmanaged} without a successful deployment)`);
   add('stale_hosts', `Hosts not deployed for more than ${p.staleDays} days`, covered === 0 ? null : e.inventory.stale,
     covered === 0 ? 'no_data' : e.inventory.stale === 0 ? 'ok' : 'attention', covered === 0 ? 'no host has a deployed policy' : undefined);
-  add('policy_sets_reviewed', `Policy sets approved within ${p.reviewDays} days`, e.policy.policySets - e.policy.notReviewed.rows.length,
-    e.policy.policySets === 0 ? 'no_data' : e.policy.notReviewed.rows.length === 0 ? 'ok' : 'attention',
-    e.policy.policySets === 0 ? 'no policy sets defined' : `${e.policy.notReviewed.rows.length}${e.policy.notReviewed.truncated ? '+' : ''} of ${e.policy.policySets} policy sets have no approval in that time`);
+  add('policy_sets_reviewed', `Policy sets approved within ${p.reviewDays} days`, e.policy.policySets - e.policy.notReviewedCount,
+    e.policy.policySets === 0 ? 'no_data' : e.policy.notReviewedCount === 0 ? 'ok' : 'attention',
+    e.policy.policySets === 0 ? 'no policy sets defined' : `${e.policy.notReviewedCount} of ${e.policy.policySets} policy sets have no approval in that time`);
   add('changes_approved', 'Policy versions approved in the period', e.changes.approvedInPeriod, 'info');
   add('self_approvals', 'Versions approved by someone who edited or submitted them', e.changes.selfApproved, e.changes.selfApproved === 0 ? 'ok' : 'attention',
     e.selfApproval?.allowed ? 'allowed by the self-approval setting; see the measurement on separation of duties' : 'Segmentra refuses these while the self-approval setting is off; any number above zero needs explaining');
@@ -329,16 +332,16 @@ export function buildMetrics(e: Evidence, p: ReportParams): Record<string, Metri
       : 'no authentication events in the period (versions before audit round 6 did not record logins)');
   add('active_users', 'Active user accounts', e.access.active, 'info', Object.entries(e.access.roleCounts).map(([r, n]) => `${r}: ${n}`).join(', '));
   add('admins', 'Active administrator accounts', e.access.admins, e.access.admins <= 5 ? 'ok' : 'attention');
-  add('inactive_users', `Active accounts without login for more than ${p.inactiveUserDays} days`, e.access.inactive.rows.length, e.access.inactive.rows.length === 0 ? 'ok' : 'attention');
-  add('old_credentials', `SSH credentials not rotated for more than ${p.credentialMaxAgeDays} days`, e.credentials.older.rows.length, e.credentials.older.rows.length === 0 ? 'ok' : 'attention', `${e.credentials.ssh} SSH credentials`);
-  add('iot_unprotected', 'Enabled IoT/OT assets without a protecting gateway', e.iot.unprotected.rows.length, e.iot.assets === 0 ? 'info' : e.iot.unprotected.rows.length === 0 ? 'ok' : 'attention', `${e.iot.assets} assets, ${e.iot.gateways} gateways`);
+  add('inactive_users', `Active accounts without login for more than ${p.inactiveUserDays} days`, e.access.inactiveCount, e.access.inactiveCount === 0 ? 'ok' : 'attention');
+  add('old_credentials', `SSH credentials not rotated for more than ${p.credentialMaxAgeDays} days`, e.credentials.olderCount, e.credentials.olderCount === 0 ? 'ok' : 'attention', `${e.credentials.ssh} SSH credentials`);
+  add('iot_unprotected', 'Enabled IoT/OT assets without a protecting gateway', e.iot.unprotectedCount, e.iot.assets === 0 ? 'info' : e.iot.unprotectedCount === 0 ? 'ok' : 'attention', `${e.iot.assets} assets, ${e.iot.gateways} gateways`);
   const protectedAssets = e.iot.coverage.summary.PROTECTED;
   add('iot_coverage', 'Enabled IoT/OT assets protected by a deployed gateway (%)', pct(protectedAssets, e.iot.assets), e.iot.assets === 0 ? 'no_data' : protectedAssets === e.iot.assets ? 'ok' : 'attention',
     e.iot.assets === 0 ? 'no IoT/OT assets registered' : `${protectedAssets} of ${e.iot.assets} protected; ${e.iot.coverage.summary.PENDING_DEPLOY} deploy pending, ${e.iot.coverage.summary.GATEWAY_NOT_DEPLOYED} gateway not deployed, ${e.iot.coverage.summary.NO_IP} without IP, ${e.iot.coverage.summary.NO_GATEWAY} without gateway`);
   const cleartextAssets = e.iot.coverageRows.rows.filter((r: any) => r.cleartext).length;
   add('iot_cleartext', 'IoT/OT assets that allow a cleartext protocol (Modbus, DNP3, MQTT, ...)', cleartextAssets, 'info', 'cleartext protocols have no encryption or authentication by design: restrict who can reach them');
   add('k8s_tls', 'Kubernetes clusters with TLS verification disabled', e.kubernetes.tlsNotVerified, e.kubernetes.tlsNotVerified === 0 ? 'ok' : 'attention', `${e.kubernetes.clusters} clusters`);
-  add('k8s_drift', 'Kubernetes policies that drifted from Segmentra\'s manifest (last check)', e.kubernetes.driftedPolicies, e.kubernetes.driftedPolicies === 0 ? 'ok' : 'attention');
+  add('k8s_drift', 'Kubernetes policies that drifted from Segmentra\'s manifest or are missing in the cluster (last check)', e.kubernetes.driftedPolicies, e.kubernetes.driftedPolicies === 0 ? 'ok' : 'attention');
   add('swarm_nodes', 'Docker Swarm nodes managed', e.swarm.nodes, 'info', e.swarm.nodes ? `${e.swarm.withPublishedPortEnforcement} with published-port enforcement` : undefined);
   if (e.drift && !(e.drift.checked > 0)) {
     add('drift', 'Hosts whose live rules differ from the last deployment', null, 'no_data', 'the live drift check ran but no host with a deployed policy was checked');
@@ -708,11 +711,18 @@ export function renderHtml(r: { id: string; title: string; content_sha256: strin
   const integrityText = typeof integrity === 'boolean'
     ? (intact ? 'verified' : 'MISMATCH: the stored report was altered')
     : integrity.message;
-  const table = (cols: Array<[string, (row: any) => unknown]>, rows: any[], max = 50, emptyText = 'None') =>
+  const table = (cols: Array<[string, (row: any) => unknown]>, rows: any[], max = 50, emptyText = 'None', total = 0) =>
     rows.length === 0
       ? `<p class="muted">${esc(emptyText)}</p>`
-      : `<table><thead><tr>${cols.map(([h]) => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.slice(0, max).map((row) => `<tr>${cols.map(([, f]) => `<td>${esc(f(row))}</td>`).join('')}</tr>`).join('')}</tbody></table>${rows.length > max ? `<p class="muted">${esc(rows.length - max)} more rows: see the CSV dataset.</p>` : ''}`;
+      : `<table><thead><tr>${cols.map(([h]) => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.slice(0, max).map((row) => `<tr>${cols.map(([, f]) => `<td>${esc(f(row))}</td>`).join('')}</tr>`).join('')}</tbody></table>${Math.max(rows.length, total) > max ? `<p class="muted">${esc(Math.max(rows.length, total) - max)} more rows: see the CSV dataset${total > LIST_LIMIT ? ` (it lists at most ${LIST_LIMIT})` : ''}.</p>` : ''}`;
   const ev = content.evidence;
+  // Reports made before these lists existed have only the capped list of all hosts / assets: the counts decide the text.
+  const NOT_LISTED = (n: number) => `${n} in total, not listed: this older report kept only the first ${LIST_LIMIT} rows by name.`;
+  const hostsIn = (state: 'unmanaged' | 'stale') => (state === 'unmanaged' ? ev.inventory.unmanagedHosts : ev.inventory.staleHosts)?.rows
+    ?? ev.inventory.hosts.rows.filter((h: any) => h.state === state);
+  const notProtected = ev.iot.notProtectedRows?.rows ?? ev.iot.coverageRows.rows.filter((a: any) => a.state !== 'PROTECTED');
+  const notProtectedCount = Object.entries(ev.iot.coverage.summary as Record<string, number>).reduce((n, [state, count]) => (state === 'PROTECTED' || state === 'total' ? n : n + Number(count)), 0);
+  const cleartext = ev.iot.cleartextRows?.rows ?? ev.iot.coverageRows.rows.filter((a: any) => a.cleartext);
   const badge = (s: string) => `<span class="b ${esc(s)}">${esc(({ evidence: 'Evidence', attention: 'Attention', gap: 'Not covered', ok: 'OK', info: 'Info', partial: 'Partial', not_assessed: 'Not assessed', no_data: 'No data' } as Record<string, string>)[s] ?? s)}</span>`;
   const fw = content.frameworks.map((f: any) => `
     <h2>${esc(f.name)} <small>${esc(f.version)}</small></h2>
@@ -745,17 +755,17 @@ SHA-256 <code>${esc(r.content_sha256)}</code> · integrity ${intact ? `<span cla
  <div class="card"><strong>${esc(ev.changes.approvedInPeriod)}</strong>versions approved in the period</div>
  <div class="card"><strong>${esc(ev.changes.selfApproved)}</strong>self-approvals</div>
  <div class="card"><strong>${esc(ev.audit.events)}</strong>audit events</div>
- <div class="card"><strong>${esc(ev.iot.unprotected.rows.length)}/${esc(ev.iot.assets)}</strong>IoT assets without a gateway</div>
+ <div class="card"><strong>${esc(ev.iot.unprotectedCount ?? ev.iot.unprotected.rows.length)}/${esc(ev.iot.assets)}</strong>IoT assets without a gateway</div>
 </div>
 ${fw}
 <h2>Measurements</h2>
 ${table([['Measurement', (m) => m.label], ['Value', (m) => m.value ?? 'n/a'], ['Status', (m) => m.status], ['Detail', (m) => m.detail ?? '']], content.metrics, 100)}
 <h2>Hosts without a deployed policy</h2>
-${table([['Host', (h) => h.hostname], ['Backend', (h) => h.backend], ['Reason', (h) => h.reason]], ev.inventory.hosts.rows.filter((h: any) => h.state === 'unmanaged'), 50, 'Every enabled host has a successful deployment.')}
+${table([['Host', (h) => h.hostname], ['Backend', (h) => h.backend], ['Reason', (h) => h.reason]], hostsIn('unmanaged'), 50, ev.inventory.unmanaged > 0 ? NOT_LISTED(ev.inventory.unmanaged) : 'Every enabled host has a successful deployment.', ev.inventory.unmanaged)}
 <h2>Stale hosts</h2>
-${table([['Host', (h) => h.hostname], ['Last deployed', (h) => fmtDate(h.lastDeployedAt)], ['Days', (h) => h.ageDays], ['Policy', (h) => `${h.policySet} v${h.policyVersion}`]], ev.inventory.hosts.rows.filter((h: any) => h.state === 'stale'), 50, `No host is older than ${content.parameters.staleDays} days.`)}
+${table([['Host', (h) => h.hostname], ['Last deployed', (h) => fmtDate(h.lastDeployedAt)], ['Days', (h) => h.ageDays], ['Policy', (h) => `${h.policySet} v${h.policyVersion}`]], hostsIn('stale'), 50, ev.inventory.stale > 0 ? NOT_LISTED(ev.inventory.stale) : `No host is older than ${content.parameters.staleDays} days.`, ev.inventory.stale)}
 <h2>Policy sets not approved recently</h2>
-${table([['Policy set', (s) => s.name], ['Last approved', (s) => fmtDate(s.lastApprovedAt)], ['Days', (s) => s.ageDays ?? 'never']], ev.policy.notReviewed.rows, 50, `All policy sets were approved within ${content.parameters.reviewDays} days.`)}
+${table([['Policy set', (s) => s.name], ['Last approved', (s) => fmtDate(s.lastApprovedAt)], ['Days', (s) => s.ageDays ?? 'never']], ev.policy.notReviewed.rows, 50, `All policy sets were approved within ${content.parameters.reviewDays} days.`, ev.policy.notReviewedCount)}
 <h2>Changes in the period</h2>
 <p class="muted">${esc(ev.changes.versionsTouched)} versions submitted, approved or rejected; ${esc(ev.changes.approvedInPeriod)} approved (average ${esc(ev.changes.avgApprovalHours ?? 'n/a')} h from submission); ${esc(ev.changes.highRiskApproved)} high-risk; ${esc(ev.changes.pendingNow)} waiting now.${ev.selfApproval ? ` ${esc(selfApprovalDetail(ev.selfApproval))}.` : ''}</p>
 ${table([['Policy set', (c) => c.policySet], ['Ver.', (c) => c.version], ['Status', (c) => c.status], ['Submitted by', (c) => c.submittedBy], ['Approved by', (c) => c.approvedBy], ['Approved', (c) => fmtDate(c.approvedAt)], ['High risk', (c) => (c.highRisk ? 'yes' : '')], ['Self-approved', (c) => (c.selfApproved ? 'YES' : '')]], ev.changes.rows.rows, 40)}
@@ -763,16 +773,16 @@ ${table([['Policy set', (c) => c.policySet], ['Ver.', (c) => c.version], ['Statu
 <p class="muted">${esc(ev.deployments.total)} deployments in the period (${Object.entries(ev.deployments.byStatus).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(', ') || 'none'}); ${esc(ev.deployments.rollbacks)} automatic rollbacks.</p>
 ${table([['When', (d) => fmtDate(d.at)], ['Policy', (d) => `${d.policySet} v${d.version}`], ['Status', (d) => d.status], ['Failed hosts', (d) => d.failedHosts], ['Rollbacks', (d) => d.rollbacks], ['By', (d) => d.by]], ev.deployments.failures.rows, 40, 'No failed deployments in the period.')}
 <h2>IoT / OT protection</h2>
-<p class="muted">${esc(ev.iot.assets)} enabled assets and ${esc(ev.iot.gateways)} gateways. Protected = every assigned gateway was deployed after the assignment (derived from Segmentra's records, not a live check). ${Object.entries(ev.iot.coverage.summary).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(', ')}.</p>
+<p class="muted">${esc(ev.iot.assets)} enabled assets and ${esc(ev.iot.gateways)} gateways. Protected = every assigned gateway runs rules compiled after the assignment (derived from Segmentra's records, not a live check). ${Object.entries(ev.iot.coverage.summary).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(', ')}.</p>
 ${table([['Zone', (z) => z.zone], ['Assets', (z) => z.assets], ['Protected', (z) => z.PROTECTED], ['Deploy pending', (z) => z.PENDING_DEPLOY], ['Gateway not deployed', (z) => z.GATEWAY_NOT_DEPLOYED], ['No IP', (z) => z.NO_IP], ['No gateway', (z) => z.NO_GATEWAY]], ev.iot.coverage.zones, 50, 'No IoT assets are registered.')}
-${table([['Asset', (a) => a.name], ['Type', (a) => a.type], ['Criticality', (a) => a.criticality], ['Zone', (a) => a.zone], ['IP', (a) => a.ip], ['State', (a) => a.state], ['Gateways', (a) => a.gateways]], ev.iot.coverageRows.rows.filter((a: any) => a.state !== 'PROTECTED'), 50, ev.iot.assets === 0 ? '' : 'Every enabled IoT asset is protected.')}
-${ev.iot.coverageRows.rows.some((a: any) => a.cleartext) ? `<p class="muted">Assets that allow cleartext protocols (no encryption or authentication by design):</p>${table([['Asset', (a) => a.name], ['Zone', (a) => a.zone], ['Cleartext protocols allowed', (a) => a.cleartext]], ev.iot.coverageRows.rows.filter((a: any) => a.cleartext), 50)}` : ''}
+${table([['Asset', (a) => a.name], ['Type', (a) => a.type], ['Criticality', (a) => a.criticality], ['Zone', (a) => a.zone], ['IP', (a) => a.ip], ['State', (a) => a.state], ['Gateways', (a) => a.gateways]], notProtected, 50, ev.iot.assets === 0 ? '' : notProtectedCount > 0 ? NOT_LISTED(notProtectedCount) : 'Every enabled IoT asset is protected.', notProtectedCount)}
+${cleartext.length > 0 ? `<p class="muted">Assets that allow cleartext protocols (no encryption or authentication by design):</p>${table([['Asset', (a) => a.name], ['Zone', (a) => a.zone], ['Cleartext protocols allowed', (a) => a.cleartext]], cleartext, 50)}` : ''}
 <h2>Access and credentials</h2>
 <p class="muted">${esc(ev.access.active)} active accounts${ev.access.redacted ? '' : ` (${Object.entries(ev.access.roleCounts).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(', ')})`}; directory login ${ev.access.ldapEnabled ? 'enabled' : 'not enabled'}; ${esc(ev.credentials.ssh)} SSH credentials.</p>
 ${ev.access.redacted || ev.credentials.redacted ? '<p class="muted">Account and SSH credential details are shown to administrators only; the counts are in the measurements above.</p>' : `${table([['Account', (u) => u.username], ['Roles', (u) => (u.roles ?? []).join(', ')], ['Last login', (u) => (u.neverLoggedIn ? 'never' : fmtDate(u.lastLoginAt))], ['Days', (u) => u.ageDays]], ev.access.inactive.rows, 30, `No active account is inactive for more than ${content.parameters.inactiveUserDays} days.`)}
 ${table([['SSH credential', (c) => c.name], ['Method', (c) => c.auth], ['Scope', (c) => c.scope], ['Secret age (days)', (c) => c.ageDays]], ev.credentials.older.rows, 30, `No SSH credential is older than ${content.parameters.credentialMaxAgeDays} days.`)}`}
 <h2>Kubernetes and Docker Swarm</h2>
-<p class="muted">${esc(ev.kubernetes.clusters)} Kubernetes clusters (${esc(ev.kubernetes.withCredentials)} with stored credentials, ${esc(ev.kubernetes.tlsNotVerified)} with TLS verification disabled, ${esc(ev.kubernetes.cniUnknown)} with an unknown CNI); policies: ${Object.entries(ev.kubernetes.policiesByStatus).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(', ') || 'none'}; ${esc(ev.kubernetes.driftedPolicies)} drifted at the last check.<br>
+<p class="muted">${esc(ev.kubernetes.clusters)} Kubernetes clusters (${esc(ev.kubernetes.withCredentials)} with stored credentials, ${esc(ev.kubernetes.tlsNotVerified)} with TLS verification disabled, ${esc(ev.kubernetes.cniUnknown)} with an unknown CNI); policies: ${Object.entries(ev.kubernetes.policiesByStatus).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(', ') || 'none'}; ${esc(ev.kubernetes.driftedPolicies)} drifted or missing at the last check.<br>
 ${esc(ev.swarm.nodes)} Docker Swarm nodes${ev.swarm.nodes ? ` (${esc(ev.swarm.withPublishedPortEnforcement)} enforcing policy on published ports)` : ''}.</p>
 ${ev.drift ? `<h2>Live drift check</h2><p class="muted">${esc(ev.drift.checked)} hosts read over SSH: ${Object.entries(ev.drift.counts).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(', ')}.</p>${table([['Host', (d) => d.hostname], ['Status', (d) => d.status], ['Message', (d) => d.message ?? d.error ?? '']], ev.drift.hosts.filter((d: any) => d.status !== 'compliant'), 50, 'Every checked host matches its last deployment.')}` : ''}
 <h2>Audit trail</h2>

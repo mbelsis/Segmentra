@@ -224,7 +224,7 @@ test('logout and change-password are audited; change-password refuses the same p
   resetLoginThrottleForTests();
   const hash = await hashPassword('old-password-1');
   const calls = stubPool(t, (sql) => {
-    if (sql.includes('password_hash FROM users WHERE id=$1')) return { rows: [{ id: UID, username: 'alice', password_hash: hash }] };
+    if (sql.includes('password_hash, token_version FROM users WHERE id=$1')) return { rows: [{ id: UID, username: 'alice', password_hash: hash, token_version: 2 }] };
     if (sql.includes('RETURNING token_version')) return { rows: [{ token_version: 3 }] };
     if (sql.includes('token_version = token_version + 1')) return { rowCount: 1 };
     return undefined;

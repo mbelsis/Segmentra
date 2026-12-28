@@ -13,6 +13,22 @@ interface AbuseIPDBEntry {
   lastReportedAt?: string;
 }
 
+/** An AbuseIPDB key is printable ASCII without spaces; surrounding whitespace (a pasted line break) is ignored. */
+function cleanApiKey(value: unknown): string | null {
+  const key = typeof value === 'string' ? value.trim() : '';
+  return /^[\x21-\x7e]{1,512}$/.test(key) ? key : null;
+}
+
+/**
+ * Request headers for AbuseIPDB. fetch() repeats an invalid header value in its error, and that error is audited and
+ * shown, so a key that cannot be a header never reaches it.
+ */
+export function abuseIpdbHeaders(apiKey: unknown): Record<string, string> {
+  const key = cleanApiKey(apiKey);
+  if (!key) throw new Error('The stored AbuseIPDB API key contains spaces, line breaks or other characters a key cannot have. Enter it again.');
+  return { Key: key, Accept: 'application/json' };
+}
+
 /**
  * Validate the AbuseIPDB settings of a threat_intel integration config (before they go into the request URL).
  * Returns an error message, or null when the config is acceptable. Missing values use the defaults.
@@ -24,6 +40,9 @@ export function threatIntelConfigError(config: Record<string, any>): string | nu
   }
   if (config.maxResults !== undefined && !intIn(config.maxResults, 1, 10000)) return '"maxResults" must be an integer between 1 and 10000';
   if (config.expiryDays !== undefined && !intIn(config.expiryDays, 1, 365)) return '"expiryDays" must be an integer between 1 and 365';
+  if (config.apiKey !== undefined && config.apiKey !== null && config.apiKey !== '' && !cleanApiKey(config.apiKey)) {
+    return '"apiKey" contains spaces, line breaks or other characters an API key cannot have';
+  }
   if (config.autoBlock !== undefined && typeof config.autoBlock !== 'boolean') return '"autoBlock" must be true or false';
   if (config.autoBlockPolicySetId !== undefined && config.autoBlockPolicySetId !== null && config.autoBlockPolicySetId !== ''
       && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(config.autoBlockPolicySetId))) {
@@ -74,7 +93,7 @@ export async function syncAbuseIPDB(integrationId: string, actorUserId?: string 
   const query = new URLSearchParams({ confidenceMinimum: String(confidenceMin), limit: String(maxResults) });
   const url = `https://api.abuseipdb.com/api/v2/blacklist?${query.toString()}`;
   const resp = await fetch(url, {
-    headers: { 'Key': config.apiKey, 'Accept': 'application/json' },
+    headers: abuseIpdbHeaders(config.apiKey),
     signal: AbortSignal.timeout(30000),
   });
 
