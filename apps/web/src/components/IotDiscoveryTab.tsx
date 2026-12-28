@@ -32,17 +32,19 @@ export function IotDiscoveryTab({ canEdit, isAdmin }: { canEdit: boolean; isAdmi
   // One device can have several addresses (dual stack): a row is one MAC + IP pair.
   const rowKey = (d: Row) => `${d.mac}|${d.ip}`;
 
-  const showDevices = (r: { devices: Row[] }) => {
-    setResult(r);
+  // The gateway a scan was sent to stays with its result: the selection above can change afterwards.
+  const showDevices = (r: { devices: Row[] }, scannedGatewayId: string) => {
+    setResult({ ...r, scannedGatewayId });
     const init: typeof picked = {};
     for (const d of r.devices) init[rowKey(d)] = { on: false, name: '', assetType: d.suggestedType, criticality: 'medium', zone: '' };
     setPicked(init);
   };
 
   const discover = async () => {
+    const scanned = gatewayId;
     setBusy(true); setError(''); setResult(null); setImported(null); setRefreshNote('');
     try {
-      showDevices(await api.iot.discover(gatewayId, probeOn ? { sweepCidr: probeCidr.trim() } : undefined));
+      showDevices(await api.iot.discover(scanned, probeOn ? { sweepCidr: probeCidr.trim() } : undefined), scanned);
     } catch (e: any) { setError(errorMessage(e)); }
     setBusy(false);
   };
@@ -57,13 +59,14 @@ export function IotDiscoveryTab({ canEdit, isAdmin }: { canEdit: boolean; isAdmi
     });
     if (devices.length === 0) return;
     const probed = !!result.probe;
+    const scanned: string = result.scannedGatewayId;
     setBusy(true); setError(''); setRefreshNote('');
     try {
-      setImported(await api.iot.discoverImport({ gatewayId, devices }));
+      setImported(await api.iot.discoverImport({ gatewayId: scanned, devices }));
       // Refresh the statuses from the neighbour table only: the import must not send the active probe again,
       // and its result stays on screen.
       try {
-        showDevices(await api.iot.discover(gatewayId));
+        showDevices(await api.iot.discover(scanned), scanned);
         if (probed) setRefreshNote('The list below was read again from the neighbour table without probing, so it can be shorter than before.');
       } catch (e) {
         setRefreshNote(`The list below could not be refreshed (${errorMessage(e)}). Run Discover again to see the new statuses.`);

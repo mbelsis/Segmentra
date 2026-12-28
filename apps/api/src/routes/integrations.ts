@@ -22,7 +22,7 @@ import {
 import {
   invalidateSiemIntegrationCache, markSiemForwardingStarted, sendSiemFarewell, SIEM_UDP_WARNING, siemDestinationError, siemProtocol,
 } from '../services/siem-forwarder.js';
-import { threatIntelConfigError } from '../services/threat-intel-abuseipdb.js';
+import { abuseIpdbHeaders, threatIntelConfigError } from '../services/threat-intel-abuseipdb.js';
 
 /** `{ warning }` for a SIEM integration that sends over UDP, otherwise `{}`. */
 function transportWarning(type: string, config: unknown): { warning?: string } {
@@ -390,7 +390,7 @@ integrationsRouter.post('/:id/test', requireRole('admin'), async (req, res) => {
         return res.status(400).json({ error: 'missing_api_key', message: 'Set apiKey in the integration config: {"apiKey": "your-abuseipdb-key"}' });
       }
       const testResp = await fetch(`https://api.abuseipdb.com/api/v2/check?ipAddress=8.8.8.8&maxAgeInDays=90`, {
-        headers: { 'Key': config.apiKey, 'Accept': 'application/json' },
+        headers: abuseIpdbHeaders(config.apiKey),
         signal: AbortSignal.timeout(15000),
       });
       if (!testResp.ok) {

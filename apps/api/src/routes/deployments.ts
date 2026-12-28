@@ -14,7 +14,7 @@ import { ansibleRunPrintsMarkers, ansibleRunStarted, parseAnsibleHostMarkers, pa
 
 import { PolicyLayerError, baseVersionProblem, currentBaseVersionId, layeredRuleRows } from '../services/policy-layers.js';
 import { isSameProjectRule, sourceSetName } from '../services/host-projects.js';
-import { checkAutomaticRefresh } from '../services/blueprint-auto-update.js';
+import { automaticRefreshProblem } from '../services/blueprint-auto-update.js';
 import { addonVersionsOfHost, addonScopeIssues, addonVersionIdsForDeployment, addonVersionProblem, loadAddonContext, normalizeAddonIds, versionIsAddon, withAddons } from '../services/policy-addons.js';
 import { pool } from '../db/pool.js';
 import { env } from '../lib/env.js';
@@ -952,6 +952,45 @@ export const ADDON_REASON_AFTER_DEPLOYMENT_APPROVAL_SQL = `
  * null otherwise.
  */
 async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string | null> {
+  const found = await scopeNotApproved(deploymentId);
+  if (!found) return null;
+  const { dep, scope, reason } = found;
+  const upd = await pool.query(
+    `UPDATE deployments SET requires_approval=true, approved_by=NULL, approved_at=NULL, approved_out_of_scope_host_ids=NULL,
+            out_of_scope_host_ids=$4::uuid[],
+            status = CASE WHEN status = 'PAUSED' THEN 'QUEUED' ELSE status END,
+            approval_reason = CASE WHEN approval_reason IS NULL OR approval_reason = '' THEN $2
+                                   WHEN position($2 in approval_reason) > 0 THEN approval_reason
+                                   ELSE approval_reason || E'\n' || $2 END
+      WHERE id=$1 AND approved_by IS NOT DISTINCT FROM $3::uuid AND status IN ('QUEUED', 'SCHEDULED', 'PAUSED')
+      RETURNING requires_approval`,
+    [deploymentId, reason, dep.approved_by ?? null, scope.outside.map((h) => h.id)]
+  );
+  if (upd.rows[0] && (!dep.requires_approval || dep.approved_by)) {
+    await createAuditEvent({
+      actorUserId: null,
+      action: 'DEPLOYMENT_APPROVAL_REQUIRED',
+      entityType: 'DEPLOYMENT',
+      entityId: deploymentId,
+      metadata: {
+        reason, outOfScopeHosts: scope.outside.map((h) => h.hostname), scopeType: scope.scopeType,
+        joinedScopeAfterApproval: scope.outside.filter((h) => h.reason === 'joined_after_approval').map((h) => h.hostname),
+        scopeChangedAfterApproval: scope.scopeChangedAfterApproval,
+        ...(dep.approved_by ? { approvalWithdrawn: true, previousApprovedBy: dep.approved_by } : {})
+      }
+    }).catch(() => undefined);
+  }
+  return reason;
+}
+
+/**
+ * The hosts of a deployment (its PENDING ones, or `onlyHostIds` of them) that are outside the scope without an approval
+ * that covers them; null when there are none. Read-only.
+ */
+async function scopeNotApproved(deploymentId: string, onlyHostIds?: string[]): Promise<{
+  dep: any; scope: ScopeCheck; hosts: ScopeCheck['outside']; reason: string;
+} | null> {
+  if (onlyHostIds && onlyHostIds.length === 0) return null;
   const depRes = await pool.query(
     `SELECT policy_version_id, requires_approval, approved_by, approved_out_of_scope_host_ids, revert_of_deployment_id,
             addon_policy_version_ids
@@ -964,9 +1003,12 @@ async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string 
     `SELECT host_id FROM deployment_hosts WHERE deployment_id=$1 AND status='PENDING'`,
     [deploymentId]
   );
-  const scope = await hostsOutsideScope(dep.policy_version_id, hostRes.rows.map((r: any) => String(r.host_id)), dep.addon_policy_version_ids ?? []);
+  const only = onlyHostIds ? new Set(onlyHostIds.map(String)) : null;
+  const hostIds = hostRes.rows.map((r: any) => String(r.host_id)).filter((id) => !only || only.has(id));
+  const scope = await hostsOutsideScope(dep.policy_version_id, hostIds, dep.addon_policy_version_ids ?? []);
   if (scope.outside.length === 0) return null;
   let reason: string;
+  let needing = scope.outside;
   if (dep.approved_by) {
     const uncovered = new Set(outOfScopeNotCoveredByApproval(scope.outside.map((h) => h.id), dep.approved_out_of_scope_host_ids));
     // Covered by id, but for another reason than the one that arose since: an add-on the host came under later.
@@ -984,7 +1026,7 @@ async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string 
     }
     if (uncovered.size === 0 && laterAddon.size === 0) return null;
     // One entry per host: a host covered for its own reason is listed with the add-on reason the approval did not see.
-    const needing = scope.outside
+    needing = scope.outside
       .filter((h) => uncovered.has(h.id) || laterAddon.has(h.id))
       .map((h) => (uncovered.has(h.id) ? h : { ...h, ...laterAddon.get(h.id)! }));
     reason = `${outOfScopeReason({ ...scope, outside: needing })}\n` +
@@ -992,31 +1034,7 @@ async function scopeApprovalNeededAtStart(deploymentId: string): Promise<string 
   } else {
     reason = outOfScopeReason(scope);
   }
-  const upd = await pool.query(
-    `UPDATE deployments SET requires_approval=true, approved_by=NULL, approved_at=NULL, approved_out_of_scope_host_ids=NULL,
-            status = CASE WHEN status = 'PAUSED' THEN 'QUEUED' ELSE status END,
-            approval_reason = CASE WHEN approval_reason IS NULL OR approval_reason = '' THEN $2
-                                   WHEN position($2 in approval_reason) > 0 THEN approval_reason
-                                   ELSE approval_reason || E'\n' || $2 END
-      WHERE id=$1 AND approved_by IS NOT DISTINCT FROM $3::uuid AND status IN ('QUEUED', 'SCHEDULED', 'PAUSED')
-      RETURNING requires_approval`,
-    [deploymentId, reason, dep.approved_by ?? null]
-  );
-  if (upd.rows[0] && (!dep.requires_approval || dep.approved_by)) {
-    await createAuditEvent({
-      actorUserId: null,
-      action: 'DEPLOYMENT_APPROVAL_REQUIRED',
-      entityType: 'DEPLOYMENT',
-      entityId: deploymentId,
-      metadata: {
-        reason, outOfScopeHosts: scope.outside.map((h) => h.hostname), scopeType: scope.scopeType,
-        joinedScopeAfterApproval: scope.outside.filter((h) => h.reason === 'joined_after_approval').map((h) => h.hostname),
-        scopeChangedAfterApproval: scope.scopeChangedAfterApproval,
-        ...(dep.approved_by ? { approvalWithdrawn: true, previousApprovedBy: dep.approved_by } : {})
-      }
-    }).catch(() => undefined);
-  }
-  return reason;
+  return { dep, scope, hosts: needing, reason };
 }
 
 /** Hosts the create-time safety check looks at (see safetySampleHostIds). */
@@ -1299,10 +1317,10 @@ export async function createDeploymentRecord(
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, automatic_update, requires_approval, approval_reason, base_policy_version_id, addon_policy_version_ids)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$16,$12,$13,$14,$15::uuid[])
+      `INSERT INTO deployments (policy_version_id, mode, target_query, target_count, created_by, canary_size, batch_size, scheduled_at, status, expires_at, expiry_action, automatic_update, requires_approval, approval_reason, base_policy_version_id, addon_policy_version_ids, out_of_scope_host_ids)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$16,$12,$13,$14,$15::uuid[],$17::uuid[])
        RETURNING *`,
-      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason, basePolicyVersionId, addonPolicyVersionIds, Boolean(opts.automatic)]
+      [b.policyVersionId, b.mode, b.targetQuery, targetIds.length, userId, b.canarySize ?? null, b.batchSize ?? null, scheduledAt, status, expiresAt, expiryAction, requiresApproval, approvalReason, basePolicyVersionId, addonPolicyVersionIds, Boolean(opts.automatic), scope.outside.map((h) => h.id)]
     );
     deployment = rows[0];
     await client.query(
@@ -1771,6 +1789,8 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
   }
   // Fails the run (with its message) before anything is compiled when the management VLAN setting is dangling.
   const mgmtSshCidrs = await getManagementVlanCidrs();
+  // Database time before any inventory is read: a change after it may be missing from the rules (deployment_hosts.compiled_at).
+  const compiledAt: Date | null = (await pool.query(`SELECT clock_timestamp() AS at`)).rows[0]?.at ?? null;
 
   const depRes = await pool.query(`SELECT * FROM deployments WHERE id=$1`, [deploymentId]);
   const dep = depRes.rows[0];
@@ -1868,7 +1888,7 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
   const inventoryEntries: Array<{ hostId: string; name: string; head: string; tail: string }> = [];
   const ruleFiles: Array<{ name: string; content: string }> = [];
   const hostPolicyHashes: Map<string, string> = new Map(); // host_id -> policy hash
-  const hostPolicyFiles: Map<string, { path: string; ip6Path?: string; backend: FirewallBackend; addonIds: string[] }> = new Map();
+  const hostPolicyFiles: Map<string, { path: string; ip6Path?: string; backend: FirewallBackend; addonIds: string[]; compiledAt: Date | null }> = new Map();
   writeBundleFile(path.join(bundleDir, 'segmentra-manager.py'), SEGMENTRA_MANAGER_PY);
   const ansibleSecrets = opts.ansible ? new AnsibleSecrets(bundleDir, deploymentId) : null;
 
@@ -2033,7 +2053,8 @@ async function generateBundle(deploymentId: string, opts: { ansible: boolean; re
         path: policyFileHostPath,
         addonIds: addonVersionsOfHost(addonCtx, String(h.id)).map((v) => v.versionId),
         ip6Path: ip6PolicyFileHostPath,
-        backend: compiled.backend
+        backend: compiled.backend,
+        compiledAt
       });
 
       // Hash of the compiled artifact (covers the ip6tables file too); shown, not compared with live state
@@ -2266,6 +2287,15 @@ export async function claimDeploymentForStart(deploymentId: string, fromStatuses
   return rows[0] ?? null;
 }
 
+/** Fail one host this run has not started yet. */
+async function failPendingHost(deploymentId: string, hostId: string, message: string): Promise<void> {
+  await pool.query(
+    `UPDATE deployment_hosts SET status='FAILED', finished_at=now(), message=$3
+     WHERE deployment_id=$1 AND host_id=$2 AND status='PENDING'`,
+    [deploymentId, hostId, truncateMessage(message)]
+  );
+}
+
 /** Undo the in-process ownership of a claimed deployment that will not be executed (see claimDeploymentForStart). */
 async function abandonClaim(deploymentId: string): Promise<void> {
   activeExecutions.delete(deploymentId);
@@ -2344,6 +2374,17 @@ async function executeDeploymentStartInner(
     const { bundleDir, hostPolicyHashes, hostPolicyFiles, automaticUpdate, hostRows, warnings, cleanupSecrets, ansibleAgentKeys, writeInventory } =
       await generateBundle(deploymentId, { ansible: executor !== 'ssh', readinessCheckedHostIds: opts.readinessCheckedHostIds });
     try {
+
+    // Which add-on rules a host gets, and whether it is in scope, was decided when the bundle was compiled, minutes
+    // after the check at Start when readiness ran over SSH. A host tagged meanwhile must not get rules nobody approved.
+    const unapproved = await scopeNotApproved(deploymentId, [...hostPolicyFiles.keys()]);
+    for (const h of unapproved?.hosts ?? []) {
+      const message = truncateMessage(`Not deployed: the host's policy scope changed after this deployment was checked, and that needs an approval. ${unapproved!.reason}`);
+      await failPendingHost(deploymentId, h.id, message);
+      warnings.push(`${h.hostname}: ${message}`);
+      hostPolicyFiles.delete(h.id);
+      hostPolicyHashes.delete(h.id);
+    }
 
     const deployableHosts = hostRows.filter((h: any) => hostPolicyFiles.has(h.id));
     const deployHostCount = deployableHosts.length;
@@ -2490,13 +2531,26 @@ async function executeDeploymentStartInner(
         // (it may have been paused or stopped while we waited for the lock).
         let claimed = false;
         try {
-          if (automaticUpdate) await checkAutomaticRefresh(deploymentId, h.id, hostPolicyFiles.get(h.id)!.addonIds);
+          if (automaticUpdate) {
+            // Only this host is left out: the others of the update are not affected by its last policy.
+            const refused = await automaticRefreshProblem(deploymentId, h.id, hostPolicyFiles.get(h.id)!.addonIds);
+            if (refused) {
+              await failPendingHost(deploymentId, h.id, refused);
+              warnings.push(`${h.hostname}: ${refused}`);
+              allStderr.push(`=== ${h.hostname} ===\n${refused}\n`);
+              anyFailed = true;
+              deployedCount++;
+              rolloutFailures.push({ position: positionOf.get(String(h.id)) ?? 0, hostname: String(h.hostname) });
+              continue; // the finally below releases the host lock
+            }
+          }
           const claim = await pool.query(
-            `UPDATE deployment_hosts SET status='RUNNING', started_at=now(), finished_at=NULL, message=NULL
+            `UPDATE deployment_hosts SET status='RUNNING', started_at=now(), finished_at=NULL, message=NULL,
+                    applied_backend = CASE WHEN may_be_applied THEN COALESCE(applied_backend, $3) ELSE $3 END
              WHERE deployment_id=$1 AND host_id=$2 AND status='PENDING'
                AND EXISTS (SELECT 1 FROM deployments WHERE id=$1 AND status='RUNNING' AND NOT ${PAST_EXPIRY_SQL})
              RETURNING host_id`,
-            [deploymentId, h.id]
+            [deploymentId, h.id, hostPolicyFiles.get(h.id)!.backend]
           );
           claimed = Boolean(claim.rows[0]);
         } finally {
@@ -2554,11 +2608,13 @@ async function executeDeploymentStartInner(
                persistence_status=$7, persistence_method=$8, persistence_message=$9, rollback_performed=$10,
                may_be_applied = may_be_applied OR $11::boolean,
                applied_addon_version_ids = CASE WHEN $2 = 'SUCCEEDED' THEN $12::uuid[] ELSE NULL END,
+               applied_backend = CASE WHEN $2 = 'SUCCEEDED' OR $11::boolean THEN $13 ELSE applied_backend END,
+               compiled_at = CASE WHEN $2 = 'SUCCEEDED' THEN $14::timestamptz ELSE compiled_at END,
                applied_at = CASE WHEN $2 = 'SUCCEEDED' THEN now()
                                  WHEN $11::boolean THEN ${UNKNOWN_OUTCOME_APPLIED_AT_SQL}
                                  ELSE applied_at END
            WHERE deployment_id=$1 AND host_id=$4`,
-          [deploymentId, result.success ? 'SUCCEEDED' : 'FAILED', message, h.id, policyHash, liveHash, persistStatus, persistMethod, persistMessage, !result.success && result.rolledBack === true, sshFailureMayBeApplied(result), policyFile.addonIds]
+          [deploymentId, result.success ? 'SUCCEEDED' : 'FAILED', message, h.id, policyHash, liveHash, persistStatus, persistMethod, persistMessage, !result.success && result.rolledBack === true, sshFailureMayBeApplied(result), policyFile.addonIds, policyFile.backend, policyFile.compiledAt]
         );
         } finally {
           await releaseHostLock();
@@ -2575,6 +2631,13 @@ async function executeDeploymentStartInner(
         );
         anyFailed = true;
       }
+    } catch (e) {
+      // The deployment is failed by the caller; the run must not stay open in the history.
+      await pool.query(
+        `UPDATE execution_runs SET exit_code=1, finished_at=now(), status='DONE' WHERE id=$1 AND finished_at IS NULL`,
+        [executionId]
+      ).catch(() => undefined);
+      throw e;
     } finally {
       writeBundleFile(stdoutPath, allStdout.join('\n'));
       writeBundleFile(stderrPath, allStderr.join('\n'));
@@ -2640,7 +2703,15 @@ async function executeDeploymentStartInner(
         bundleHostIds = bundleHostIds.filter((id) => !superseded.has(id));
       }
       if (automaticUpdate) {
-        for (const id of bundleHostIds) await checkAutomaticRefresh(deploymentId, id, hostPolicyFiles.get(id)!.addonIds);
+        const refusedIds = new Set<string>();
+        for (const id of bundleHostIds) {
+          const refused = await automaticRefreshProblem(deploymentId, id, hostPolicyFiles.get(id)!.addonIds);
+          if (!refused) continue;
+          refusedIds.add(id);
+          await failPendingHost(deploymentId, id, refused);
+          warnings.push(`${deployableHosts.find((h: any) => h.id === id)?.hostname ?? id}: ${refused}`);
+        }
+        bundleHostIds = bundleHostIds.filter((id) => !refusedIds.has(id));
       }
       // Secrets only now, with the host locks held and right before the playbook (never during the lock wait).
       // No host left (expired, or every host superseded): no secret is written at all.
@@ -2662,8 +2733,17 @@ async function executeDeploymentStartInner(
          RETURNING host_id`,
         [deploymentId, bundleHostIds]
       );
+      // Which backend's rules a host may carry from here on (expiry REMOVE; see migration 071).
+      for (const { host_id: id } of marked.rows) {
+        await pool.query(
+          `UPDATE deployment_hosts SET applied_backend = CASE WHEN may_be_applied THEN COALESCE(applied_backend, $3) ELSE $3 END
+           WHERE deployment_id=$1 AND host_id=$2`,
+          [deploymentId, id, hostPolicyFiles.get(id)?.backend ?? null]
+        );
+      }
     } catch (e) {
       cleanupSecrets();
+      await closeExecutionRun().catch(() => undefined);
       await releaseHostLocks();
       throw e;
     }
@@ -2747,9 +2827,10 @@ async function executeDeploymentStartInner(
       if (hostOk) {
         await pool.query(
           `UPDATE deployment_hosts
-           SET status='SUCCEEDED', finished_at=now(), message='ok', applied_hash=$3, applied_at=now(), applied_addon_version_ids=$4::uuid[]
+           SET status='SUCCEEDED', finished_at=now(), message='ok', applied_hash=$3, applied_at=now(), applied_addon_version_ids=$4::uuid[],
+               applied_backend=$5, compiled_at=$6::timestamptz
            WHERE deployment_id=$1 AND host_id=$2 AND status <> 'SKIPPED'`,
-          [deploymentId, hostId, hostPolicyHashes.get(hostId) || null, hostPolicyFiles.get(hostId)!.addonIds]
+          [deploymentId, hostId, hostPolicyHashes.get(hostId) || null, hostPolicyFiles.get(hostId)!.addonIds, hostPolicyFiles.get(hostId)!.backend, hostPolicyFiles.get(hostId)!.compiledAt]
         );
         const baseline = await recordLiveBaseline(deploymentId, deployableHosts.find((h: any) => h.id === hostId), hostPolicyFiles.get(hostId)?.backend);
         if (!baseline.unreachable) {
@@ -2778,9 +2859,10 @@ async function executeDeploymentStartInner(
           `UPDATE deployment_hosts
            SET status='FAILED', finished_at=now(), message=$3,
                may_be_applied = may_be_applied OR $4::boolean,
+               applied_backend = CASE WHEN $4::boolean THEN $5 ELSE applied_backend END,
                applied_at = CASE WHEN $4::boolean THEN ${UNKNOWN_OUTCOME_APPLIED_AT_SQL} ELSE applied_at END
            WHERE deployment_id=$1 AND host_id=$2 AND status <> 'SKIPPED'`,
-          [deploymentId, hostId, truncateMessage(unknown ? `Outcome unknown (the policy may or may not have been applied; run a drift check or retry): ${why}` : why), unknown]
+          [deploymentId, hostId, truncateMessage(unknown ? `Outcome unknown (the policy may or may not have been applied; run a drift check or retry): ${why}` : why), unknown, hostPolicyFiles.get(hostId)?.backend ?? null]
         );
       }
     }
@@ -2942,6 +3024,17 @@ deploymentsRouter.post('/deployments/:deploymentId/start', requireRole('operator
     });
   }
 
+  // The readiness check can take minutes (SSH to every new host): a host may have left the scope, or come under an
+  // add-on policy, meanwhile.
+  const scopeReasonNow = await scopeApprovalNeededAtStart(deploymentId);
+  if (scopeReasonNow) {
+    return res.status(409).json({
+      error: 'deployment_requires_approval',
+      message: `This deployment now needs an approval by an approver or admin (other than its creator): ${scopeReasonNow}`,
+      approvalReason: scopeReasonNow
+    });
+  }
+
   // Atomically claim QUEUED/SCHEDULED -> RUNNING (prevents double-start and enforces approval)
   const claimed = await claimDeploymentForStart(deploymentId, ['QUEUED', 'SCHEDULED']);
   if (!claimed) return explainNotStartable(deploymentId, res, ['QUEUED', 'SCHEDULED']);
@@ -2965,6 +3058,9 @@ deploymentsRouter.post('/deployments/:deploymentId/start', requireRole('operator
   res.status(202).json({ ok: true, message: 'Deployment started. Monitor progress on the deployment detail page.', deploymentId });
 });
 
+/** `expectedApprovalReason`: deployment.approval_reason as shown to the approver; the approval is refused when it changed. */
+const approveDeploymentSchema = z.object({ expectedApprovalReason: z.string().nullable().optional() });
+
 /**
  * Approve a high-risk deployment (second person). Approver must not be the deployment creator.
  */
@@ -2972,8 +3068,11 @@ deploymentsRouter.post('/deployments/:deploymentId/approve', requireRole('approv
   const deploymentId = req.params.deploymentId;
   const approverId = req.auth!.userId;
   if (!approverId) return res.status(401).json({ error: 'user_not_found' });
+  const body = approveDeploymentSchema.safeParse(req.body ?? {});
+  if (!body.success) return res.status(400).json({ error: 'invalid_body', details: body.error.issues });
 
-  const depRes = await pool.query(`SELECT status, created_by, requires_approval, approved_by, policy_version_id, addon_policy_version_ids FROM deployments WHERE id=$1`, [deploymentId]);
+  const depRes = await pool.query(`SELECT status, created_by, requires_approval, approved_by, policy_version_id, addon_policy_version_ids,
+                                          approval_reason, out_of_scope_host_ids FROM deployments WHERE id=$1`, [deploymentId]);
   const dep = depRes.rows[0];
   if (!dep) return res.status(404).json({ error: 'not_found' });
   if (!dep.requires_approval) return res.status(409).json({ error: 'approval_not_required', message: 'This deployment does not require approval.' });
@@ -2993,11 +3092,44 @@ deploymentsRouter.post('/deployments/:deploymentId/approve', requireRole('approv
   const allHosts = await pool.query(`SELECT host_id FROM deployment_hosts WHERE deployment_id=$1`, [deploymentId]);
   const scopeNow = await hostsOutsideScope(String(dep.policy_version_id), allHosts.rows.map((r: any) => String(r.host_id)), dep.addon_policy_version_ids ?? []);
 
+  // Never approve hosts the approver was not shown: the reason on record names the ones known when it was written.
+  const shown: string[] | null = dep.out_of_scope_host_ids;
+  const reasonNow = scopeNow.outside.length ? outOfScopeReason(scopeNow) : '';
+  const notShown = shown
+    ? scopeNow.outside.filter((h) => !shown.map(String).includes(h.id))
+    : String(dep.approval_reason ?? '').includes(reasonNow) ? [] : scopeNow.outside;
+  if (notShown.length > 0 && ['QUEUED', 'SCHEDULED'].includes(dep.status)) {
+    const upd = await pool.query(
+      `UPDATE deployments
+          SET out_of_scope_host_ids=$2::uuid[],
+              approval_reason = CASE WHEN approval_reason IS NULL OR approval_reason = '' THEN $3
+                                     WHEN position($3 in approval_reason) > 0 THEN approval_reason
+                                     ELSE approval_reason || E'\n' || $3 END
+        WHERE id=$1 AND approved_by IS NULL
+        RETURNING approval_reason`,
+      [deploymentId, scopeNow.outside.map((h) => h.id), reasonNow]
+    );
+    return res.status(409).json({
+      error: 'approval_scope_changed',
+      message: `Not approved: more hosts are outside the policy's scope than this deployment said when you opened it. ${reasonNow}. Review the updated reason, then approve again.`,
+      approvalReason: upd.rows[0]?.approval_reason ?? reasonNow
+    });
+  }
+  // The page was opened before the reason changed (another approver's attempt, or a refused Start).
+  if (body.data.expectedApprovalReason !== undefined && (body.data.expectedApprovalReason ?? '') !== (dep.approval_reason ?? '')) {
+    return res.status(409).json({
+      error: 'approval_scope_changed',
+      message: 'Not approved: the reason this deployment needs an approval changed after you opened it. Review the updated reason, then approve again.',
+      approvalReason: dep.approval_reason ?? null
+    });
+  }
+
   const { rows } = await pool.query(
     `UPDATE deployments SET approved_by=$2, approved_at=now(), approved_out_of_scope_host_ids=$3::uuid[]
      WHERE id=$1 AND requires_approval=true AND approved_by IS NULL AND status IN ('QUEUED', 'SCHEDULED')
+       AND approval_reason IS NOT DISTINCT FROM $4
      RETURNING *`,
-    [deploymentId, approverId, scopeNow.outside.map((h) => h.id)]
+    [deploymentId, approverId, scopeNow.outside.map((h) => h.id), dep.approval_reason ?? null]
   );
   if (!rows[0]) {
     return res.status(409).json({ error: 'not_approvable', message: `Deployment is ${dep.status}; only QUEUED or SCHEDULED deployments can be approved.` });
@@ -3100,6 +3232,15 @@ deploymentsRouter.post('/deployments/:deploymentId/resume', requireRole('operato
       });
     }
     readinessCheckedHostIds = readiness.checkedHostIds;
+    // Again: the readiness check can take minutes (see Start).
+    const scopeReasonNow = await scopeApprovalNeededAtStart(deploymentId);
+    if (scopeReasonNow) {
+      return res.status(409).json({
+        error: 'deployment_requires_approval',
+        message: `This deployment now needs an approval by an approver or admin (other than its creator), then Start to deploy its remaining hosts: ${scopeReasonNow}`,
+        approvalReason: scopeReasonNow
+      });
+    }
   }
 
   const claimed = await claimDeploymentForStart(deploymentId, ['PAUSED']);

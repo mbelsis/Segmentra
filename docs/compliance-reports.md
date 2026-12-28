@@ -103,7 +103,6 @@ The period is limited to three years. `audit_events` is rebuilt from the append-
 **Tested.** On 2026-11-16, against a running API with an empty database: `no_data` / `not_assessed` statuses, HMAC verification, the trigger refusing `UPDATE` and `DELETE`, a report without HMAC verifying as legacy, the HTML and CSV notes, and deleting the generating user. Before that, `npm run test:integration:compliance` (35 checks against the real API): generation, the integrity check and tamper detection (a stored report edited in the database is reported as not intact in JSON and HTML, and verifies again when restored), validation, roles, immutability, a fixture of an unmanaged host and IoT assets with and without a gateway reflected in the counts, the lists and the control statuses, period scoping, thresholds, HTML escaping of hostile names and the Content-Security-Policy, CSV formula neutralisation, and the audit-event dataset. In Chrome: signing in, the page, generating a report, the rendered report, the printable report and the CSV downloads.
 
 **Not tested yet**
-- **`npm run test:integration:compliance` after its tamper step was changed for the trigger and HMAC** (not re-run).
 - **The live drift check inside a report** (the code path reuses the Compliance check; only its role restriction was tested). Run it on a small inventory first.
 - **Large inventories** (thousands of hosts or many thousands of audit events) for generation time and the 500-row caps.
 - **Saving the printable report as PDF** in different browsers, and printing layout.

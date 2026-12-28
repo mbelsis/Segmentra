@@ -406,7 +406,9 @@ export const api = {
   cancelDeployment: (deploymentId: string) =>
     request<{ ok: boolean; hostsSkipped?: number; hostsStillRunning?: number }>(`/deployments/${deploymentId}/cancel`, { method: 'POST' }),
   retryFailedHosts: (deploymentId: string) => request<{ ok: boolean; deployment: any; hostsReset: number }>(`/deployments/${deploymentId}/retry-failed`, { method: 'POST' }),
-  approveDeployment: (deploymentId: string) => request<{ deployment: any }>(`/deployments/${deploymentId}/approve`, { method: 'POST' }),
+  /** `shownReason`: the approval reason on screen; the API refuses (409 approval_scope_changed) when it is another one by now. */
+  approveDeployment: (deploymentId: string, shownReason: string | null) =>
+    request<{ deployment: any }>(`/deployments/${deploymentId}/approve`, { method: 'POST', body: JSON.stringify({ expectedApprovalReason: shownReason }) }),
   deploymentHosts: (deploymentId: string) => request<{ hosts: any[] }>(`/deployments/${deploymentId}/hosts`),
 
   // Paged: pass `before` = the previous response's nextCursor to get the next (older) page; nextCursor is null

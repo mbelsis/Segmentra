@@ -253,7 +253,7 @@ test('logout bumps token_version of the token owner; change-password bumps it an
   const hash = await hashPassword('old-password-1');
   t.mock.method(pool, 'query', async (sql, args) => {
     queries.push({ sql, args });
-    if (sql.includes('password_hash FROM users WHERE id=$1')) return { rows: [{ id: UID, username: 'alice', password_hash: hash }] };
+    if (sql.includes('password_hash, token_version FROM users WHERE id=$1')) return { rows: [{ id: UID, username: 'alice', password_hash: hash, token_version: 7 }] };
     if (sql.includes('RETURNING token_version')) return { rows: [{ token_version: 8 }] };
     return { rows: [], rowCount: 1 };
   });

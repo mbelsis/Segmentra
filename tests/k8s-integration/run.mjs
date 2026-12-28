@@ -312,9 +312,10 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
   const wlNoLabels = (await api('POST', `/k8s/clusters/${cluster.id}/workloads`, { token: op, body: { namespace: 'seg-clients', kind: 'Pod', name: 'unlabelled' } })).workload;
   await api('POST', `/k8s/workloads/${wlNoLabels.id}/map-tag`, { token: op, body: { tagId: tagEmpty.id } });
 
-  async function generateAndApply(versionId, namespace, policyName, extra = {}) {
-    // Round 7: a namespace-wide deny-all (allowDenyAll, or applying a manifest without ingress rules) is admin only.
-    const who = extra.allowDenyAll ? admin : op;
+  async function generateAndApply(versionId, namespace, policyName, { replacesOtherSet = false, ...extra } = {}) {
+    // Round 7: a namespace-wide deny-all (allowDenyAll, or applying a manifest without ingress rules) is admin only,
+    // and so is replacing a policy that was applied from another policy set.
+    const who = extra.allowDenyAll || replacesOtherSet ? admin : op;
     const r = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: who, expect: 201, body: { policyVersionId: versionId, namespace, policyName, ...extra } });
     const dir = mkdtempSync(join(tmpdir(), 'segmentra-k8s-'));
     const file = join(dir, `${policyName}.json`);
@@ -398,7 +399,12 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
   const v2 = await approvedVersion('k8s-main-v2', [
     rule(10, { protocol: 'tcp', ports: '5432', sourceType: 'CIDR', sourceValue: `${ips['client-a']}/32,${ips['client-f']}/32`, comment: 'cidr-list' })
   ]);
-  await generateAndApply(v2.id, NS, 'segmentra-main');
+  // v2 belongs to another policy set than the applied segmentra-main: an operator may generate it, not apply it.
+  const byOp = await api('POST', `/k8s/clusters/${cluster.id}/deploy-policy`, { token: op, expect: 201, body: { policyVersionId: v2.id, namespace: NS, policyName: 'segmentra-main' } });
+  const byOpApply = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${byOp.networkPolicy.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
+  const byOpBody = await byOpApply.json().catch(() => ({}));
+  check('an operator cannot replace a policy applied from another policy set (403)', byOpApply.status === 403 && byOpBody.error === 'different_policy_set_requires_admin', `${byOpApply.status} ${byOpBody.error ?? ''}`);
+  await generateAndApply(v2.id, NS, 'segmentra-main', { replacesOtherSet: true });
   await sleep(3000);
   await T('client-f (added) -> tcp 5432', 'client-f', 5432, 'tcp', ib(true));
   await T('client-b (removed) -> tcp 8080', 'client-b', 8080, 'tcp', false);
@@ -408,7 +414,7 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
   const live = nps.filter((n) => n.policy_name === 'segmentra-main');
   check('older manifests with the same name are marked SUPERSEDED', live.some((n) => n.status === 'SUPERSEDED') && live.filter((n) => n.status === 'APPLIED').length === 1);
   const supersededRow = live.find((n) => n.status === 'SUPERSEDED');
-  const reapplyOld = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${supersededRow.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
+  const reapplyOld = await fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${supersededRow.id}/apply`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` }, body: '{}' }); // an operator is refused earlier (403): it is from another policy set
   check('applying a superseded manifest is refused (409)', reapplyOld.status === 409);
 
   // Ownership of the live object: removal must not delete a newer policy, and apply must re-check the source version.
@@ -416,7 +422,7 @@ subjects: [{ kind: ServiceAccount, name: ${name}, namespace: kube-system }]
   const OWN = 'segmentra-ownership', OWN_NS = 'seg-clients';
   const post = (path) => fetch(`${apiBase}/k8s/clusters/${cluster.id}/network-policies/${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${op}` }, body: '{}' });
   const own1 = await generateAndApply(vMain.id, OWN_NS, OWN);
-  const own2 = await generateAndApply(v2.id, OWN_NS, OWN);
+  const own2 = await generateAndApply(v2.id, OWN_NS, OWN, { replacesOtherSet: true });
   const ownLive = async () => JSON.parse((await kubectl('get', 'networkpolicy', OWN, '-n', OWN_NS, '-o', 'json')).out);
   const uidBefore = (await ownLive()).metadata.uid;
   check('the live policy carries the id of the record that applied it', (await ownLive()).metadata.annotations['segmentra.io/record-id'] === own2.networkPolicy.id);

@@ -431,8 +431,9 @@ test('04-3: template authors are counted from the generated set\'s last approved
   assert.deepEqual(await bp.blueprintAuthorsSinceApproval(db, TEMPLATE_ID, SET_ID), [OTHER_ID, USER_ID]);
   const { sql, params } = db.calls[0];
   assert.deepEqual(params, [TEMPLATE_ID, SET_ID]);
-  // the cut: when the newest approved version of that set was generated (what it contains was reviewed with it)
-  assert.match(sql, /SELECT pv\.created_at FROM policy_versions pv\s+WHERE pv\.policy_set_id = \$2 AND pv\.status IN \('APPROVED', 'DEPLOYED'\)\s+ORDER BY pv\.version_number DESC LIMIT 1/);
+  // the cut: the newest Generate whose version was approved as generated (tests/audit-2026-12-28/run.mjs runs it)
+  assert.match(sql, /g\.action = 'PROJECT_BLUEPRINT_GENERATE'/);
+  assert.match(sql, /p->>'contentHash' = pv\.approved_rules_hash/);
   assert.match(sql, /cut\.at IS NULL OR a\.timestamp > cut\.at/);
   assert.match(sql, /a\.entity_type = 'project_blueprint' AND a\.entity_id = \$1::uuid/);
   assert.match(sql, /a\.action = 'PROJECT_BLUEPRINT_CREATE'/);
@@ -664,7 +665,7 @@ function deploymentWorld(on, createdBy) {
   const state = { approved: 0 };
   const calls = stubPool((sql, params) => {
     if (isSettingRead(sql, params)) return settingRow(on);
-    if (/SELECT status, created_by, requires_approval, approved_by, policy_version_id, addon_policy_version_ids FROM deployments WHERE id=\$1/.test(sql)) {
+    if (/SELECT status, created_by, requires_approval, approved_by, policy_version_id, addon_policy_version_ids,\s+approval_reason, out_of_scope_host_ids FROM deployments WHERE id=\$1/.test(sql)) {
       return { rows: [{ status: 'QUEUED', created_by: createdBy, requires_approval: true, approved_by: null, policy_version_id: VERSION_ID, addon_policy_version_ids: [] }] };
     }
     if (/UPDATE deployments SET approved_by=\$2/.test(sql)) {

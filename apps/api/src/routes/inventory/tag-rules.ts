@@ -179,7 +179,12 @@ tagRulesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =>
     await client.query('BEGIN');
     // Guard lock before any row lock (lock order: guard lock, then rows; see acquireRuleGuardLock).
     if (!isAdmin(req)) await acquireRuleGuardLock(client);
-    const before = await client.query(`SELECT tag_id, enabled FROM tag_rules WHERE id = $1 FOR UPDATE`, [req.params.id]);
+    // The edit form always sends the criteria: compared as jsonb, so saving without a change is no change.
+    const before = await client.query(
+      `SELECT tag_id, enabled, ($2::jsonb IS NOT NULL AND criteria IS DISTINCT FROM $2::jsonb) AS criteria_changed
+         FROM tag_rules WHERE id = $1 FOR UPDATE`,
+      [req.params.id, b.criteria ? JSON.stringify(b.criteria) : null]
+    );
     if (!before.rows[0]) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'not_found' });
@@ -214,12 +219,16 @@ tagRulesRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =>
     );
     updated = rows[0];
 
-    // Retargeted, disabled or re-scoped: drop what this rule assigned; re-evaluation below
-    // re-applies the (new) tag to hosts that still match an enabled rule.
+    // Retargeted or disabled: drop what this rule assigned; the re-evaluation below applies the (new) tag to the hosts
+    // that match. Changed criteria: the re-evaluation removes the tag from the hosts that no longer match and leaves
+    // the others alone. Taking it from all and putting it back would give them a new assigned_at, and with it a
+    // deployment approval for hosts that never left the scope. Disabled hosts are not evaluated: theirs go here.
     const tagChanged = before.rows[0].tag_id !== updated.tag_id;
     const disabled = before.rows[0].enabled && !updated.enabled;
-    if (tagChanged || disabled || b.criteria) {
+    if (tagChanged || disabled) {
       removedTags = await removeRuleAssignedTags(req.params.id, client);
+    } else if (before.rows[0].criteria_changed === true) {
+      removedTags = await removeRuleAssignedTags(req.params.id, client, { disabledHostsOnly: true });
     }
     const blocked = ruleGuard ? await ruleGuard() : null;
     if (blocked) {

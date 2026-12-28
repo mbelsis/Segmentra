@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { SshHostInfo } from './types.js';
+import { backendConflictCheckScript, backendConflictFound } from './backend-conflict.js';
 import { DETECT_FIREWALL_BACKEND, isManagedBackend, managerCommand } from './manager-scripts.js';
 import { runSshSudo, shq, type SshConnectionOptions } from './ssh-options.js';
 import {
@@ -29,6 +30,35 @@ export interface RemovePolicyResult {
   persistence?: PersistenceResult;
 }
 
+export interface RemovePolicyOptions extends SshConnectionOptions {
+  /**
+   * After the removal, look for Segmentra rules in EVERY backend and fail when some are left. The backend given may not
+   * be the one the rules are in (it was changed in the inventory), and removing from the wrong one finds nothing and
+   * succeeds. Not for removing the previous backend's rules, where the current backend's must stay.
+   */
+  verifyNothingLeft?: boolean;
+}
+
+/** Remove Segmentra's policy from a host (see removeFromBackend); optionally verify that none is left in any backend. */
+export async function removeSegmentraPolicy(host: SshHostInfo, opts: RemovePolicyOptions = {}): Promise<RemovePolicyResult> {
+  const { verifyNothingLeft, ...ssh } = opts;
+  const removed = await removeFromBackend(host, ssh);
+  if (!removed.success || !verifyNothingLeft) return removed;
+  let problem: string | null = null;
+  try {
+    const check = await runSshSudo(host, backendConflictCheckScript('none'), ssh);
+    if (check.exitCode !== 0 || !/segmentra-backend-conflict:/.test(check.stdout)) {
+      const found = backendConflictFound(check.stdout);
+      problem = found
+        ? `Segmentra rules are still active on the host in another firewall backend: ${found}`
+        : `could not verify that no Segmentra rules are left on the host (exit ${check.exitCode}): ${check.stderr.trim()}`;
+    }
+  } catch (error: any) {
+    problem = `could not verify that no Segmentra rules are left on the host: ${error?.message ?? String(error)}`;
+  }
+  return problem ? { ...removed, success: false, exitCode: 1, stderr: `${removed.stderr}\nError: ${problem}\n` } : removed;
+}
+
 /**
  * Remove Segmentra's policy from a host, leaving every other firewall rule alone.
  *
@@ -46,7 +76,7 @@ export interface RemovePolicyResult {
  * not come back after a reboot (see persist-scripts.ts).
  * With host.backend 'auto'/undefined, both are attempted where the tools exist.
  */
-export async function removeSegmentraPolicy(host: SshHostInfo, opts: SshConnectionOptions = {}): Promise<RemovePolicyResult> {
+async function removeFromBackend(host: SshHostInfo, opts: SshConnectionOptions): Promise<RemovePolicyResult> {
   if (!host.backend || host.backend === 'auto') {
     const detected = await runSshSudo(host, DETECT_FIREWALL_BACKEND, opts);
     if (detected.exitCode !== 0 || !['nftables', 'iptables', 'firewalld', 'ufw'].includes(detected.stdout.trim())) {

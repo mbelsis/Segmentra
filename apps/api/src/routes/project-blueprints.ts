@@ -24,6 +24,7 @@ import {
   BlueprintError, blueprintOverview, generateFromBlueprint, lineProblems, listBlueprints, loadBlueprint,
   MAX_BLUEPRINT_LINES, normalizeLines, replaceProjects, replaceLines, blueprintBaseProblem, linesHash
 } from '../services/project-blueprints.js';
+import { lockPolicyLayering } from '../services/policy-layers.js';
 import { evaluateAllRules } from '../services/tag-rule-engine.js';
 
 export const projectBlueprintsRouter = Router();
@@ -86,6 +87,7 @@ projectBlueprintsRouter.post('/', WRITE, async (req, res) => {
   try {
     await client.query('BEGIN');
     if (b.basePolicySetId) {
+      await lockPolicyLayering(client);
       const problem = await blueprintBaseProblem(client, null, b.basePolicySetId);
       if (problem) throw new BlueprintError(400, 'base_policy_set_invalid', problem);
     }
@@ -128,6 +130,7 @@ projectBlueprintsRouter.put('/:id', WRITE, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (b.basePolicySetId) await lockPolicyLayering(client); // before the row lock
     const existing = (await client.query(`SELECT id, name, base_policy_set_id FROM project_blueprints WHERE id::text = $1 FOR UPDATE`, [req.params.id])).rows[0];
     if (!existing) {
       await client.query('ROLLBACK');

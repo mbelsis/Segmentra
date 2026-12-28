@@ -11,6 +11,8 @@
     "db:migrate": "npm run migrate:up -w @segmentra/db",
     "db:seed": "npm run seed -w @segmentra/db",
     "db:demo": "node packages/db/scripts/load-demo.js",
+    "licenses": "node scripts/third-party-notices.mjs",
+    "licenses:check": "node scripts/third-party-notices.mjs --check",
     "lint": "npm run lint --workspaces --if-present",
     "test:integration:ssh-docker": "node ./tests/run-docker-ssh-integration.mjs",
     "test:security": "npm run build -w @segmentra/api && node --test tests/security-regressions.test.mjs",
@@ -45,6 +47,8 @@
     "test:integration:sessions": "npm run build && node tests/review-fixes/sessions.mjs",
     "test:integration:round3": "npm run build && node tests/review-fixes/round3.mjs",
     "test:review-2026-12": "npm run build && node --test tests/review-2026-12-compliance.test.mjs tests/review-2026-12-deployments.test.mjs tests/review-2026-12-infra.test.mjs tests/review-2026-12-integrations.test.mjs tests/review-2026-12-inventory.test.mjs tests/review-2026-12-jobs.test.mjs tests/review-2026-12-policy.test.mjs",
+    "test:audit-2026-12-28": "npm run build && node --test tests/audit-2026-12-28.test.mjs",
+    "test:integration:audit-2026-12-28": "npm run build && node tests/audit-2026-12-28/run.mjs",
     "test:deps": "npm run build && node --test tests/deps-zod4.test.mjs tests/siem-default-tcp.test.mjs"
   },
   "engines": {

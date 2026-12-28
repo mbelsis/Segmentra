@@ -98,11 +98,20 @@ export function ProjectBlueprintsPage() {
     setBaseCandidates(o.baseCandidates);
   }
 
-  // Only the answer for the template opened last may fill the form: Save writes what is on screen to `selectedId`.
+  // Only the answer for the template opened last may fill the form, and every action uses the id of the template that
+  // is on screen (`shown`), never of one that is still loading.
   const openSeq = useRef(0);
+  const openId = useRef<string | null>(null);
+  const shown = data?.blueprint.id ?? null;
+  /** An answer to Save, Generate, ... that arrives after another template was opened is dropped. */
+  function fillIfShown(o: BlueprintOverview) {
+    if (openId.current === o.blueprint.id) fill(o);
+  }
 
   async function open(id: string) {
     const seq = ++openSeq.current;
+    openId.current = id;
+    if (id !== shown) setData(null);
     setError(null); setNotice(null); setResults([]); setCreating(false); setSelectedId(id);
     setSearchParams({ id }, { replace: true });
     try {
@@ -119,6 +128,7 @@ export function ProjectBlueprintsPage() {
   }
 
   async function startNew() {
+    openId.current = null;
     openSeq.current++; // a template still loading must not fill the new form
     setError(null); setNotice(null); setResults([]);
     setCreating(true); setSelectedId(null); setData(null);
@@ -167,22 +177,26 @@ export function ProjectBlueprintsPage() {
         protocol: l.protocol, ports: (l.ports ?? '').trim() || null, comment: (l.comment ?? '').trim() || null
       }))
     };
+    if (!creating && !shown) return;
+    const seq = openSeq.current;
     setBusy(true);
     try {
-      const o = creating ? await api.projectBlueprints.create(body) : await api.projectBlueprints.update(selectedId!, body);
+      const o = creating ? await api.projectBlueprints.create(body) : await api.projectBlueprints.update(shown!, body);
+      await loadList();
+      if (seq !== openSeq.current) return; // another template was opened meanwhile
+      openId.current = o.blueprint.id;
       fill(o); setCreating(false); setSelectedId(o.blueprint.id);
       setSearchParams({ id: o.blueprint.id }, { replace: true });
       setNotice(o.blueprint.generatedCurrent ? 'Saved.' : 'Saved. The policies do not contain these changes yet: click "Generate policies".');
-      await loadList();
     } catch (e) { setError(lineProblemsText(e)); } finally { setBusy(false); }
   }
 
   async function generate() {
-    if (!selectedId) return;
+    if (!shown) return;
     setError(null); setNotice(null); setResults([]); setBusy(true);
     try {
-      const r = await api.projectBlueprints.generate(selectedId);
-      fill(r.overview);
+      const r = await api.projectBlueprints.generate(shown);
+      fillIfShown(r.overview);
       const made = r.policies.filter((p: any) => p.action === 'created' || p.action === 'new_version');
       setNotice(made.length
         ? `Generated ${made.length} draft version${made.length === 1 ? '' : 's'} (${made.map((p: any) => p.serverName).join(', ')}). Nothing is active until they are approved and deployed.`
@@ -204,7 +218,7 @@ export function ProjectBlueprintsPage() {
       try { out.push(`${label(item)}: ${await run(item)}`); } catch (e) { out.push(`${label(item)}: FAILED - ${errorMessage(e)}`); }
     }
     setResults(out);
-    try { if (selectedId) fill(await api.projectBlueprints.get(selectedId)); } catch (e) { setError(errorMessage(e)); }
+    try { if (shown) fillIfShown(await api.projectBlueprints.get(shown)); } catch (e) { setError(errorMessage(e)); }
     setBusy(false);
   }
 
@@ -252,7 +266,7 @@ export function ProjectBlueprintsPage() {
   }
 
   async function saveAutoUpdate(enabled: boolean) {
-    if (!selectedId || !data) return;
+    if (!shown || !data) return;
     const maxHosts = Math.round(Number(autoMax));
     if (!Number.isFinite(maxHosts) || maxHosts < 1 || maxHosts > 500) { setError('The limit must be a number from 1 to 500.'); return; }
     if (enabled && !data.blueprint.autoUpdate.enabled && !confirm(
@@ -260,14 +274,14 @@ export function ProjectBlueprintsPage() {
       `From now on Segmentra changes firewalls by itself when a server joins or leaves a project of this project template: it deploys the already approved policies again so the address lists are right.\n\n` +
       `It never deploys new rules, never skips an approval, and does nothing when more than ${maxHosts} servers would change in one run. The deployments are created in your name.`)) return;
     setError(null); setBusy(true);
-    try { fill(await api.projectBlueprints.setAutoUpdate(selectedId, { enabled, maxHosts })); } catch (e) { setError(errorMessage(e)); }
+    try { fillIfShown(await api.projectBlueprints.setAutoUpdate(shown, { enabled, maxHosts })); } catch (e) { setError(errorMessage(e)); }
     setBusy(false);
   }
 
   async function runAutoNow() {
-    if (!selectedId) return;
+    if (!shown) return;
     setError(null); setBusy(true);
-    try { fill((await api.projectBlueprints.runAutoUpdate(selectedId)).overview); } catch (e) { setError(errorMessage(e)); }
+    try { fillIfShown((await api.projectBlueprints.runAutoUpdate(shown)).overview); } catch (e) { setError(errorMessage(e)); }
     setBusy(false);
   }
 
@@ -275,16 +289,19 @@ export function ProjectBlueprintsPage() {
     setError(null); setBusy(true);
     try {
       await api.recheckOutdatedPolicies();
-      if (selectedId) fill(await api.projectBlueprints.get(selectedId));
+      if (shown) fillIfShown(await api.projectBlueprints.get(shown));
     } catch (e) { setError(errorMessage(e)); }
     setBusy(false);
   }
 
   async function remove() {
-    if (!selectedId || !data) return;
+    if (!shown || !data) return;
     if (!confirm(`Delete the project template "${data.blueprint.name}"?\n\nOnly the list is deleted. The policy sets it generated, their tags and auto-tagging rules stay, and nothing changes on any firewall.`)) return;
     try {
-      await api.projectBlueprints.remove(selectedId);
+      const seq = openSeq.current;
+      await api.projectBlueprints.remove(shown);
+      if (seq !== openSeq.current) { await loadList(); return; }
+      openId.current = null;
       setSelectedId(null); setData(null); setNotice('Project template deleted. Its policy sets were kept.');
       setSearchParams({}, { replace: true });
       await loadList();

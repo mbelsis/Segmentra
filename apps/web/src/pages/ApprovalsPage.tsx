@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import { Modal } from '../components/Modal';
@@ -37,6 +37,10 @@ export function ApprovalsPage() {
   const [rulesFor, setRulesFor] = useState<any | null>(null);
   const [rules, setRules] = useState<any[]>([]);
   const [rulesLoading, setRulesLoading] = useState(false);
+  // The version whose rules are really on screen: only that one can be approved from the dialog.
+  const [rulesLoadedFor, setRulesLoadedFor] = useState<string | null>(null);
+  const [rulesError, setRulesError] = useState('');
+  const rulesSeq = useRef(0); // answers for a dialog that was closed or reopened for another version are dropped
   const [rejectFor, setRejectFor] = useState<any | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   // Names of tags, VLANs, hosts and devices, so rules read "TAG web" instead of an id
@@ -82,15 +86,22 @@ export function ApprovalsPage() {
   }
 
   async function openRules(v: any) {
+    const seq = ++rulesSeq.current;
     setRulesFor(v);
     setRules([]);
+    setRulesLoadedFor(null);
+    setRulesError('');
+    setLoadingDiff(false);
     setCurrentVersionId('');
     setImpactDiff(null);
     setSampleHostIds([]);
     setApprovedVersions([]);
     setRulesLoading(true);
     try {
-      const [r, vs] = await Promise.all([api.rules(v.id), api.versions(v.policy_set_id)]);
+      // The versions are only for the optional impact analysis: without them the rules can still be reviewed.
+      const [r, vs] = await Promise.all([api.rules(v.id), api.versions(v.policy_set_id).catch(() => ({ versions: [] as any[] }))]);
+      if (seq !== rulesSeq.current) return;
+      setRulesLoadedFor(v.id);
       setRules((r.rules || []).slice().sort((a: any, b: any) => a.order_index - b.order_index));
       setApprovedVersions(
         (vs.versions || [])
@@ -98,9 +109,9 @@ export function ApprovalsPage() {
           .sort((a: any, b: any) => b.version_number - a.version_number)
       );
     } catch (e: any) {
-      setError(String(e.message || e));
+      if (seq === rulesSeq.current) setRulesError(String(e.message || e));
     } finally {
-      setRulesLoading(false);
+      if (seq === rulesSeq.current) setRulesLoading(false);
     }
   }
 
@@ -158,15 +169,17 @@ export function ApprovalsPage() {
 
   async function loadImpactDiff() {
     if (!rulesFor || !currentVersionId || sampleHostIds.length === 0) return;
+    const seq = rulesSeq.current;
     setLoadingDiff(true);
     try {
       const result = await api.policyImpactDiff(rulesFor.id, currentVersionId, sampleHostIds);
-      setImpactDiff(result.diff);
+      if (seq === rulesSeq.current) setImpactDiff(result.diff);
     } catch (e: any) {
+      if (seq !== rulesSeq.current) return;
       setError(`Failed to load impact diff: ${e.message}`);
       setImpactDiff(null);
     } finally {
-      setLoadingDiff(false);
+      if (seq === rulesSeq.current) setLoadingDiff(false);
     }
   }
 
@@ -303,7 +316,8 @@ export function ApprovalsPage() {
             <>
               <button className="btn-secondary" onClick={() => navigate(`/policy-version/${rulesFor.id}`)}>Open full page</button>
               <button className="btn-danger" onClick={() => { setRejectFor(rulesFor); setRejectReason(''); }}>Reject</button>
-              <button className="btn-primary" onClick={() => handleApprove(rulesFor)} disabled={actionLoading === rulesFor.id}>Approve</button>
+              <button className="btn-primary" onClick={() => handleApprove(rulesFor)} disabled={actionLoading === rulesFor.id || rulesLoadedFor !== rulesFor.id}
+                title={rulesLoadedFor !== rulesFor.id ? 'The rules have not been loaded' : undefined}>Approve</button>
             </>
           }
         >
@@ -320,6 +334,11 @@ export function ApprovalsPage() {
 
           {rulesLoading ? (
             <div style={{ padding: 20, textAlign: 'center', color: '#78644e' }}>Loading rules...</div>
+          ) : rulesError ? (
+            <div className="error-banner">
+              The rules could not be loaded, so this version cannot be approved here: {rulesError}{' '}
+              <button type="button" className="btn-small" onClick={() => openRules(rulesFor)}>Retry</button>
+            </div>
           ) : rules.length === 0 ? (
             <div style={{ padding: 20, textAlign: 'center', color: '#97846c' }}>This version has no rules.</div>
           ) : (

@@ -696,7 +696,7 @@ authRouter.post('/change-password', requireAuth, requireSession, async (req, res
 
   // Check if user has a local password (password_hash)
   const userRes = await pool.query(
-    `SELECT id, username, password_hash FROM users WHERE id=$1`,
+    `SELECT id, username, password_hash, token_version FROM users WHERE id=$1`,
     [req.auth!.userId]
   );
 
@@ -742,10 +742,17 @@ authRouter.post('/change-password', requireAuth, requireSession, async (req, res
 
   // Bumping token_version revokes every existing session of this user (a stolen token stops working);
   // the caller gets a fresh token so this session continues.
+  // Only over the password that was checked above: an admin reset or deactivation that landed while the hashes were
+  // computed wins, or whoever holds the old password would keep the account.
   const upd = await pool.query(
-    `UPDATE users SET password_hash=$1, token_version = token_version + 1 WHERE id=$2 RETURNING token_version`,
-    [newPasswordHash, user.id]
+    `UPDATE users SET password_hash=$1, token_version = token_version + 1
+      WHERE id=$2 AND password_hash=$3 AND token_version=$4 AND is_active = true
+      RETURNING token_version`,
+    [newPasswordHash, user.id, user.password_hash, user.token_version]
   );
+  if (!upd.rows[0]) {
+    return res.status(409).json({ error: 'account_changed', message: 'Your account was changed while the password was being updated, so it was not changed here. Sign in again.' });
+  }
   await auditRequest(req, {
     action: 'PASSWORD_CHANGE', entityType: 'user', entityId: user.id,
     metadata: { username: user.username, sessionsRevoked: true }

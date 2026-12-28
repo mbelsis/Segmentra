@@ -11,7 +11,7 @@ import { PROTOCOLS, parsePortRanges, servicesForRule } from './iot-protocols.js'
  *   NO_IP                 a gateway is assigned, but the asset has no IP address, so nothing can be enforced for it
  *   GATEWAY_NOT_DEPLOYED  no assigned gateway has a policy deployed
  *   PENDING_DEPLOY        some gateway was deployed before the assignment or the last change of the asset
- *   PROTECTED             every assigned gateway was deployed after the assignment (the asset is default-denied there)
+ *   PROTECTED             every assigned gateway runs rules compiled after the assignment (the asset is default-denied there)
  */
 export type CoverageState = 'NO_GATEWAY' | 'NO_IP' | 'GATEWAY_NOT_DEPLOYED' | 'PENDING_DEPLOY' | 'PROTECTED';
 export const COVERAGE_STATES: CoverageState[] = ['NO_GATEWAY', 'NO_IP', 'GATEWAY_NOT_DEPLOYED', 'PENDING_DEPLOY', 'PROTECTED'];
@@ -62,6 +62,7 @@ export async function computeIotCoverage(): Promise<{ assets: CoverageAsset[]; s
   const last = hostIds.length
     ? await q(
         `SELECT DISTINCT ON (dh.host_id) dh.host_id, COALESCE(dh.finished_at, d.finished_at, d.created_at) AS at, dh.expiry_status,
+                COALESCE(dh.compiled_at, dh.started_at, dh.finished_at, d.started_at, d.created_at) AS compiled_at,
                 pv.id AS version_id, pv.version_number, ps.name AS policy_set
            FROM deployment_hosts dh JOIN deployments d ON d.id = dh.deployment_id
            JOIN policy_versions pv ON pv.id = d.policy_version_id JOIN policy_sets ps ON ps.id = pv.policy_set_id
@@ -79,6 +80,7 @@ export async function computeIotCoverage(): Promise<{ assets: CoverageAsset[]; s
   const names = {
     tag: new Map((await q(`SELECT id::text, name FROM tags`)).map((r) => [r.id, r.name])),
     vlan: new Map((await q(`SELECT id::text, name FROM vlans`)).map((r) => [r.id, r.name])),
+    vlanSubnet: new Map((await q(`SELECT id::text, subnet::text FROM vlans WHERE subnet IS NOT NULL`)).map((r) => [r.id, r.subnet])),
     host: new Map((await q(`SELECT id::text, hostname AS name FROM hosts`)).map((r) => [r.id, r.name])),
   };
   const fromLabel = (r: any) => (r.source_type === 'CIDR' ? String(r.source_value) : `${r.source_type.toLowerCase()} ${(names as any)[r.source_type.toLowerCase()]?.get(String(r.source_value)) ?? r.source_value}`);
@@ -87,7 +89,13 @@ export async function computeIotCoverage(): Promise<{ assets: CoverageAsset[]; s
     switch (r.destination_type) {
       case 'IOT_ASSET': return v === a.id;
       case 'TAG': return a.tag_ids.includes(v);
-      case 'VLAN': return !!a.vlan_id && v === a.vlan_id;
+      case 'VLAN': {
+        // As the compiler resolves it (forward-rules.ts): the VLAN's subnet when it has one, else its member assets.
+        // Discovered devices usually have an address in the subnet and no vlan_id.
+        const subnet = names.vlanSubnet.get(v);
+        if (subnet) return !!a.ip_address && safeContains(subnet, String(a.ip_address).split('/')[0]);
+        return !!a.vlan_id && v === a.vlan_id;
+      }
       case 'CIDR': {
         if (!a.ip_address) return false;
         const ip = String(a.ip_address).split('/')[0];
@@ -103,7 +111,8 @@ export async function computeIotCoverage(): Promise<{ assets: CoverageAsset[]; s
       const dep = lastBy.get(l.host_id);
       const deployedAt = dep ? new Date(dep.at) : null;
       const status: 'not_deployed' | 'pending' | 'deployed' = !deployedAt ? 'not_deployed'
-        : deployedAt < new Date(l.assigned_at) || deployedAt < new Date(a.updated_at) ? 'pending' : 'deployed';
+        // Compared with when the rules were compiled: an asset assigned while the gateway was being deployed is not in them.
+        : new Date(dep.compiled_at) < new Date(l.assigned_at) || new Date(dep.compiled_at) < new Date(a.updated_at) ? 'pending' : 'deployed';
       return { id: l.host_id as string, hostname: l.hostname as string, assignedAt: new Date(l.assigned_at).toISOString(), deployedAt: deployedAt?.toISOString() ?? null, status };
     });
     const ip = String(a.ip_address ?? '').trim();

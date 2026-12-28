@@ -242,7 +242,16 @@ while IFS= read -r HOST <&3 || [ -n "$HOST" ]; do
   else
     V6_FILE="$BACKUP_DIR/ip6tables.${BACKUP_FILE##*/iptables.}"
     remote_script "$HOST" "$IPT_SH" restore iptables "$BACKUP_FILE" 2>&1 | sed 's/^/  /' || RC=$?
-    HAS_V6=$(remote "$HOST" "sudo -n test -s '$V6_FILE' && command -v ip6tables-restore >/dev/null 2>&1 && echo yes || echo no" 2>/dev/null) || HAS_V6=no
+    # Looked up as root: /usr/sbin is not in a normal user's PATH on Debian. No answer is a failure, never "no IPv6".
+    HAS_V6=$(remote "$HOST" "sudo -n sh -c 'PATH=\$PATH:/usr/sbin:/sbin; test -s \"\$1\" || { echo no; exit 0; }; if command -v ip6tables-restore >/dev/null 2>&1; then echo yes; elif test -e /proc/net/if_inet6; then echo missing-tool; else echo no; fi' sh '$V6_FILE'" 2>/dev/null) || HAS_V6=error
+    if [ "$HAS_V6" != "yes" ] && [ "$HAS_V6" != "no" ]; then
+      if [ "$HAS_V6" = "missing-tool" ]; then
+        echo "  ✗ IPv6 rules NOT restored: ip6tables-restore is not installed on this host"
+      else
+        echo "  ✗ IPv6 rules NOT restored: could not check for the IPv6 backup"
+      fi
+      if [ "$RC" -eq 0 ]; then RC=1; fi
+    fi
     if [ "$HAS_V6" = "yes" ]; then
       RC6=0
       remote_script "$HOST" "$IPT_SH" restore ip6tables "$V6_FILE" 2>&1 | sed 's/^/  /' || RC6=$?

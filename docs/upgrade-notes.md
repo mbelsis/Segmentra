@@ -2,6 +2,22 @@
 
 What changes for operators when upgrading. Read it before running `docker compose up -d --build` (see [Upgrading to a New Version](installation.md#upgrading-to-a-new-version)). The newest release comes first.
 
+## Audit fixes (28 December 2026)
+
+Migration 071 (new columns only). Rebuild the API and web images together (`docker compose up -d --build`).
+
+- **Email:** before this version, `smtp://` could send the SMTP password without encryption when the server did not offer STARTTLS. Such servers are now refused unless `SEGMENTRA_SMTP_ALLOW_PLAINTEXT=true`. If you use email notifications with `smtp://` and your server offered no STARTTLS, change that password.
+- **Expiry "Remove":** the rules are removed from the firewall backend they were deployed to, even when the host's backend was changed in the inventory since. Afterwards the host is checked for remaining Segmentra rules, and the expiry fails (with a notification) when some are found. For deployments from before the upgrade the backend is not recorded, so the current one is used.
+- **Approving a deployment** is refused with `409 approval_scope_changed` when other hosts than those shown to the approver are outside the policy's scope by then. The reason is updated; read it and approve again. API clients can send `expectedApprovalReason`.
+- **Start and resume** check the scope again right before the rules are used. A host that came into an add-on policy's scope in between fails and is not changed.
+- **Automatic updates:** a host with a temporary policy no longer stops the other hosts of the same update.
+- **Tag rules:** editing a rule keeps the membership time of hosts that still match, so their deployments need no new approval.
+- **Changing a password** answers `409 account_changed` when an admin reset or deactivated the account at the same moment.
+- **Deactivating a user** revokes the user's API tokens for good; create new ones after reactivating the account.
+- **High risk:** the port `sshd` listens on behind a port forward counts as an SSH port, so some policies that needed no high-risk approval may need one now.
+- **Compliance reports:** a NetworkPolicy that is missing in the cluster counts as drift, and long lists no longer hide unmanaged hosts. New reports can therefore show more findings than earlier ones.
+- **SIEM forwarding** continues when an API instance loses the primary role and gets it back.
+
 ## New setting: users may approve their own changes (December 2026)
 
 No migration. Off by default, so nothing changes on upgrade.

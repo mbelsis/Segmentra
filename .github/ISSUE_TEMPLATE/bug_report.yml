@@ -1,0 +1,53 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems do not belong here: see the [security policy](https://github.com/mbelsis/Segmentra/security/policy).
+        Remove passwords, tokens, keys, and real host names and addresses from everything you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit
+      description: Output of `git rev-parse --short HEAD`
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run Segmentra?
+      options:
+        - Docker Compose
+        - Docker Compose with docker-compose.hardened.yml
+        - Development (start.sh dev)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Managed host, if one is involved
+      description: Distribution and version, firewall backend (nftables, iptables, UFW, firewalld), executor (SSH or Ansible)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: From the API (`docker compose logs segmentra-app`) or the deployment
+      render: text

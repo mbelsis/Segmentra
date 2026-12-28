@@ -17,12 +17,12 @@ import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 
 import { pool } from '../db/pool.js';
-import { OPEN_VERSION_STATUSES, recordPolicySetChangeEditor, recordPolicyVersionEditor } from '../lib/policy-editors.js';
+import { OPEN_VERSION_STATUSES, recordPolicySetChangeEditor, recordPolicyVersionEditor, versionContentHash } from '../lib/policy-editors.js';
 import { ruleCommentSchema } from '../lib/rule-validation.js';
 import { hostProjectSql } from './host-projects.js';
 import { isValidCidr, isValidPortSpec } from './ip-utils.js';
 import { addonMembership, currentAddonVersions, sameAppliedAddons } from './policy-addons.js';
-import { assertBaseAllowed, newestApprovedVersion, PolicyLayerError } from './policy-layers.js';
+import { assertBaseAllowed, lockPolicyLayering, newestApprovedVersion, PolicyLayerError } from './policy-layers.js';
 import { createDraftVersion, insertRule, loadVersionRules, lockPolicySetAndGetBase } from './policy-version-clone.js';
 import { applyPolicy, ImportError, normalizeDocument, POLICY_API_VERSION, type ApplyResult } from './policy-as-code.js';
 import { credentialScopedIds } from './ssh-credentials.js';
@@ -225,18 +225,28 @@ export async function replaceProjects(db: Queryable, blueprintId: string, projec
 /**
  * Separation of duties for generated versions: the users whose changes to the list or the baseline are in what
  * Generate writes into `policySetId` and that nobody has approved yet. That is whoever created the project template
- * or changed its lines or baseline (audit events, entity project_blueprint) AFTER the set's newest approved version
- * was generated; what came before was reviewed with that version. Bounded this way on purpose: counting every
- * author ever would leave a two-person team with nobody to approve.
+ * or changed its lines or baseline (audit events, entity project_blueprint) AFTER the newest Generate whose result
+ * for this set was approved as it was generated; what came before was reviewed with that version. An approved version
+ * that Generate did not produce (a clone, a hand-made one) or that was edited after Generate says nothing about the
+ * template's list, so it does not move the cut. No such Generate: every author counts. Bounded this way on purpose:
+ * counting every author ever would leave a two-person team with nobody to approve.
+ * Generate events written before contentHash was recorded count by version number alone.
  * Update events written before the route recorded linesChanged / baselineChanged count when the request carried
  * lines or a baseline at all.
  */
 export async function blueprintAuthorsSinceApproval(db: Queryable, blueprintId: string, policySetId: string): Promise<string[]> {
   const { rows } = await db.query(
     `WITH cut AS (
-       SELECT (SELECT pv.created_at FROM policy_versions pv
-                WHERE pv.policy_set_id = $2 AND pv.status IN ('APPROVED', 'DEPLOYED')
-                ORDER BY pv.version_number DESC LIMIT 1) AS at
+       SELECT (SELECT g.timestamp
+                 FROM audit_events g
+                CROSS JOIN LATERAL jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(g.metadata->'policies') = 'array' THEN g.metadata->'policies' ELSE '[]'::jsonb END) p
+                 JOIN policy_sets ps ON ps.id = $2::uuid AND ps.blueprint_role = p->>'serverName'
+                 JOIN policy_versions pv ON pv.policy_set_id = ps.id AND pv.version_number::text = p->>'version'
+                WHERE g.entity_type = 'project_blueprint' AND g.entity_id = $1::uuid AND g.action = 'PROJECT_BLUEPRINT_GENERATE'
+                  AND (pv.status IN ('APPROVED', 'DEPLOYED') OR (pv.status = 'ARCHIVED' AND pv.approved_by IS NOT NULL))
+                  AND (p->>'contentHash' IS NULL OR p->>'contentHash' = pv.approved_rules_hash)
+                ORDER BY g.timestamp DESC LIMIT 1) AS at
      )
      SELECT DISTINCT a.actor_user_id::text AS id
        FROM audit_events a, cut
@@ -261,7 +271,7 @@ export type GenerateResult = {
   tagsCreated: string[];
   tagRulesCreated: string[];
   /** baselineChanged: the set's baseline was changed by this run, so versions approved before it need a new approval. */
-  policies: Array<{ serverName: string; policySetId: string | null; policySetName: string; action: ApplyResult['action']; versionNumber: number | null; versionStatus: string | null; rules: number; warnings: string[]; baselineChanged: boolean }>;
+  policies: Array<{ serverName: string; policySetId: string | null; policySetName: string; action: ApplyResult['action']; versionNumber: number | null; versionStatus: string | null; rules: number; warnings: string[]; baselineChanged: boolean; contentHash?: string | null }>;
   /** Policy sets this blueprint generated earlier for names that are no longer in the list. Left as they are. */
   noLongerInList: Array<{ serverName: string; policySetId: string; policySetName: string }>;
 };
@@ -274,6 +284,8 @@ export type GenerateResult = {
 export async function generateFromBlueprint(client: PoolClient, blueprintId: string, opts: { userId: string | null; username: string; isAdmin: boolean }): Promise<GenerateResult> {
   // Non-admins: the guard's advisory lock goes first, before any row lock (see acquireRuleGuardLock).
   const ruleGuard = opts.isAdmin ? null : await ruleTagScopeGuard(client);
+  // Generate may set the base of the generated sets: before the row locks it takes below.
+  await lockPolicyLayering(client);
   const loaded = await loadBlueprint(client, blueprintId);
   if (!loaded) throw new BlueprintError(404, 'not_found', 'Project template not found');
   await client.query(`SELECT 1 FROM project_blueprints WHERE id = $1 FOR UPDATE`, [loaded.blueprint.id]);
@@ -386,9 +398,14 @@ export async function generateFromBlueprint(client: PoolClient, blueprintId: str
         for (const v of open.rows) for (const author of authors) await recordPolicyVersionEditor(client, v.id, author);
       }
     }
+    // What this run produced, to recognise it later as "approved as generated" (blueprintAuthorsSinceApproval).
+    const produced = applied.policySetId && versionNumber != null
+      ? (await client.query(`SELECT id FROM policy_versions WHERE policy_set_id = $1 AND version_number = $2`, [applied.policySetId, versionNumber])).rows[0]
+      : null;
+    const contentHash = produced ? await versionContentHash(client, String(produced.id)) : null;
     result.policies.push({
       serverName: name, policySetId: applied.policySetId, policySetName, action,
-      versionNumber, versionStatus, rules: policy.rules.length, warnings, baselineChanged
+      versionNumber, versionStatus, rules: policy.rules.length, warnings, baselineChanged, contentHash
     });
   }
 
@@ -402,7 +419,7 @@ export async function generateFromBlueprint(client: PoolClient, blueprintId: str
     [opts.userId, blueprint.id, JSON.stringify({
       name: blueprint.name, tagsCreated: result.tagsCreated, tagRulesCreated: result.tagRulesCreated.length,
       basePolicySetId: blueprint.base_policy_set_id ?? null,
-      policies: result.policies.map((p) => ({ serverName: p.serverName, action: p.action, version: p.versionNumber, ...(p.baselineChanged ? { baselineChanged: true } : {}) }))
+      policies: result.policies.map((p) => ({ serverName: p.serverName, action: p.action, version: p.versionNumber, ...(p.contentHash ? { contentHash: p.contentHash } : {}), ...(p.baselineChanged ? { baselineChanged: true } : {}) }))
     })]
   );
   return result;

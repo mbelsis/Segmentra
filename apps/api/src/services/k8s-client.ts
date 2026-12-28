@@ -228,6 +228,11 @@ export function k8sRequest(
       (res) => {
         const chunks: Buffer[] = [];
         let size = 0;
+        // Once the response has started, a dropped connection, the timeout and the size limit end the RESPONSE; the
+        // request reports nothing any more. Without this the promise never settles and the caller keeps its lock.
+        const failed = (e: any) => reject(e instanceof K8sError ? e : new K8sError('the API server closed the connection before the response was complete', undefined, 'connection_failed'));
+        res.on('error', failed);
+        res.on('close', () => { if (!res.complete) failed(null); });
         res.on('data', (c: Buffer) => {
           size += c.length;
           if (size > MAX_RESPONSE_BYTES) return req.destroy(new K8sError('response from the API server is too large'));

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
 import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
+import { databaseMismatch, runSql } from '../lib/test-database.mjs';
 
 const apiBase = process.env.SEGMENTRA_API ?? 'http://localhost:8080/api';
 const adminUser = process.env.SEGMENTRA_ADMIN_USER ?? 'admin';
@@ -165,14 +166,14 @@ async function main() {
   check('a second policy set with the same name (any case) is refused (409 policy_set_name_taken)', sameName.status === 409 && sameName.json.error === 'policy_set_name_taken');
   // Duplicates can only exist in databases from before names were unique (migration 046 then skips its index).
   // Simulate one in the database when it can be reached and the index allows it; otherwise say why it is skipped.
-  const dbName = (spawnSync('docker', ['ps', '--format', '{{.Names}}'], { encoding: 'utf8' }).stdout.split('\n').find((n) => /segmentra.*db/i.test(n) && !/swarm/.test(n)) ?? '').trim();
-  const legacy = dbName && spawnSync('docker', ['exec', dbName, 'psql', '-U', 'segmentra', '-d', 'segmentra', '-v', 'ON_ERROR_STOP=1', '-tAc',
-    `INSERT INTO policy_sets SELECT (jsonb_populate_record(NULL::policy_sets, to_jsonb(p) || jsonb_build_object('id', gen_random_uuid()))).* FROM policy_sets p WHERE p.name = '${dupName}'`], { encoding: 'utf8' });
+  const mismatch = await databaseMismatch(apiBase, admin);
+  const legacy = mismatch ? null : runSql(
+    `INSERT INTO policy_sets SELECT (jsonb_populate_record(NULL::policy_sets, to_jsonb(p) || jsonb_build_object('id', gen_random_uuid()))).* FROM policy_sets p WHERE p.name = '${dupName}'`);
   if (legacy && legacy.status === 0) {
     const dup = await imp(doc(dupName));
     check('legacy duplicate names make the import refuse (409 ambiguous_policy_set)', dup.status === 409 && dup.json.error === 'ambiguous_policy_set');
   } else {
-    console.log(`  SKIP  legacy duplicate names make the import refuse (409)  (${dbName ? 'the unique name index uq_policy_sets_name_ci prevents duplicates' : 'database container not found'})`);
+    console.log(`  SKIP  legacy duplicate names make the import refuse (409)  (${mismatch ?? 'the unique name index uq_policy_sets_name_ci prevents duplicates'})`);
   }
 
   console.log('\nFORWARD rules and interface scopes round-trip');

@@ -73,10 +73,25 @@ export function buildEmail(payload: { eventType: string; subject: string; body: 
 
 export const EMAIL_TIMEOUT_MS = 20_000;
 
+/**
+ * nodemailer reads options from the URL's query string and lets them win over the ones passed next to it. TLS and
+ * local access are decided here (the scheme and SEGMENTRA_SMTP_ALLOW_PLAINTEXT), so ?requireTLS=false or
+ * ?ignoreTLS=true is dropped; other options (?name=, ?tls.servername=) are kept.
+ */
+const FIXED_OPTIONS = new Set(['secure', 'requiretls', 'ignoretls', 'opportunistictls', 'disablefileaccess', 'disableurlaccess']);
+export function withoutTlsOverrides(rawUrl: string): string {
+  const url = new URL(rawUrl);
+  for (const key of [...url.searchParams.keys()]) if (FIXED_OPTIONS.has(key.toLowerCase())) url.searchParams.delete(key);
+  return url.toString();
+}
+
 export async function sendEmailNotification(config: any, payload: { eventType: string; subject: string; body: Record<string, any> }): Promise<void> {
   const to = emailRecipients(config);
   const smtp = smtpSettings();
-  const transport = nodemailer.createTransport(smtp.url, {
+  // The URL goes INSIDE the options: next to a URL string, nodemailer takes a second argument as message defaults and
+  // ignores requireTLS and the timeouts, so the password would go out in clear text to a server without STARTTLS.
+  const transport = nodemailer.createTransport({
+    url: withoutTlsOverrides(smtp.url),
     secure: smtp.secure,
     requireTLS: smtp.requireTls,
     connectionTimeout: EMAIL_TIMEOUT_MS,

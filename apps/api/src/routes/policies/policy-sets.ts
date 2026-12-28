@@ -7,7 +7,7 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { PolicySetNameTakenError, assertPolicySetNameAvailable, recordPolicySetChangeEditor } from '../../lib/policy-editors.js';
 import { ScopeError, readPolicySetScope, replaceHostList, resolveScope, type ScopeType } from '../../lib/policy-scope.js';
 import { auditRequest } from '../../services/audit.js';
-import { PolicyLayerError, assertBaseAllowed } from '../../services/policy-layers.js';
+import { PolicyLayerError, assertBaseAllowed, lockPolicyLayering } from '../../services/policy-layers.js';
 import { AddonPolicyError, assertAddonAllowed } from '../../services/policy-addons.js';
 
 export const policySetsRouter = Router();
@@ -61,6 +61,7 @@ policySetsRouter.post('/', requireRole('operator', 'admin'), async (req, res) =>
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (b.basePolicySetId || b.isAddon) await lockPolicyLayering(client);
     await assertPolicySetNameAvailable(client, b.name);
     const scope = await resolveScope(client, {
       scopeType: b.scopeType,
@@ -118,6 +119,8 @@ policySetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Before the row lock (lock order, see lockPolicyLayering).
+    if (b.basePolicySetId || b.isAddon) await lockPolicyLayering(client);
     const cur = await client.query(`SELECT * FROM policy_sets WHERE id=$1 FOR UPDATE`, [req.params.id]);
     if (!cur.rows[0]) {
       await client.query('ROLLBACK');

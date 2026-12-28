@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api } from './api';
+import { api, isApiError } from './api';
 import { getToken } from './auth';
 import { AuthContext } from './auth-context';
+
+const AUTH_RETRY_MS = 3000;
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<{ username: string; roles: string[]; loading: boolean }>({ username: '', roles: [], loading: true });
@@ -26,17 +28,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
     setState(prev => ({ ...prev, loading: true }));
-    api.me()
+    let cancelled = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const load = () => api.me()
       .then(res => {
+        if (cancelled) return;
         setState({
           username: res.user?.username || '',
           roles: res.roles || [],
           loading: false,
         });
       })
-      .catch(() => {
-        setState({ username: '', roles: [], loading: false });
+      .catch((e) => {
+        if (cancelled) return;
+        if (isApiError(e) && e.status === 401) {
+          setState({ username: '', roles: [], loading: false });
+          return;
+        }
+        // The API is down or restarting: that says nothing about the user's roles. Empty roles would show "Access Denied"
+        // until the page is reloaded, so keep loading and ask again.
+        retry = setTimeout(load, AUTH_RETRY_MS);
       });
+    void load();
+    return () => { cancelled = true; clearTimeout(retry); };
   }, [refreshCounter]);
 
   // Also listen for storage changes (in case token is set by another tab or by login)
