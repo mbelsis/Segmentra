@@ -13,8 +13,7 @@ Segmentra changes firewall rules on real hosts, clusters and gateways. It is a *
 
 Please report security problems **privately**, not in a public issue.
 
-- Use GitHub's **"Report a vulnerability"** (Security tab → Advisories) on this repository, or
-- email **mbelsis17@gmail.com** with the subject `Segmentra security`.
+Use GitHub's private reporting: open the repository's **Security** tab and choose [**Report a vulnerability**](https://github.com/mbelsis/Segmentra/security/advisories/new). Only the maintainer sees the report.
 
 Include the affected version or commit, what you found, how to reproduce it and its impact. Do not include real credentials or customer data.
 
