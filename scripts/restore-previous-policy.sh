@@ -24,7 +24,8 @@
 # Options:
 #   --hosts       File with one IP or hostname per line
 #   --user        SSH username (must have sudo access)
-#   --timestamp   Backup timestamp to restore (e.g., 2026-03-18T11-46)
+#   --timestamp   Backup timestamp to restore (e.g., 2026-03-18T11-46-05-9f3a1c2b, the end of the
+#                 backup's file name; without the last part, or shorter, when only one backup starts with it)
 #   --latest      Restore the most recent backup on each host
 #   --dry-run     Show what would be done without making changes
 #   --key         Path to SSH private key (optional)
@@ -32,7 +33,7 @@
 #
 # Examples:
 #   ./restore-previous-policy.sh --hosts hosts.txt --user segmentra --latest
-#   ./restore-previous-policy.sh --hosts hosts.txt --user segmentra --timestamp 2026-03-18T11-46
+#   ./restore-previous-policy.sh --hosts hosts.txt --user segmentra --timestamp 2026-03-18T11-46-05-9f3a1c2b
 #   ./restore-previous-policy.sh --hosts hosts.txt --user segmentra --latest --dry-run
 #   ./restore-previous-policy.sh --hosts hosts.txt --user segmentra --latest --key ~/.ssh/segmentra_key
 
@@ -97,7 +98,7 @@ fi
 # Build SSH options (array form; host keys are verified, new hosts are accepted once)
 KNOWN_HOSTS="${SEGMENTRA_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
 mkdir -p "$(dirname "$KNOWN_HOSTS")" && chmod 700 "$(dirname "$KNOWN_HOSTS")" 2>/dev/null || true
-SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS"
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=\"$KNOWN_HOSTS\""
           -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
           -o BatchMode=yes -o LogLevel=ERROR -p "$SSH_PORT")
 if [ -n "$SSH_KEY" ]; then
@@ -199,7 +200,8 @@ while IFS= read -r HOST <&3 || [ -n "$HOST" ]; do
       continue
     fi
     RC=0
-    FOUND=$(remote "$HOST" "for f in '$BACKUP_DIR/nft.ruleset.$TIMESTAMP' '$BACKUP_DIR/iptables.$TIMESTAMP' '$BACKUP_DIR/firewalld.$TIMESTAMP.json' '$BACKUP_DIR/ufw.$TIMESTAMP.json'; do if sudo -n test -f \"\$f\"; then echo \"\$f\"; break; fi; done" 2>/dev/null) || RC=$?
+    # Backup names end in <time>-<random hex>; the time alone (or its start) is enough while it names one backup.
+    FOUND=$(remote "$HOST" "sudo -n ls -1 '$BACKUP_DIR' 2>/dev/null | grep -E '^((nft\.ruleset|iptables)\.$TIMESTAMP[0-9A-Za-z-]*|(firewalld|ufw)\.(remove\.)?$TIMESTAMP[0-9A-Za-z-]*\.json)\$'" 2>/dev/null) || RC=$?
     if [ "$RC" -eq 255 ]; then
       echo "  ✗ SSH connection failed (exit $RC)"
       FAILED=$((FAILED + 1))
@@ -207,11 +209,22 @@ while IFS= read -r HOST <&3 || [ -n "$HOST" ]; do
       continue
     fi
     if [ -z "$FOUND" ]; then
-      echo "  ✗ Backup not found: $BACKUP_DIR/{nft.ruleset,iptables}.$TIMESTAMP"
+      echo "  ✗ Backup not found: $BACKUP_DIR/{nft.ruleset,iptables,firewalld,ufw}.$TIMESTAMP*"
       FAILED=$((FAILED + 1))
       echo ""
       continue
     fi
+    EXACT=$(printf '%s\n' "$FOUND" | grep -E "\.$TIMESTAMP(\.json)?\$" | head -n 1) || true
+    if [ -n "$EXACT" ]; then
+      FOUND="$EXACT"
+    elif [ "$(printf '%s\n' "$FOUND" | wc -l)" -gt 1 ]; then
+      echo "  ✗ Several backups start with $TIMESTAMP; give the full timestamp of one of them:"
+      printf '%s\n' "$FOUND" | sed 's/^/      /'
+      FAILED=$((FAILED + 1))
+      echo ""
+      continue
+    fi
+    FOUND="$BACKUP_DIR/$FOUND"
     BACKUP_FILE="$FOUND"
   fi
   case "${BACKUP_FILE##*/}" in

@@ -211,6 +211,11 @@ async function doRun(opts: DriftRunOptions): Promise<DriftRunSummary> {
     }
   });
 
+  // Hosts the check no longer covers (disabled, policy removed on expiry): their last result says nothing any more.
+  await pool.query(
+    `DELETE FROM host_drift_status WHERE NOT (host_id IN (SELECT h.id ${ELIGIBLE_HOSTS_FROM}))`
+  );
+
   skippedSessions = sessions;
   unreadableWithoutRow = nowWithoutRow;
   lastRunFinishedAt = new Date();
@@ -315,13 +320,13 @@ export async function listUnreadableHosts(): Promise<UnreadableHost[]> {
   return selectUnreadable(rows, { sessions: skippedSessions, withoutRow: unreadableWithoutRow, lastRunAt });
 }
 
-/** Stored drift status of all hosts that have one, drifted first (GET /api/compliance/drift). */
+/** Stored drift status of the hosts the check covers, drifted first (GET /api/compliance/drift). */
 export async function listDriftStatus(): Promise<any[]> {
   const { rows } = await pool.query(
     `SELECT s.host_id AS "hostId", h.hostname, s.status, s.reason, s.message, s.checked_at AS "checkedAt",
             s.drifted_since AS "driftedSince", s.last_error AS "lastError"
-       FROM host_drift_status s
-       JOIN hosts h ON h.id = s.host_id
+     ${ELIGIBLE_HOSTS_FROM}
+        AND s.host_id IS NOT NULL
       ORDER BY (s.status = 'drifted') DESC, h.hostname`
   );
   return rows;

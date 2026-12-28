@@ -7,10 +7,9 @@ import http from 'node:http';
 import cors from 'cors';
 import express from 'express';
 
-import { ZodError } from 'zod';
-
 import { env, parseTrustProxy } from './lib/env.js';
 import { corsOptions } from './lib/cors.js';
+import { mapError } from './lib/map-error.js';
 import { pool } from './db/pool.js';
 import { warnIfKekDerivedFromJwtSecret } from './services/crypto.js';
 import { apiTokensRouter } from './routes/api-tokens.js';
@@ -89,43 +88,6 @@ app.use('/api/notifications', notificationsRouter);
 app.use('/api/security-audit', securityAuditRouter);
 
 const isProduction = env.NODE_ENV === 'production';
-
-/** Map known error types (pg, zod, body-parser) to a client-facing status + payload. */
-function mapError(err: any): { status: number; body: Record<string, unknown> } | null {
-  if (err instanceof ZodError) {
-    return { status: 400, body: { error: 'invalid_body', details: err.issues } };
-  }
-  // body-parser errors (malformed JSON, payload too large)
-  if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500 && err.type) {
-    return { status: err.status, body: { error: err.type === 'entity.parse.failed' ? 'invalid_json' : String(err.type) } };
-  }
-  const code = typeof err?.code === 'string' ? err.code : null;
-  switch (code) {
-    case 'secret_decrypt_failed': // services/crypto.ts SecretDecryptError: the message is safe and tells the admin what to fix
-      return { status: 500, body: { error: 'secret_decrypt_failed', message: String(err.message ?? 'A stored secret could not be decrypted.') } };
-    case '22P02': // invalid_text_representation (e.g. malformed uuid)
-    case '22007': // invalid_datetime_format
-    case '22008': // datetime_field_overflow
-      return { status: 400, body: { error: 'invalid_input', message: 'One or more values have an invalid format.' } };
-    case '23505':
-      return { status: 409, body: { error: 'conflict', message: 'A record with these values already exists.', constraint: err.constraint } };
-    case '23503':
-      return {
-        status: 409,
-        body: {
-          error: 'referenced_by_other_records',
-          message: 'This record is in use by other records (or references a record that does not exist) and cannot be changed or deleted.',
-          constraint: err.constraint
-        }
-      };
-    case '23502':
-      return { status: 400, body: { error: 'missing_required_field', message: `A required field is missing${err.column ? `: ${err.column}` : ''}.` } };
-    case '23514':
-      return { status: 400, body: { error: 'constraint_violation', message: 'A value violates a data constraint.', constraint: err.constraint } };
-    default:
-      return null;
-  }
-}
 
 // Global error handler middleware (must be last)
 app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
@@ -217,7 +179,7 @@ async function runPrimaryRecovery(): Promise<void> {
 /**
  * Recovery that talks to hosts over SSH, started in the background once the server listens (and on takeover): expiry
  * actions claimed but never finished (REMOVE/REVERT resumed host by host, outcome + audit + notification recorded).
- * recoverInterruptedExpiries holds the expiry job's re-entrancy guard, so the 1-minute expiry tick does not run alongside.
+ * recoverInterruptedExpiries reserves the deployments it resumes, so the 1-minute expiry tick never takes the same one.
  */
 function runBackgroundRecovery(): void {
   void (async () => {
@@ -234,6 +196,8 @@ function runBackgroundRecovery(): void {
 
 /** Interval jobs of the primary instance (stopped when this process loses the primary lock or shuts down). */
 let jobTimers: NodeJS.Timeout[] = [];
+/** Counts the starts of the primary tasks: an import that resolves after a stop (or a later start) registers nothing. */
+let primaryRun = 0;
 let siemStarted = false;
 
 function every(ms: number, label: string, fn: () => Promise<unknown>, runNow = false) {
@@ -251,6 +215,7 @@ function every(ms: number, label: string, fn: () => Promise<unknown>, runNow = f
 
 function startPrimaryTasks(): void {
   if (jobTimers.length > 0) return;
+  const run = ++primaryRun;
 
   // One-time (idempotent) encryption of integration / notification channel configs stored in
   // plaintext by versions before migration 031. Then start forwarding audit events to SIEM:
@@ -304,9 +269,9 @@ function startPrimaryTasks(): void {
   // Project template auto-update (services/blueprint-auto-update.ts): only templates an admin switched on.
   void import('./services/blueprint-auto-update.js').then(({ autoUpdateIntervalMinutes, runBlueprintAutoUpdates }) => {
     const minutes = autoUpdateIntervalMinutes();
-    // jobTimers empty: the primary lock was lost before this import resolved. A timer pushed now would keep running
-    // on a non-primary process and make the next startPrimaryTasks() return early with no other job started.
-    if (minutes <= 0 || jobTimers.length === 0) return;
+    // Another run: the primary lock was lost before this import resolved. A timer pushed now would keep running on a
+    // non-primary process (or run twice when the lock was regained meanwhile).
+    if (minutes <= 0 || run !== primaryRun) return;
     every(minutes * 60 * 1000, 'Project Template Auto-Update', async () => {
       for (const r of await runBlueprintAutoUpdates()) {
         // eslint-disable-next-line no-console
@@ -357,7 +322,7 @@ function startPrimaryTasks(): void {
   // hosts whose deployed rules no longer match what their version compiles to with today's inventory.
   void import('./services/policy-staleness.js').then(({ stalenessIntervalMinutes, runStalenessCheck }) => {
     const minutes = stalenessIntervalMinutes();
-    if (minutes <= 0 || jobTimers.length === 0) return;
+    if (minutes <= 0 || run !== primaryRun) return;
     every(minutes * 60 * 1000, 'Policy Staleness', async () => {
       const r = await runStalenessCheck();
       // eslint-disable-next-line no-console
@@ -372,7 +337,7 @@ function startPrimaryTasks(): void {
   // host with a deployed policy; newly drifted hosts get an audit event and one COMPLIANCE_DRIFT notification per run.
   void import('./services/drift-monitor.js').then(({ driftCheckIntervalMinutes, runDriftMonitor }) => {
     const minutes = driftCheckIntervalMinutes();
-    if (minutes <= 0 || jobTimers.length === 0) return;
+    if (minutes <= 0 || run !== primaryRun) return;
     every(minutes * 60 * 1000, 'Drift Monitor', async () => {
       const r = await runDriftMonitor();
       // eslint-disable-next-line no-console
@@ -392,6 +357,7 @@ function startPrimaryTasks(): void {
 function stopPrimaryTasks(): void {
   for (const t of jobTimers) clearInterval(t);
   jobTimers = [];
+  primaryRun++;
   if (siemStarted) {
     siemStarted = false;
     void callHook(() => import('./services/siem-audit-listener.js'), 'stopSiemAuditListener').catch(() => undefined);
@@ -468,13 +434,15 @@ process.on('SIGTERM', () => void shutdown('SIGTERM'));
 process.on('SIGINT', () => void shutdown('SIGINT'));
 
 async function main(): Promise<void> {
-  const { startInstanceLock } = await import('./services/instance-lock.js');
+  const { isPrimaryInstance, startInstanceLock } = await import('./services/instance-lock.js');
   let listening = false;
   const primary = await startInstanceLock({
     // Takeover (the previous primary died) or the lock regained after a lost connection.
     onAcquired: async () => {
       if (!listening || shuttingDown) return;
       await runPrimaryRecovery();
+      // The recovery takes a while: the lock may be gone again (its next acquisition runs this once more).
+      if (!isPrimaryInstance() || shuttingDown) return;
       runBackgroundRecovery();
       startPrimaryTasks();
     },
@@ -499,7 +467,8 @@ async function main(): Promise<void> {
   listening = true;
   // eslint-disable-next-line no-console
   console.log(`Segmentra API listening on ${hosts.map((h) => (h ? (h.includes(':') ? `[${h}]` : h) : '*')).join(', ')}:${env.PORT}`);
-  if (primary) {
+  // Not when the lock was lost during the recovery: onAcquired starts the tasks once this process is primary again.
+  if (primary && isPrimaryInstance()) {
     runBackgroundRecovery();
     startPrimaryTasks();
   }

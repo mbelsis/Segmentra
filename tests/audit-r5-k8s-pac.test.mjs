@@ -50,7 +50,7 @@ async function generate(rules, body = {}) {
   const handler = routeHandler(k8s.kubernetesRouter, 'post', '/clusters/:id/deploy-policy');
   return withPool((sql) => {
     if (/FROM k8s_clusters WHERE id/.test(sql)) return { rows: [{ id: CLUSTER, cni: 'calico' }] };
-    if (/SELECT status FROM policy_versions/.test(sql)) return { rows: [{ status: 'APPROVED' }] };
+    if (/SELECT status\b.* FROM policy_versions/.test(sql)) return { rows: [{ status: 'APPROVED' }] };
     if (/FROM policy_rules/.test(sql)) return { rows: rules };
     if (/INSERT INTO k8s_network_policies/.test(sql)) return { rows: [{ id: 'np-1' }] };
     return { rows: [] };
@@ -76,6 +76,14 @@ test('k8s: generation is refused (422) when no ingress rule survives, unless all
   const allowed = await generate(rules, { allowDenyAll: true });
   assert.equal(allowed.res.statusCode, 201);
   assert.deepEqual(allowed.manifest.spec.ingress, []);
+});
+
+test('k8s: a rule limited to some interfaces is generated with a warning (a NetworkPolicy has none)', async () => {
+  const scoped = await generate([rule({ ports: '80', use_policy_interface_scope: false, interface_scope_type: 'INTERFACE_NAME', interface_scope_names: ['eth1'] })]);
+  assert.equal(scoped.res.statusCode, 201);
+  assert.match(JSON.stringify(scoped.res.body), /limited to some network interfaces/);
+  const plain = await generate([rule({ ports: '80', use_policy_interface_scope: true, interface_scope_type: null })]);
+  assert.doesNotMatch(JSON.stringify(plain.res.body), /network interfaces/);
 });
 
 test('k8s: drift comparison treats omitted and empty lists as equal and defaults port protocol to TCP', () => {

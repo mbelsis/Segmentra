@@ -14,6 +14,13 @@
     dest: "{{ segmentra_backup_dir }}/segmentra-manager.py"
     mode: "0700"
 
+- name: Install the time limit helper
+  become: true
+  copy:
+    src: files/segmentra-bounded.sh
+    dest: "{{ segmentra_backup_dir }}/segmentra-bounded.sh"
+    mode: "0700"
+
 # Same form as segmentra_ts of the raw backends and the SSH executor's names (<kind>.<YYYY-MM-DDTHH-MM-SS>-<hex>...):
 # the retention at the end of apply-manager.yml groups the files of a run by it.
 - name: Generate native-manager deployment identifier

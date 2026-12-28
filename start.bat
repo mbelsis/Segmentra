@@ -61,12 +61,12 @@ exit /b 1
 REM Check Node.js and npm
 where node >nul 2>&1
 if not errorlevel 1 goto node_found
-echo [segmentra] ERROR: Node.js was not found. Install Node.js 20+ from https://nodejs.org
+echo [segmentra] ERROR: Node.js was not found. Install Node.js 20.19+ or 22.12+ from https://nodejs.org
 exit /b 1
 :node_found
-node -e "process.exit(Number(process.versions.node.split('.')[0])>=20?0:1)"
+node -e "const v=process.versions.node.split('.').map(Number);process.exit((v[0]===20&&v[1]>=19)||(v[0]===22&&v[1]>=12)||v[0]>22?0:1)"
 if not errorlevel 1 goto node_ok
-echo [segmentra] ERROR: Node.js 20+ is required. Install it from https://nodejs.org
+echo [segmentra] ERROR: Node.js 20.19+ or 22.12+ is required. Install it from https://nodejs.org
 node -v
 exit /b 1
 :node_ok

@@ -72,9 +72,11 @@ export function cancelResultText(r: { hostsSkipped?: number; hostsStillRunning?:
 
 let redirectingToLogin = false;
 
-function handleUnauthorized(path: string) {
+function handleUnauthorized(path: string, token: string) {
   // Login failures are 401s too; let the login page show the error.
   if (path.startsWith('/auth/login')) return;
+  // The answer to a request of an earlier session (the user signed in again or changed the password meanwhile).
+  if (getToken() !== token) return;
   clearToken();
   if (redirectingToLogin) return;
   if (typeof window === 'undefined') return;
@@ -120,7 +122,7 @@ async function fetchApi(path: string, init: RequestInit = {}): Promise<Response>
     // current password on change-password, which is also a 401).
     const code = body && typeof body === 'object' ? body.error : undefined;
     if (resp.status === 401 && token && code !== 'invalid_current_password' && code !== 'invalid_credentials') {
-      handleUnauthorized(path);
+      handleUnauthorized(path, token);
     }
     throw new ApiError(errorMessage, resp.status, body);
   }

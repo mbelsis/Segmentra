@@ -837,7 +837,7 @@ kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'ad
   if (!clusterRes.rows[0]) return res.status(404).json({ error: 'not_found' });
   const cni: string = clusterRes.rows[0].cni ?? 'unknown';
 
-  const pvRes = await pool.query(`SELECT status FROM policy_versions WHERE id = $1`, [b.policyVersionId]);
+  const pvRes = await pool.query(`SELECT status, interface_scope_type FROM policy_versions WHERE id = $1`, [b.policyVersionId]);
   if (!pvRes.rows[0]) return res.status(404).json({ error: 'policy_version_not_found' });
   if (!['APPROVED', 'DEPLOYED'].includes(pvRes.rows[0].status)) {
     return res.status(409).json({
@@ -871,12 +871,13 @@ kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'ad
 
   const cniIgnoresIpBlockForPods = cni === 'cilium' || cni === 'unknown';
   const workloadPeers = async (tagId: string, label: string, quiet = false) => {
+    if (!z.string().guid().safeParse(tagId).success) return { peers: [], total: 0 }; // matches no workload
     const { rows: wl } = await pool.query(
       `SELECT DISTINCT w.namespace, w.name, w.labels
          FROM k8s_workloads w JOIN k8s_workload_tags wt ON wt.workload_id = w.id
         WHERE w.cluster_id = $1 AND wt.tag_id = $2 ORDER BY w.namespace, w.name`,
       [req.params.id, tagId]
-    ).catch(() => ({ rows: [] as any[] })); // non-uuid tag ids cannot match anything
+    );
     const out: any[] = [];
     for (const w of wl) {
       const labels = w.labels && typeof w.labels === 'object' ? w.labels : {};
@@ -892,8 +893,16 @@ kubernetesRouter.post('/clusters/:id/deploy-policy', requireRole('operator', 'ad
     return { peers: out, total: wl.length };
   };
 
+  const versionScope: string | null = pvRes.rows[0].interface_scope_type;
+  // A pod has no Segmentra interfaces: what a rule or the version limits to some interfaces applies to all traffic here.
+  if (versionScope && versionScope !== 'ALL_INTERFACES') {
+    warnings.push('The policy version is limited to some network interfaces; a NetworkPolicy has no interfaces, so its rules apply to all traffic of the selected pods');
+  }
   for (const rule of rules) {
     const label = `rule #${rule.order_index}${rule.comment ? ` (${rule.comment})` : ''}`;
+    if (rule.use_policy_interface_scope === false && rule.interface_scope_type && rule.interface_scope_type !== 'ALL_INTERFACES') {
+      warnings.push(`${label}: it is limited to some network interfaces, which a NetworkPolicy cannot express; it applies to all traffic of the selected pods`);
+    }
 
     if (rule.direction === 'FORWARD') {
       warnings.push(`${label}: FORWARD rules (traffic routed through a gateway) have no NetworkPolicy equivalent; skipped`);

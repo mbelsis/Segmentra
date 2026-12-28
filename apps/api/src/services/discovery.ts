@@ -106,7 +106,11 @@ export type ResolvedTarget = DiscoveryTargetInput & {
  */
 export async function resolveTargets(
   targets: DiscoveryTargetInput[],
-  opts: { strictVlans: boolean } = { strictVlans: true }
+  opts: {
+    strictVlans: boolean;
+    /** Subnet per VLAN id to scan instead of today's (the approved ones, see assertApprovedNetworks). */
+    subnets?: Record<string, string | null>;
+  } = { strictVlans: true }
 ): Promise<{ problems: string[]; warnings: string[]; resolved: ResolvedTarget[]; uniqueAddressCount: number }> {
   const problems: string[] = [];
   const warnings: string[] = [];
@@ -121,7 +125,9 @@ export async function resolveTargets(
   const { rows: vlans } = vlanIds.length
     ? await pool.query(`SELECT id, vlan_tag, name, subnet FROM vlans WHERE id = ANY($1::uuid[])`, [vlanIds])
     : { rows: [] as any[] };
-  const vlanById = new Map<string, any>(vlans.map((v: any) => [String(v.id), v]));
+  const vlanById = new Map<string, any>(
+    vlans.map((v: any) => [String(v.id), opts.subnets ? { ...v, subnet: opts.subnets[String(v.id)] ?? null } : v])
+  );
 
   const all = new Set<string>();
   targets.forEach((t, index) => {
@@ -205,8 +211,11 @@ export class DiscoveryTargetsChangedError extends Error {
   }
 }
 
-/** Throws DiscoveryTargetsChangedError when a VLAN target of the profile no longer has its approved subnet. */
-export async function assertApprovedNetworks(profileId: string): Promise<void> {
+/**
+ * Throws DiscoveryTargetsChangedError when a VLAN target of the profile no longer has its approved subnet. Returns the
+ * subnets it compared: a run resolves its targets from these, so a subnet edited right after the check is not scanned.
+ */
+export async function assertApprovedNetworks(profileId: string): Promise<Record<string, string | null>> {
   const { rows } = await pool.query(
     `SELECT position, vlan_ids, approved_vlan_subnets FROM discovery_targets WHERE profile_id = $1 ORDER BY position, created_at`,
     [profileId]
@@ -217,6 +226,7 @@ export async function assertApprovedNetworks(profileId: string): Promise<void> {
     for (const d of vlanSubnetDrift((r.vlan_ids ?? []).map(String), r.approved_vlan_subnets, current)) details.push(`target set ${i + 1}: ${d}`);
   });
   if (details.length) throw new DiscoveryTargetsChangedError(details);
+  return current;
 }
 
 // ---------------------------------------------------------------- run lifecycle
@@ -327,8 +337,8 @@ async function executeRun(runId: string, profileId: string, trigger: 'manual' | 
       vlanIds: (t.vlan_ids ?? []).map(String)
     }));
     if (targets.length === 0) throw new Error('profile has no target sets');
-    await assertApprovedNetworks(profileId);
-    const { problems, warnings, resolved } = await resolveTargets(targets, { strictVlans: false });
+    const subnets = await assertApprovedNetworks(profileId);
+    const { problems, warnings, resolved } = await resolveTargets(targets, { strictVlans: false, subnets });
     if (problems.length) throw new Error(problems.join('; '));
     if (warnings.length) {
       // eslint-disable-next-line no-console

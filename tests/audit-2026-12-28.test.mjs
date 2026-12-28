@@ -264,3 +264,155 @@ test('B24: only a 401 signs the user out of the roles; an unreachable API is ask
   assert.match(s, /retry = setTimeout\(load, AUTH_RETRY_MS\)/);
   assert.match(s, /return \(\) => \{ cancelled = true; clearTimeout\(retry\); \};/);
 });
+
+// ================================================================== low severity findings of the same audit ==========
+
+test('L-ldap: StartTLS checks the certificate against the host in the LDAP URL, also when it is an address', async () => {
+  const { startTlsOptions } = await load('services/ldap.js');
+  assert.deepEqual(startTlsOptions('ldap://10.0.0.5:389', { ca: 'x' }), { ca: 'x', host: '10.0.0.5' });
+  assert.equal(startTlsOptions('ldap://[2001:db8::5]', {}).host, '2001:db8::5');
+  assert.equal(startTlsOptions('ldap://dc1.example.test', {}).host, 'dc1.example.test');
+});
+
+test('L-threat-intel: only a DENY for all traffic of an address counts as "already blocked"', () => {
+  const deny = { action: 'DENY', direction: 'IN', source_type: 'CIDR', source_value: '203.0.113.9/32', protocol: 'any', ports: null, use_policy_interface_scope: true };
+  assert.equal(threat.blocksSourceCompletely(deny), true);
+  assert.equal(threat.blocksSourceCompletely({ ...deny, direction: 'BOTH' }), true);
+  for (const change of [{ action: 'ALLOW' }, { direction: 'OUT' }, { direction: 'FORWARD' }, { protocol: 'tcp' }, { ports: '22' }, { source_type: 'TAG' },
+    { use_policy_interface_scope: false, interface_scope_type: 'INTERFACE_NAME' }]) {
+    assert.equal(threat.blocksSourceCompletely({ ...deny, ...change }), false, JSON.stringify(change));
+  }
+});
+
+test('L-errors: a malformed URL or a NUL character is a 400, not a 500', async (t) => {
+  const { mapError } = await load('lib/map-error.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.get('/hosts/:id', (_q, res) => res.json({}));
+  app.use((e, _q, res, _n) => { const m = mapError(e); res.status(m?.status ?? 500).json(m?.body ?? {}); });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((r) => server.once('listening', r));
+  t.after(() => server.close());
+  const r = await fetch(`http://127.0.0.1:${server.address().port}/hosts/%zz`);
+  assert.equal(r.status, 400);
+  assert.equal((await r.json()).error, 'invalid_url');
+  for (const code of ['22021', '22P05', '22P02']) assert.equal(mapError(Object.assign(new Error('x'), { code })).status, 400, code);
+  assert.equal(mapError(new Error('x')), null);
+});
+
+test('L-recommendations: a deployed rule limited to one interface does not cover traffic on another', async () => {
+  const { coveredByDeployedRule, ruleInterfaceNames } = await load('services/recommendation-engine.js');
+  const nics = [{ name: 'eth0', role: 'mgmt' }, { name: 'eth1', role: 'data' }];
+  const own = (type, v) => ({ use_policy_interface_scope: false, interface_scope_type: type, interface_scope_roles: v, interface_scope_names: v, version_scope_type: 'ALL_INTERFACES' });
+  assert.equal(ruleInterfaceNames({ use_policy_interface_scope: true, version_scope_type: 'ALL_INTERFACES' }, nics), null);
+  assert.deepEqual(ruleInterfaceNames({ use_policy_interface_scope: true, version_scope_type: 'INTERFACE_ROLE', version_scope_roles: ['data'] }, nics), ['eth1']);
+  assert.deepEqual(ruleInterfaceNames(own('INTERFACE_NAME', ['eth0']), nics), ['eth0']);
+  assert.equal(ruleInterfaceNames(own('ALL_INTERFACES', []), nics), null);
+  const rule = { action: 'ALLOW', direction: 'IN', protocol: 'tcp', ports: '80', source_type: 'CIDR', source_value: '10.0.0.0/24' };
+  const seen = (interfaces) => ({ direction: 'IN', protocol: 'tcp', port: 80, sourceType: 'CIDR', sourceValue: '10.0.0.0/24', interfaces });
+  assert.equal(coveredByDeployedRule([rule], seen(['eth0'])), true);
+  assert.equal(coveredByDeployedRule([{ ...rule, interfaces: ['eth1'] }], seen(['eth1'])), true);
+  assert.equal(coveredByDeployedRule([{ ...rule, interfaces: ['eth1'] }], seen(['eth0', 'eth1'])), false);
+});
+
+test('L-known-hosts: a known_hosts path with a space stays one path for ssh', () => {
+  const host = { hostname: 'h', ip: '10.0.0.1', port: 22, username: 'u', authMethod: 'key', privateKeyPath: '/k' };
+  const args = executor.buildSshArgs(host, '/tmp/my dir/kh');
+  const option = args.find((a) => a.startsWith('UserKnownHostsFile='));
+  const r = spawnSync('ssh', ['-G', '-F', '/dev/null', '-o', option, 'h'], { encoding: 'utf8' });
+  assert.match(r.stdout, /^userknownhostsfile "?\/tmp\/my dir\/kh"?$/m, r.stdout + r.stderr);
+  assert.ok(executor.buildSshArgs(host, '/tmp/kh').includes('UserKnownHostsFile=/tmp/kh'));
+});
+
+test('L-ufw: marker words in a rule comment do not make the Segmentra block unreadable', () => {
+  const script = `${executor.SEGMENTRA_MANAGER_PY.split("if __name__ ==")[0]}
+base = '*filter\\n:ufw-before-input - [0:0]\\n-A ufw-before-input -j ACCEPT\\nCOMMIT\\n'
+mine = BEGIN + '\\n-A ufw-before-input -m comment --comment "' + END + '" -j DROP\\n' + END + '\\n'
+text = replace_block(base, mine)
+assert block(text) == mine, block(text)
+assert replace_block(text, mine) == text
+assert BEGIN not in replace_block(text, '')
+assert block(base) == ''
+for bad in (BEGIN + '\\n', END + '\\n' + BEGIN + '\\n', mine + mine):
+    try:
+        block(bad)
+    except RuntimeError:
+        continue
+    raise AssertionError(bad)
+`;
+  const r = spawnSync('python3', ['-'], { input: script, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('L-bounded: an Ansible apply that hangs is stopped on the host; others keep their exit code and output', (t) => {
+  const helper = fileURLToPath(new URL('../infra/ansible-runner/playbooks/files/segmentra-bounded.sh', import.meta.url));
+  const run = (secs, ...cmd) => spawnSync('sh', [helper, String(secs), ...cmd], { encoding: 'utf8', timeout: 20000 });
+  let r = run(10, 'sh', '-c', 'echo out; echo err >&2; exit 3');
+  assert.deepEqual([r.status, r.stdout, r.stderr], [3, 'out\n', 'err\n']);
+  if (spawnSync('sh', ['-c', 'command -v setsid || command -v timeout']).status !== 0) return t.diagnostic('no setsid or timeout here: the limit itself is tested on Linux');
+  const started = Date.now();
+  r = run(1, 'sh', '-c', 'sleep 15');
+  assert.equal(r.status, 124, r.stderr);
+  assert.ok(Date.now() - started < 10000);
+  assert.match(r.stderr, /did not finish within 1 s/);
+});
+
+test('L-timestamp: a backup is found by the start of its name, and an ambiguous one is refused', (t) => {
+  const script = fileURLToPath(new URL('../scripts/restore-previous-policy.sh', import.meta.url));
+  const names = ['nft.ruleset.2026-03-18T11-46-05-9f3a', 'nft.ruleset.2026-03-18T11-46-59-aaaa', 'ufw.2026-03-19T08-00-00-bbbb.json', 'other.2026-03-20T08-00-00-cccc'];
+  const run = (timestamp) => {
+    const dir = temp(t);
+    // The remote command runs here; sudo and ls are stand-ins that list the names.
+    fs.writeFileSync(join(dir, 'ssh'), '#!/bin/bash\nexec bash -c "${@: -1}"\n', { mode: 0o755 });
+    fs.writeFileSync(join(dir, 'sudo'), `#!/bin/bash\n[ "$2" = ls ] && printf '%s\\n' ${names.join(' ')}\nexit 0\n`, { mode: 0o755 });
+    fs.writeFileSync(join(dir, 'hosts'), '10.0.0.1\n');
+    return spawnSync('bash', [script, '--hosts', join(dir, 'hosts'), '--user', 'u', '--timestamp', timestamp, '--dry-run'], { encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SEGMENTRA_KNOWN_HOSTS: join(dir, 'k h') } }).stdout;
+  };
+  assert.match(run('2026-03-18T11-46-05-9f3a'), /nft\.ruleset\.2026-03-18T11-46-05-9f3a/);
+  assert.match(run('2026-03-18T11-46-59'), /nft\.ruleset\.2026-03-18T11-46-59-aaaa/);
+  assert.match(run('2026-03-19'), /ufw\.2026-03-19T08-00-00-bbbb\.json/);
+  assert.match(run('2026-03-18T11-46'), /Several backups start with[\s\S]*9f3a[\s\S]*aaaa/);
+  assert.match(run('2026-03-20'), /Backup not found/);
+});
+
+test('L-xtables-lock: iptables is called with -w only when it knows the option', (t) => {
+  const probe = (stub) => {
+    const dir = temp(t);
+    fs.writeFileSync(join(dir, 'iptables'), `#!/bin/sh\n${stub}`, { mode: 0o755 });
+    fs.writeFileSync(join(dir, 'iptables-restore'), '#!/bin/sh\ncat >/dev/null\nexit 0\n', { mode: 0o755 });
+    const s = executor.SEGMENTRA_IPTABLES_SH;
+    const part = `ipt=iptables; restore=iptables-restore\n${s.slice(s.indexOf('xt=$ipt\n'), s.indexOf('had_jump=0'))}echo "$xt|$rst"`;
+    return spawnSync('/bin/sh', ['-c', part], { encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }).stdout.trim();
+  };
+  const policy = 'echo "-P INPUT ACCEPT"';
+  assert.equal(probe(policy), 'iptables -w 10|iptables-restore -w 10');
+  assert.equal(probe(`[ "$2" = 10 ] && exit 2\n${policy}`), 'iptables -w|iptables-restore -w 10');
+  assert.equal(probe(`[ "$1" = -w ] && exit 2\n${policy}`), 'iptables|iptables-restore');
+  assert.equal(probe('exit 4'), 'iptables -w 10|iptables-restore -w 10', 'lock busy: the option is known');
+  assert.equal(probe('exit 0'), 'iptables|iptables-restore', 'a wrapper that accepts anything proves nothing');
+});
+
+test('L-web: sessions, lists and copying', () => {
+  assert.match(web('lib/auth-provider.tsx'), /if \(lastToken\.current && !sameTokenUser\(previous, lastToken\.current\)\) setState/);
+  assert.match(web('lib/api.ts'), /if \(getToken\(\) !== token\) return;\s+clearToken\(\);/, 'a late 401 of an old token does not sign out the new session');
+  assert.match(web('components/RequireAuth.tsx'), /getToken\(\) !== token\) return;/);
+  assert.match(web('pages/InventoryPage.tsx'), /loaded\.length === 0 && currentPage > lastPage/);
+  assert.match(web('pages/InventoryPage.tsx'), /disabled=\{byRule\}/);
+  assert.match(web('pages/DeploymentsPage.tsx'), /<option value="EXPIRED">/);
+  assert.match(web('components/HostPolicyVisualization.tsx'), /No rules match the selected direction and filters/);
+  assert.match(web('pages/PolicyVersionPage.tsx'), /if \(keepScope\) return;/);
+  for (const f of ['components/ApiTokensDialog.tsx', 'pages/KubernetesPage.tsx', 'pages/PolicySetDetailPage.tsx']) {
+    assert.doesNotMatch(web(f), /navigator\.clipboard/, `${f}: copyText works over plain HTTP too`);
+  }
+});
+
+test('the Node.js versions the installers accept are the ones Vite runs on', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { execFileSync } = await import('node:child_process');
+  const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
+  assert.equal(JSON.parse(read('package.json')).engines.node, JSON.parse(read('node_modules/vite/package.json')).engines.node);
+  const fn = read('install.sh').match(/^node_version_ok\(\) \{[\s\S]*?^\}/m)[0];
+  const ok = (v) => execFileSync('bash', ['-c', `${fn}\nnode_version_ok "$1" && echo yes || echo no`, '_', v], { encoding: 'utf8' }).trim();
+  for (const v of ['v20.19.0', '20.19.2+dfsg-1', 'v22.12.0', 'v24.1.0']) assert.equal(ok(v), 'yes', v);
+  for (const v of ['v18.20.0', 'v20.18.1', 'v21.7.0', 'v22.11.0', '', '(none)']) assert.equal(ok(v), 'no', v);
+});

@@ -69,6 +69,14 @@ function firstString(v: unknown): string | null {
   return typeof v === 'string' && v.length > 0 ? v : null;
 }
 
+/**
+ * TLS options of the StartTLS upgrade. `host` is the name or address the certificate is checked against: ldapts hands
+ * tls.connect only the socket, and for a directory addressed by IP Node would then compare with "localhost".
+ */
+export function startTlsOptions(url: string, tlsOptions: ConnectionOptions): ConnectionOptions {
+  return { ...tlsOptions, host: new URL(url).hostname.replace(/^\[|\]$/g, '') };
+}
+
 export async function ldapLogin(params: { username: string; password: string }) {
   const settingsRes = await pool.query<LdapSettingsRow>(
     `SELECT enabled, url, use_ldaps, start_tls, tls_ca_cert_secret_id, bind_dn, bind_password_secret_id,
@@ -102,7 +110,7 @@ export async function ldapLogin(params: { username: string; password: string }) 
   const client = new Client({ url: s.url, tlsOptions: isLdaps ? tlsOptions : undefined, connectTimeout: LDAP_CONNECT_TIMEOUT_MS, timeout: LDAP_OPERATION_TIMEOUT_MS });
   try {
     if (!isLdaps && s.start_tls) {
-      await client.startTLS(tlsOptions);
+      await client.startTLS(startTlsOptions(s.url, tlsOptions));
     }
 
     if (s.bind_dn) {

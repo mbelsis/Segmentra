@@ -172,12 +172,17 @@ function authMethod(host: SshTarget): 'key' | 'password' {
   return host.authMethod ?? (host.privateKeyPath ? 'key' : host.password ? 'password' : 'key');
 }
 
+/** A path as the value of an ssh option that takes a list of files: ssh splits it at spaces unless it is quoted. */
+export function sshOptionPath(p: string): string {
+  return /\s/.test(p) ? `"${p}"` : p;
+}
+
 /** Common -o options + auth options shared by ssh and scp. */
 export function buildCommonSshOptions(host: SshTarget, knownHostsPath?: string): string[] {
   validateTarget(host);
   const kh = resolveKnownHosts(knownHostsPath);
   const opts = [
-    '-o', `UserKnownHostsFile=${kh.path}`,
+    '-o', `UserKnownHostsFile=${sshOptionPath(kh.path)}`,
     // Always a new connection: with ControlMaster in the user's ssh config, the "can I still log in?" check after an apply
     // would run over the connection that was open before the new rules.
     '-o', 'ControlMaster=no',

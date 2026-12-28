@@ -204,15 +204,17 @@ export function rulePortsCover(ports: string | null | undefined, port: number | 
   return false;
 }
 
-type DeployedRuleRow = { action?: string; direction?: string | null; protocol?: string; ports?: string | null; source_type?: string; source_value?: string };
+type DeployedRuleRow = { action?: string; direction?: string | null; protocol?: string; ports?: string | null; source_type?: string; source_value?: string; interfaces?: string[] | null };
 
 /**
  * True when an ALLOW rule of the host's current ruleset already allows the observed traffic: same direction (or
  * BOTH), same protocol (or any), the same source, and a port list that contains the port. DENY rules never count.
+ * `interfaces` of a rule: the interface names it is limited to (absent / null = every interface); it then covers only
+ * traffic seen on those interfaces.
  */
 export function coveredByDeployedRule(
   rules: DeployedRuleRow[],
-  observed: { direction: string; protocol: string; port: number | null; sourceType: string; sourceValue: string }
+  observed: { direction: string; protocol: string; port: number | null; sourceType: string; sourceValue: string; interfaces?: string[] }
 ): boolean {
   const value = String(observed.sourceValue).trim().toLowerCase();
   return rules.some((r) => {
@@ -222,8 +224,29 @@ export function coveredByDeployedRule(
     if (r.protocol !== observed.protocol && r.protocol !== 'any') return false;
     if (r.source_type !== observed.sourceType) return false;
     if (String(r.source_value ?? '').trim().toLowerCase() !== value) return false;
+    if (r.interfaces) {
+      const seen = observed.interfaces ?? [];
+      if (seen.length === 0 || !seen.every((i) => r.interfaces!.includes(i))) return false;
+    }
     return rulePortsCover(r.ports, observed.port);
   });
+}
+
+/** The host's interface names a stored rule is limited to (its own scope, else its version's); null = all of them. */
+export function ruleInterfaceNames(
+  rule: {
+    use_policy_interface_scope?: boolean | null; interface_scope_type?: string | null; interface_scope_roles?: string[] | null; interface_scope_names?: string[] | null;
+    version_scope_type?: string | null; version_scope_roles?: string[] | null; version_scope_names?: string[] | null;
+  },
+  hostInterfaces: Array<{ name: string; role: string | null }>
+): string[] | null {
+  const own = rule.use_policy_interface_scope === false && rule.interface_scope_type;
+  const type = own ? rule.interface_scope_type : rule.version_scope_type;
+  const names = (own ? rule.interface_scope_names : rule.version_scope_names) ?? [];
+  const roles = (own ? rule.interface_scope_roles : rule.version_scope_roles) ?? [];
+  if (type === 'INTERFACE_NAME') return names;
+  if (type === 'INTERFACE_ROLE') return hostInterfaces.filter((i) => i.role !== null && roles.includes(i.role)).map((i) => i.name);
+  return null;
 }
 
 async function hostTagNames(hostId: string): Promise<string[]> {
@@ -347,8 +370,10 @@ export async function generateRecommendations(
   // Rules of the ruleset that is on the host now: its latest successful deployment (each deployment replaces the
   // whole Segmentra ruleset), unless the expiry REMOVE action took it off again. Older deployments say nothing
   // about what is allowed today.
-  const { rows: deployedRules } = await pool.query(
-    `SELECT pr.* FROM policy_rules pr
+  const { rows: deployedRows } = await pool.query(
+    `SELECT pr.*, pv.interface_scope_type AS version_scope_type, pv.interface_scope_roles AS version_scope_roles,
+            pv.interface_scope_names AS version_scope_names
+       FROM policy_rules pr JOIN policy_versions pv ON pv.id = pr.policy_version_id
       WHERE pr.policy_version_id = (
         SELECT CASE WHEN dh.expiry_status = 'REMOVED' THEN NULL ELSE d.policy_version_id END
           FROM deployment_hosts dh
@@ -359,6 +384,9 @@ export async function generateRecommendations(
       ORDER BY pr.order_index ASC, pr.id ASC`,
     [hostId]
   );
+
+  const { rows: hostInterfaces } = await pool.query(`SELECT name, role FROM host_interfaces WHERE host_id = $1`, [hostId]);
+  const deployedRules = deployedRows.map((r: any) => ({ ...r, interfaces: ruleInterfaceNames(r, hostInterfaces) }));
 
   const recommendedRules: RecommendedRule[] = [];
 
@@ -415,7 +443,8 @@ export async function generateRecommendations(
       const confidence = calculateConfidence(totalFlowCount, isKnownPort, bothInInventory);
 
       // Dedup: an ALLOW rule of the host's current ruleset already allows this traffic.
-      if (coveredByDeployedRule(deployedRules, { direction, protocol, port, sourceType: entity.type, sourceValue: entity.value })) continue;
+      const interfaces = [...new Set(entityFlows.map((f) => String((direction === 'IN' ? f.inInterface : f.outInterface) ?? '')))];
+      if (coveredByDeployedRule(deployedRules, { direction, protocol, port, sourceType: entity.type, sourceValue: entity.value, interfaces })) continue;
 
       const serviceName = port !== null && KNOWN_SERVICE_PORTS[port] ? ` (${KNOWN_SERVICE_PORTS[port]})` : '';
       const candidate: RecommendedRule = {

@@ -510,6 +510,8 @@ export async function recoverInterruptedDeployments(): Promise<number> {
           [id, message]
         );
         if (row.status === 'PAUSED') await finalizeDeployment(id, { fromStatuses: ['PAUSED'], completedVia: 'restart_recovery' });
+        // A cancelled expiry REVERT whose last host was still being deployed: that host has its outcome only now.
+        else await recordRevertOutcome(id);
         continue;
       }
       await pool.query(
@@ -2213,6 +2215,34 @@ export function ansibleRevertMayBeArmed(m: { armed: boolean; applied: boolean; f
 }
 
 /**
+ * The rollout position of every host of a deployment that was, or is about to be, deployed: hostname order over the
+ * hosts an earlier (paused) run finished AND the hosts of this run together. The order never depends on when a host
+ * finished, so a host keeps its canary / batch place across pause and resume (a host that failed before anything was
+ * deployed, e.g. in bundle generation, would otherwise count as the canary after a resume).
+ * `failedNow`: hosts of this run that already failed (they never got a rule file).
+ */
+export async function rolloutPositions(
+  deploymentId: string,
+  runHostIds: string[],
+  failedNow: string[],
+  db: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> } = pool
+): Promise<{ positionOf: Map<string, number>; failures: RolloutFailure[] }> {
+  const { rows } = await db.query(
+    `SELECT dh.host_id, h.hostname, dh.status FROM deployment_hosts dh JOIN hosts h ON h.id = dh.host_id
+      WHERE dh.deployment_id = $1 AND (dh.status IN ('SUCCEEDED', 'FAILED') OR dh.host_id = ANY($2::uuid[]))
+      ORDER BY h.hostname ASC, h.id ASC`,
+    [deploymentId, runHostIds]
+  );
+  const inRun = new Set(runHostIds.map(String));
+  const failed = new Set(failedNow.map(String));
+  const positionOf = new Map<string, number>(rows.map((r: any, i: number) => [String(r.host_id), i]));
+  const failures = rows
+    .filter((r: any) => (inRun.has(String(r.host_id)) ? failed.has(String(r.host_id)) : r.status === 'FAILED'))
+    .map((r: any) => ({ position: positionOf.get(String(r.host_id))!, hostname: String(r.hostname) }));
+  return { positionOf, failures };
+}
+
+/**
  * Rollout gate before deploying the host at `nextPosition` (0-based position in the rollout). Returns the halt reason,
  * or null to go on.
  *   CANARY: positions 0..canarySize-1 are the canary (default 1). A failure of any canary host — deployed in the loop or
@@ -2424,31 +2454,21 @@ async function executeDeploymentStartInner(
     let deployedCount = 0;
     let anyFailed = false;
 
-    // CANARY / PROGRESSIVE rollout gates (see rolloutHaltReason). Each host has a position in the rollout: hosts finished
-    // by an earlier (paused) run of this deployment first (in the order they finished), then this run's hosts in hostname
-    // order — including those that already failed during bundle generation (backend detection, compile error), which
-    // count as failures at their position. Halted hosts are SKIPPED with a "Rollout halted:" message and are picked up
+    // CANARY / PROGRESSIVE rollout gates (see rolloutHaltReason). Each host has a fixed position in the rollout (see
+    // rolloutPositions) — including those that already failed during bundle generation (backend detection, compile
+    // error), which count as failures at their position. Halted hosts are SKIPPED with a "Rollout halted:" message and are picked up
     // again by retry-failed.
     const runHostIds = hostRows.map((h: any) => String(h.id));
     const rolloutRes = await pool.query(`SELECT mode, canary_size, batch_size, revert_of_deployment_id FROM deployments WHERE id=$1`, [deploymentId]);
     const isExpiryRevert = Boolean(rolloutRes.rows[0]?.revert_of_deployment_id);
-    const priorRes = await pool.query(
-      `SELECT h.hostname, dh.status FROM deployment_hosts dh JOIN hosts h ON h.id = dh.host_id
-        WHERE dh.deployment_id = $1 AND dh.status IN ('SUCCEEDED', 'FAILED') AND NOT (dh.host_id = ANY($2::uuid[]))
-        ORDER BY dh.finished_at ASC NULLS LAST, h.hostname ASC`,
-      [deploymentId, runHostIds]
-    );
     const rolloutMode = String(rolloutRes.rows[0]?.mode ?? 'FULL');
     const canarySize = Math.max(1, Number(rolloutRes.rows[0]?.canary_size) || 1);
     const batchSize = Math.max(1, Number(rolloutRes.rows[0]?.batch_size) || 5);
-    const priorFinished = priorRes.rows.length;
-    const positionOf = new Map<string, number>(runHostIds.map((id: string, i: number) => [id, priorFinished + i]));
-    const rolloutFailures: RolloutFailure[] = [
-      ...priorRes.rows.map((r: any, i: number) => ({ position: i, hostname: String(r.hostname), status: String(r.status) }))
-        .filter((r: any) => r.status === 'FAILED').map(({ position, hostname }: any) => ({ position, hostname })),
-      // Failed in this run's bundle generation (never got a rule file).
-      ...hostRows.filter((h: any) => !hostPolicyFiles.has(h.id)).map((h: any) => ({ position: positionOf.get(String(h.id))!, hostname: String(h.hostname) }))
-    ];
+    const { positionOf, failures: rolloutFailures } = await rolloutPositions(
+      deploymentId,
+      runHostIds,
+      hostRows.filter((h: any) => !hostPolicyFiles.has(h.id)).map((h: any) => String(h.id))
+    );
     const haltRollout = async (reason: string) => {
       const message = truncateMessage(`Rollout halted: ${reason}`);
       await pool.query(
@@ -3434,6 +3454,39 @@ async function failUnrunnableSchedules(): Promise<number> {
 }
 
 /**
+ * Close deployments without a schedule that can never run any more: QUEUED (waiting for an approval or a start) or
+ * PAUSED, past their own expiry time, with no host that may carry their rules. Start, resume and retry refuse them and
+ * the expiry job only takes deployments with rules to remove or revert, so they would stay open for ever.
+ */
+export async function failExpiredUnstarted(): Promise<number> {
+  const { rows } = await pool.query(
+    `SELECT d.id, d.status, d.expires_at FROM deployments d
+      WHERE d.status IN ('QUEUED', 'PAUSED') AND d.scheduled_at IS NULL
+        AND d.expired = false AND d.expiry_started_at IS NULL AND d.expires_at IS NOT NULL AND d.expires_at <= now()
+        AND NOT EXISTS (SELECT 1 FROM deployment_hosts dh WHERE dh.deployment_id = d.id
+                           AND (dh.status IN ('SUCCEEDED', 'RUNNING') OR dh.may_be_applied = true))
+      ORDER BY d.expires_at ASC
+      LIMIT 50`
+  );
+  let failed = 0;
+  for (const r of rows) {
+    if (activeExecutions.has(String(r.id))) continue;
+    try {
+      await failDeployment(
+        String(r.id),
+        `Deployment not ${r.status === 'PAUSED' ? 'resumed' : 'started'}: its expiry time (${new Date(r.expires_at).toISOString()}) passed. Create a new deployment.`,
+        { fromStatuses: [String(r.status)], reason: 'deployment_expired' }
+      );
+      failed++;
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error(`[Scheduled Deployments] could not close expired deployment ${r.id}:`, (e as Error)?.message ?? e);
+    }
+  }
+  return failed;
+}
+
+/**
  * Process scheduled deployments that are ready to start.
  * Called periodically by background job.
  * Each candidate is atomically claimed right before it runs, so concurrent workers / a manual
@@ -3442,6 +3495,7 @@ async function failUnrunnableSchedules(): Promise<number> {
  */
 export async function processScheduledDeployments(): Promise<number> {
   await failUnrunnableSchedules();
+  await failExpiredUnstarted();
 
   // Candidates only; the authoritative check is the per-row claim below.
   const scheduledRes = await pool.query(

@@ -328,11 +328,11 @@ complianceRouter.get('/hosts/:hostId/firewall-logs', async (req, res) => {
     const active = await activeFirewallSession(host.id);
     // Kernel log prefixes are short, so long rule names arrive cut off: show the full name from the host's policies.
     const { rows: knownRules } = await pool.query(
-      `SELECT pr.comment, pr.action FROM policy_rules pr
+      `SELECT pr.comment, pr.action, d.id::text AS "deploymentId" FROM policy_rules pr
          JOIN deployments d ON d.policy_version_id = pr.policy_version_id
          JOIN deployment_hosts dh ON dh.deployment_id = d.id
         WHERE dh.host_id = $1 AND dh.status = 'SUCCEEDED' AND pr.comment IS NOT NULL AND pr.comment <> ''
-        ORDER BY dh.finished_at DESC NULLS LAST
+        ORDER BY COALESCE(dh.applied_at, dh.finished_at) DESC NULLS LAST
         LIMIT 500`,
       [host.id]
     );

@@ -187,7 +187,8 @@ async function main() {
     await api('PUT', `/iot-assets/${created.id}`, { token: op, body: { zone: 'line-1b' } });
     c = await cov();
     check('changing the asset after the deployment makes it DEPLOY PENDING', c.by(`plc-line-${suffix}`).state === 'PENDING_DEPLOY');
-    check('a redeployment makes it PROTECTED again', (await deploy()) === 'SUCCEEDED' && (await cov()).by(`plc-line-${suffix}`).state === 'PROTECTED');
+    const redeployed = await deploy(), stateAgain = (await cov()).by(`plc-line-${suffix}`).state;
+    check('a redeployment makes it PROTECTED again', redeployed === 'SUCCEEDED' && stateAgain === 'PROTECTED', `${redeployed}, ${stateAgain}`);
 
     console.log('\nCompliance report');
     const rep = await raw('POST', '/compliance/reports', { token: op, body: { title: `iot ${suffix}` } });

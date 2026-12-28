@@ -391,7 +391,8 @@ export function InventoryPage() {
       const q = debouncedSearch.trim();
       if (q) {
         // Try to detect if it's an IP or hostname
-        if (/^\d+\.\d+\.\d+\.\d+/.test(q)) {
+        // (the start of an address is enough: "10.20.", "2001:db8:"; the API searches hostnames for it as well)
+        if (/^\d{1,3}\.[\d.]*(\/\d*)?$/.test(q) || /^[0-9a-f]*:[0-9a-f:.]*(\/\d*)?$/i.test(q)) {
           params.ip = q;
         } else {
           params.hostname = q;
@@ -408,6 +409,12 @@ export function InventoryPage() {
       // Ignore out-of-order responses from superseded requests
       if (requestId !== hostsRequestId.current) return;
       const loaded: any[] = hostsRes.hosts || [];
+      // The last page became empty (its hosts were deleted or no longer match): show the page that is the last one now.
+      const lastPage = Math.max(1, hostsRes.pagination?.totalPages ?? 1);
+      if (loaded.length === 0 && currentPage > lastPage) {
+        setCurrentPage(lastPage);
+        return;
+      }
       setHosts(loaded);
       setPagination(hostsRes.pagination || null);
       // Drop selected hosts that are no longer listed (deleted, or edited out of the current filter).
@@ -1046,12 +1053,16 @@ export function InventoryPage() {
             <div className="form-group">
               <label>Tags</label>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
-                {tags.map((tag) => (
-                  <label key={tag.id} style={{ display: 'flex', alignItems: 'center', cursor: 'pointer' }}>
-                    <input type="checkbox" checked={hostTagIds.includes(tag.id)} onChange={() => toggleHostTag(tag.id)} style={{ marginRight: 6 }} />
-                    <span>{tag.name}</span>
-                  </label>
-                ))}
+                {tags.map((tag) => {
+                  // Assigned by a tag rule: only the rule (or the host no longer matching it) takes it away.
+                  const byRule = (editingHostOriginal?.tags ?? []).some((t: any) => t.source === 'rule' && String(t.id) === String(tag.id));
+                  return (
+                    <label key={tag.id} title={byRule ? 'Assigned by a tag rule. Change the rule in the Tag Rules tab to remove it.' : undefined} style={{ display: 'flex', alignItems: 'center', cursor: byRule ? 'default' : 'pointer' }}>
+                      <input type="checkbox" checked={byRule || hostTagIds.includes(tag.id)} disabled={byRule} onChange={() => toggleHostTag(tag.id)} style={{ marginRight: 6 }} />
+                      <span>{tag.name}{byRule && <span style={{ color: '#78644e' }}> (by tag rule)</span>}</span>
+                    </label>
+                  );
+                })}
                 {tags.length === 0 && (
                   <span style={{ color: '#999', fontStyle: 'italic' }}>No tags available. Create tags in the Tags tab.</span>
                 )}

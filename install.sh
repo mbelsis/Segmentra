@@ -96,14 +96,20 @@ run_root() {
   fi
 }
 
-node_major() {
-  local v
-  v="$(node -v 2>/dev/null)" || v=""
-  v="${v#v}"; v="${v%%.*}"
-  case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
+# The versions Vite 7 runs on (package.json "engines"): 20.19 or newer in the 20 series, or 22.12 and newer.
+node_version_ok() {
+  local v="${1#v}" major minor
+  major="${v%%.*}"; minor="${v#*.}"; minor="${minor%%.*}"
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+  case "$major" in
+    20) [ "$minor" -ge 19 ] ;;
+    22) [ "$minor" -ge 12 ] ;;
+    *) [ "$major" -gt 22 ] ;;
+  esac
 }
 node_ok() {
-  command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && [ "$(node_major)" -ge 20 ]
+  command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && node_version_ok "$(node -v 2>/dev/null || true)"
 }
 
 docker_state() {
@@ -150,16 +156,15 @@ start_docker() {
   return 1
 }
 
-# Newest nodejs major version the system's package sources offer (0 if unknown).
-node_candidate_major() {
+# Newest nodejs version the system's package sources offer (empty if unknown).
+node_candidate() {
   local v=""
   case "$PKG" in
     apt-get) v="$(apt-cache policy nodejs 2>/dev/null | awk '/Candidate:/ {print $2}')" ;;
     # --whatprovides: Fedora ships it as nodejs22 etc., which only provide "nodejs".
     dnf|yum) v="$("$PKG" -q repoquery --latest-limit=1 --whatprovides nodejs --qf '%{version}\n' 2>/dev/null | sort -V | tail -n1)" ;;
   esac
-  v="${v#*:}"; v="${v%%.*}"
-  case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
+  echo "${v#*:}"
 }
 
 # The distribution's Node.js is too old: use NodeSource, which is a third party, so ask separately.
@@ -197,7 +202,7 @@ install_node() {
     apt-get)
       confirm "Install Node.js with apt?" || return 1
       run_root apt-get update -qq || return 1
-      if [ "$(node_candidate_major)" -ge 20 ]; then
+      if node_version_ok "$(node_candidate)"; then
         run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs npm
       else
         install_node_nodesource deb
@@ -205,7 +210,7 @@ install_node() {
       ;;
     dnf|yum)
       confirm "Install Node.js with $PKG?" || return 1
-      if [ "$(node_candidate_major)" -ge 20 ]; then
+      if node_version_ok "$(node_candidate)"; then
         run_root "$PKG" install -y nodejs npm
       else
         install_node_nodesource rpm
@@ -279,9 +284,9 @@ check_prerequisites() {
     else
       node="missing"; failed=1
       if command -v node >/dev/null 2>&1; then
-        echo "  [old]     Node.js 20+ and npm are required. Found: $(node -v), npm: $(command -v npm >/dev/null 2>&1 && echo yes || echo no)"
+        echo "  [old]     Node.js 20.19+ or 22.12+ and npm are required. Found: $(node -v), npm: $(command -v npm >/dev/null 2>&1 && echo yes || echo no)"
       else
-        echo "  [missing] Node.js 20+"
+        echo "  [missing] Node.js 20.19+ or 22.12+"
       fi
     fi
     for tool in ssh sshpass; do
@@ -316,8 +321,8 @@ check_prerequisites() {
     fi
     hash -r
     if ! node_ok; then
-      echo "ERROR: Node.js 20+ and npm are required. Install them from https://nodejs.org and run the installer again."
-      echo "       If you use a version manager such as nvm, switch to Node.js 20 or newer in this shell."
+      echo "ERROR: Node.js 20.19+ or 22.12+ and npm are required. Install them from https://nodejs.org and run the installer again."
+      echo "       If you use a version manager such as nvm, switch to one of these versions in this shell."
       exit 1
     fi
     echo "  Node.js $(node -v), npm $(npm -v) OK"

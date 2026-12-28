@@ -646,15 +646,19 @@ export function pagedSessionLog(row: any, alias: string, page: ReturnType<typeof
 
 /**
  * Full rule name for a log line. iptables keeps only 29 bytes of a log prefix, so "Legacy service is closed" arrives as
- * "Legacy serv". `rules` holds the comments of the host's deployed policies, newest first; the newest rule with the same
- * action whose comment starts with the label wins. A label that matches nothing is returned as it is.
+ * "Legacy serv". `rules` holds the comments of the host's deployed policies, newest deployment first. A rule named exactly
+ * like the label wins; otherwise the newest deployment (`deploymentId`) with names of the same action that start with the
+ * label decides, when that is one name. A label that matches nothing, or several rules of that deployment, is returned as
+ * it is: a guess would name the wrong rule.
  */
 export function expandRuleLabel(
   label: string | null | undefined,
   action: string,
-  rules: Array<{ comment: string | null; action: string }>
+  rules: Array<{ comment: string | null; action: string; deploymentId?: string }>
 ): string | null {
   if (!label) return null;
-  const match = rules.find((r) => r.comment && r.action === action && r.comment.startsWith(label));
-  return match?.comment ?? label;
+  const matches = rules.filter((r) => r.comment && r.action === action && r.comment.startsWith(label));
+  if (matches.some((r) => r.comment === label)) return label;
+  const names = new Set(matches.filter((r) => r.deploymentId === matches[0].deploymentId).map((r) => r.comment!));
+  return names.size === 1 ? [...names][0] : label;
 }

@@ -25,6 +25,7 @@ export function RequireAuth(props: { children: ReactNode }) {
         // token already). Anything else (network error, 5xx) says nothing about the
         // session, so keep the token and let the user retry.
         if (isApiError(e) && e.status === 401) {
+          if (getToken() !== null && getToken() !== token) return; // replaced meanwhile: this effect runs again for it
           clearToken();
           setState({ status: 'invalid' });
         } else {

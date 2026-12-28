@@ -53,7 +53,7 @@ export function backendConflictMessage(target: string, output: string): string {
   return (
     `Segmentra rules from another firewall backend are still active on this host (${found}) while this deployment ` +
     `targets ${target}. Both would be enforced, and the old default-deny would keep dropping traffic the new policy ` +
-    `allows. Remove the previous backend's Segmentra rules first (Inventory -> host -> Remove previous backend rules, ` +
+    `allows. Remove the previous backend's Segmentra rules first (Inventory -> host -> Active Rules -> Remove previous backend rules, ` +
     `or POST /api/hosts/:id/firewall/remove-backend-rules), then deploy again.`
   );
 }

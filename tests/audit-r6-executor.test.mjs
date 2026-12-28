@@ -78,10 +78,10 @@ test('D-01: backups and boot files are validated before they are relied on', () 
   assert.match(SEGMENTRA_NFT_SH, /pwarn boot_file_invalid /);
   // iptables: --test of the scoped fragment (or the legacy filter table), refused before any change; boot file --test
   const ib = shFunction(SEGMENTRA_IPTABLES_SH, 'backup_state');
-  assert.match(ib, /\$restore --test --noflush > "\$tmpd\/chkerr"/);
-  assert.match(ib, /\$restore --test -T filter < "\$tmpd\/full"/);
+  assert.match(ib, /\$rst --test --noflush > "\$tmpd\/chkerr"/);
+  assert.match(ib, /\$rst --test -T filter < "\$tmpd\/full"/);
   assert.match(ib, /no backup written, nothing was changed" >&2; exit 4/);
-  assert.match(shFunction(SEGMENTRA_IPTABLES_SH, 'ipt_persist'), /if ! \$restore --test < "\$tmpd\/pnew"/);
+  assert.match(shFunction(SEGMENTRA_IPTABLES_SH, 'ipt_persist'), /if ! \$rst --test < "\$tmpd\/pnew"/);
   // removal keeps its (never restored) backup even when it is not loadable
   assert.match(scopedBackupSnippet('nftables', '/x', undefined, 'installed', { keepUnloadable: true }), /'backup' '\/x' 'keep-unloadable'$/);
   assert.doesNotMatch(scopedBackupSnippet('nftables', '/x', undefined, 'installed'), /keep-unloadable/);

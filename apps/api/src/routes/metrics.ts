@@ -54,8 +54,8 @@ async function collect(): Promise<Metric[]> {
     q(`SELECT 'learning' AS k, count(*)::int AS n FROM firewall_audit_sessions WHERE status IN ('PENDING','RUNNING')
        UNION ALL
        SELECT 'policy_test', count(*)::int FROM policy_test_sessions WHERE status IN ('PENDING','DEPLOYING','RUNNING')`),
-    q(`SELECT status AS k, count(*)::int AS n FROM host_drift_status GROUP BY status`),
-    q(`SELECT status AS k, count(*)::int AS n FROM host_policy_staleness GROUP BY status`),
+    q(`SELECT s.status AS k, count(*)::int AS n FROM host_drift_status s JOIN hosts h ON h.id = s.host_id WHERE h.enabled GROUP BY s.status`),
+    q(`SELECT s.status AS k, count(*)::int AS n FROM host_policy_staleness s JOIN hosts h ON h.id = s.host_id WHERE h.enabled GROUP BY s.status`),
     q(`SELECT count(*)::int AS n FROM deployments WHERE requires_approval AND approved_by IS NULL AND status = 'QUEUED'`),
   ]);
   return [

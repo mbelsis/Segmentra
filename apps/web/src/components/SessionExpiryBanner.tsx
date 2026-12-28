@@ -1,21 +1,13 @@
 import { useEffect, useState } from 'react';
 
-import { getToken } from '../lib/auth';
+import { getToken, tokenClaims } from '../lib/auth';
 
 const WARN_BEFORE_MS = 5 * 60 * 1000;
 
 /** Expiry time (ms) from the session token's `exp` claim; null when it cannot be read. */
 function tokenExpiry(token: string | null): number | null {
-  if (!token) return null;
-  try {
-    const part = token.split('.')[1];
-    if (!part) return null;
-    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
-    const claims = JSON.parse(atob(b64.padEnd(b64.length + ((4 - (b64.length % 4)) % 4), '=')));
-    return typeof claims?.exp === 'number' ? claims.exp * 1000 : null;
-  } catch {
-    return null;
-  }
+  const exp = tokenClaims(token)?.exp;
+  return typeof exp === 'number' ? exp * 1000 : null;
 }
 
 /**

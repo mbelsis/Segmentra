@@ -45,7 +45,8 @@
     - name: Apply permanent native rules and enable the firewall boot service
       become: true
       command:
-        argv: [python3, "{{ segmentra_backup_dir }}/segmentra-manager.py", "{{ segmentra_backend }}", apply, /etc/segmentra.policy]
+        # Time limit: over before the 180 s rollback fires.
+        argv: [/bin/sh, "{{ segmentra_backup_dir }}/segmentra-bounded.sh", "150", python3, "{{ segmentra_backup_dir }}/segmentra-manager.py", "{{ segmentra_backend }}", apply, /etc/segmentra.policy]
 
     - name: Close the pre-apply SSH connection
       meta: reset_connection

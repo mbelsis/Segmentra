@@ -175,11 +175,14 @@ Use it only where there really is no second person, and turn it off when there i
 
 ### Hardened compose override (`docker-compose.hardened.yml`)
 
-The repository includes an override file that applies the container hardening below. Use it together with the base file:
+The repository includes an override file that applies the container hardening below. Use the installer, or `run.sh` for an existing install:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.hardened.yml up -d --build
+./install.sh --production --hardened          # new install
+./run.sh --start --production --hardened      # existing install
 ```
+
+Both record `COMPOSE_FILE=docker-compose.yml:docker-compose.hardened.yml` in `.env`, so every later `docker compose` command keeps the override. Passing both files with `-f` works too, but then every command must repeat them: one plain `docker compose up -d` undoes the hardening.
 
 It does the following:
 

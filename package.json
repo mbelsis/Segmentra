@@ -52,7 +52,7 @@
     "test:deps": "npm run build && node --test tests/deps-zod4.test.mjs tests/siem-default-tcp.test.mjs"
   },
   "engines": {
-    "node": ">=20.11"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "version": "1.0.0",
   "description": "",

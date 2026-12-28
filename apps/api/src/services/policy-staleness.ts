@@ -256,6 +256,9 @@ async function doRun(compute: () => Promise<HostStaleness[]>): Promise<Staleness
     else if (r.status === 'outdated') summary.outdated++;
     else summary.errors++;
     const was = before.get(r.hostId);
+    // Its own try: a host (or deployment) deleted since the compute step fails the foreign key, and must not cost the
+    // other hosts their result or the notification.
+    try {
     const becameOutdated = r.status !== 'current' && !(was && was.status !== 'current' && was.deployment_id === r.deploymentId);
     await pool.query(
       `INSERT INTO host_policy_staleness (host_id, deployment_id, status, applied_hash, expected_hash, message, checked_at, outdated_since)
@@ -278,6 +281,11 @@ async function doRun(compute: () => Promise<HostStaleness[]>): Promise<Staleness
         entityId: r.hostId,
         metadata: { hostname: r.hostname, deploymentId: r.deploymentId, policySetName: r.policySetName, versionNumber: r.versionNumber, status: r.status, message: r.message },
       });
+    }
+    } catch (e: any) {
+      if (e?.code === '23503') continue; // deleted meanwhile
+      // eslint-disable-next-line no-console
+      console.error(`[Policy Staleness] could not store the result of ${r.hostname}:`, e?.message ?? e);
     }
   }
   // Hosts that no longer run a deployed policy (disabled, removed on expiry): drop their row.

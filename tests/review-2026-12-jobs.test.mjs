@@ -269,7 +269,7 @@ test('03-5 / 03-6 job registration: learning sessions run at start; late imports
     const from = start.indexOf(`void import('./services/${module}.js')`);
     assert.ok(from > 0, module);
     const block = start.slice(from, start.indexOf('Error starting:', from) + 20);
-    assert.match(block, /if \(minutes <= 0 \|\| jobTimers\.length === 0\) return;/, `${label}: guard`);
+    assert.match(block, /if \(minutes <= 0 \|\| run !== primaryRun\) return;/, `${label}: guard`);
     assert.ok(block.includes(`console.error('[${label}] Error starting:'`), `${label}: catch`);
   }
 });

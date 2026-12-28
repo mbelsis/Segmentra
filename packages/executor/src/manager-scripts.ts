@@ -78,17 +78,25 @@ def check_owned_line(line):
     except ValueError:
         raise RuntimeError('Invalid UFW compiled fragment: unbalanced quotes in a Segmentra rule')
 
-def block(text):
-    if text.count(BEGIN) != text.count(END) or text.count(BEGIN) > 1:
+def block_span(lines):
+    # The markers are lines of their own. A rule's comment may contain the same words and must not count.
+    begin = [i for i, line in enumerate(lines) if line.strip() == BEGIN]
+    end = [i for i, line in enumerate(lines) if line.strip() == END]
+    if len(begin) != len(end) or len(begin) > 1 or (begin and begin[0] > end[0]):
         raise RuntimeError('Malformed or duplicate Segmentra UFW block')
-    if BEGIN not in text:
-        return ''
-    return text[text.index(BEGIN):text.index(END) + len(END)] + '\n'
+    return (begin[0], end[0] + 1) if begin else None
+
+def block(text):
+    lines = split_lines(text, keepends=True)
+    span = block_span(lines)
+    return ''.join(lines[span[0]:span[1]]).rstrip('\n') + '\n' if span else ''
 
 def replace_block(text, replacement):
-    old = block(text)
-    if old:
-        text = text.replace(old, '', 1)
+    lines = split_lines(text, keepends=True)
+    span = block_span(lines)
+    if span:
+        del lines[span[0]:span[1]]
+        text = ''.join(lines)
     if not replacement:
         return text
     lines = split_lines(text, keepends=True)

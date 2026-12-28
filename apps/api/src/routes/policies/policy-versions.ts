@@ -1,3 +1,4 @@
+import { appliedAt } from '../../services/deployment-applied.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import { updateSchema } from '../../lib/zod-update.js';
@@ -58,7 +59,7 @@ policyVersionsRouter.get('/policy-sets/:id/versions', requireRole('viewer', 'ope
          FROM deployment_hosts dh
          JOIN deployments d ON d.id = dh.deployment_id
          WHERE dh.status = 'SUCCEEDED'
-         ORDER BY dh.host_id, COALESCE(dh.finished_at, d.finished_at, d.created_at) DESC
+         ORDER BY dh.host_id, ${appliedAt('dh', 'd')} DESC
        ) cur
        WHERE cur.expiry_status IS DISTINCT FROM 'REMOVED'
        GROUP BY cur.policy_version_id
@@ -319,8 +320,11 @@ policyVersionsRouter.put('/policy-versions/:versionId', requireRole('operator', 
  * Who asked for the approval, when, why, and (for approve/reject) who decided and when. Written into every approval
  * audit event so the trail reads without joining other tables.
  */
-async function approvalTrail(version: any): Promise<Record<string, unknown>> {
-  const { rows } = await pool.query(
+async function approvalTrail(
+  db: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> },
+  version: any
+): Promise<Record<string, unknown>> {
+  const { rows } = await db.query(
     `SELECT ps.name AS policy_set_name,
             (SELECT username FROM users WHERE id = $2) AS requested_by,
             (SELECT username FROM users WHERE id = $3) AS created_by
@@ -382,6 +386,12 @@ policyVersionsRouter.post('/policy-versions/:versionId/submit-approval', require
           [req.params.versionId, isHighRisk, userId, submissionNote]
         );
         rows = upd.rows;
+        // In the same transaction: a submission is never stored without its audit event.
+        await client.query(
+          `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+           VALUES ($1,'POLICY_SUBMIT','policy_version',$2,$3)`,
+          [userId, req.params.versionId, { by: req.auth!.username, resubmitted: previousStatus === 'REJECTED', isHighRisk, ...(await approvalTrail(client, rows[0])) }]
+        );
       }
     }
     await client.query(refusal ? 'ROLLBACK' : 'COMMIT');
@@ -394,11 +404,6 @@ policyVersionsRouter.post('/policy-versions/:versionId/submit-approval', require
   if (refusal) return res.status(refusal.status).json(refusal.body);
   if (!rows[0]) return res.status(404).json({ error: 'not_found_or_not_submittable' });
   const resubmitted = previousStatus === 'REJECTED';
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ($1,'POLICY_SUBMIT','policy_version',$2,$3)`,
-    [userId, req.params.versionId, { by: req.auth!.username, resubmitted, isHighRisk, ...(await approvalTrail(rows[0])) }]
-  );
   notifyPolicyVersionEvent('POLICY_SUBMITTED', req.params.versionId, { submittedBy: req.auth!.username, submittedAt: rows[0].submitted_at, resubmitted, ...(submissionNote ? { reason: submissionNote } : {}) });
   res.json({ version: rows[0] });
 });
@@ -424,6 +429,7 @@ policyVersionsRouter.post(
     let rows: any[] = [];
     let isHighRisk = false;
     let selfApproved = false;
+    let trail: Record<string, unknown> = {};
     let refusal: { status: number; body: Record<string, unknown> } | null = null;
     try {
       await client.query('BEGIN');
@@ -492,6 +498,15 @@ policyVersionsRouter.post(
         );
         rows = upd.rows;
         if (!rows[0]) refusal = { status: 404, body: { error: 'not_found_or_not_approvable' } };
+        else {
+          // In the same transaction: an approval is never stored without its audit event.
+          trail = await approvalTrail(client, rows[0]);
+          await client.query(
+            `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+             VALUES ($1,'POLICY_APPROVE','policy_version',$2,$3)`,
+            [approverId, req.params.versionId, { by: req.auth!.username, isHighRisk, ...(selfApproved ? { selfApproved: true } : {}), decision: 'APPROVED', decidedBy: req.auth!.username, decidedAt: rows[0].approved_at, contentHash: rows[0].approved_rules_hash, submittedAt: rows[0].submitted_at, ...trail }]
+          );
+        }
       }
       await client.query(refusal ? 'ROLLBACK' : 'COMMIT');
     } catch (e) {
@@ -501,12 +516,6 @@ policyVersionsRouter.post(
       client.release();
     }
     if (refusal) return res.status(refusal.status).json(refusal.body);
-    const trail = await approvalTrail(rows[0]);
-    await pool.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ($1,'POLICY_APPROVE','policy_version',$2,$3)`,
-      [approverId, req.params.versionId, { by: req.auth!.username, isHighRisk, ...(selfApproved ? { selfApproved: true } : {}), decision: 'APPROVED', decidedBy: req.auth!.username, decidedAt: rows[0].approved_at, contentHash: rows[0].approved_rules_hash, submittedAt: rows[0].submitted_at, ...trail }]
-    );
     notifyPolicyVersionEvent('POLICY_APPROVED', req.params.versionId, {
       approvedBy: req.auth!.username, approvedAt: rows[0].approved_at, requestedBy: trail.requestedBy, requestedAt: trail.requestedAt,
       ...(trail.reason ? { requestReason: trail.reason } : {}),
@@ -524,20 +533,34 @@ policyVersionsRouter.post(
     const approverId = req.auth!.userId;
     if (!approverId) return res.status(401).json({ error: 'user_not_found' });
 
-    const { rows } = await pool.query(
-      `UPDATE policy_versions
-       SET status='REJECTED', rejected_by=$2, rejected_at=now(), rejection_reason=$3
-       WHERE id=$1 AND status='PENDING_APPROVAL'
-       RETURNING *`,
-      [req.params.versionId, approverId, body.data.reason]
-    );
+    const client = await pool.connect();
+    let rows: any[] = [];
+    let trail: Record<string, unknown> = {};
+    try {
+      await client.query('BEGIN');
+      ({ rows } = await client.query(
+        `UPDATE policy_versions
+         SET status='REJECTED', rejected_by=$2, rejected_at=now(), rejection_reason=$3
+         WHERE id=$1 AND status='PENDING_APPROVAL'
+         RETURNING *`,
+        [req.params.versionId, approverId, body.data.reason]
+      ));
+      if (rows[0]) {
+        trail = await approvalTrail(client, rows[0]);
+        await client.query(
+          `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+           VALUES ($1,'POLICY_REJECT','policy_version',$2,$3)`,
+          [approverId, req.params.versionId, { by: req.auth!.username, decision: 'REJECTED', decidedBy: req.auth!.username, decidedAt: rows[0].rejected_at, rejectionReason: body.data.reason, ...trail }]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
     if (!rows[0]) return res.status(404).json({ error: 'not_found_or_not_rejectable' });
-    const trail = await approvalTrail(rows[0]);
-    await pool.query(
-      `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-       VALUES ($1,'POLICY_REJECT','policy_version',$2,$3)`,
-      [approverId, req.params.versionId, { by: req.auth!.username, decision: 'REJECTED', decidedBy: req.auth!.username, decidedAt: rows[0].rejected_at, rejectionReason: body.data.reason, ...trail }]
-    );
     // `reason` stays the rejection reason (as before); the author's own reason is requestReason
     notifyPolicyVersionEvent('POLICY_REJECTED', req.params.versionId, {
       rejectedBy: req.auth!.username, rejectedAt: rows[0].rejected_at, reason: body.data.reason, requestedBy: trail.requestedBy, requestedAt: trail.requestedAt,
@@ -670,12 +693,14 @@ policyVersionsRouter.get('/policy-versions/:versionId/diff', requireRole('viewer
 
   const [aRules, bRules] = await Promise.all([
     pool.query(
-      `SELECT order_index, direction, action, protocol, ports, source_type, source_value, source_same_project, destination_type, destination_value, log_mode, comment
+      `SELECT order_index, direction, action, protocol, ports, source_type, source_value, source_same_project, destination_type, destination_value, log_mode, comment,
+              use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names
        FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
       [from]
     ),
     pool.query(
-      `SELECT order_index, direction, action, protocol, ports, source_type, source_value, source_same_project, destination_type, destination_value, log_mode, comment
+      `SELECT order_index, direction, action, protocol, ports, source_type, source_value, source_same_project, destination_type, destination_value, log_mode, comment,
+              use_policy_interface_scope, interface_scope_type, interface_scope_roles, interface_scope_names
        FROM policy_rules WHERE policy_version_id=$1 ORDER BY ${RULE_ORDER_SQL}`,
       [req.params.versionId]
     )
@@ -730,6 +755,12 @@ policyVersionsRouter.delete('/policy-versions/:versionId', requireRole('operator
         };
       } else {
         await client.query(`DELETE FROM policy_versions WHERE id = $1`, [req.params.versionId]);
+        // In the transaction: no deletion without its audit event.
+        await client.query(
+          `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+           VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), 'POLICY_VERSION_DELETE', 'policy_version', $2, $3)`,
+          [req.auth!.username, req.params.versionId, JSON.stringify({ status: locked.rows[0].status })]
+        );
       }
     }
     await client.query(refusal ? 'ROLLBACK' : 'COMMIT');
@@ -740,12 +771,6 @@ policyVersionsRouter.delete('/policy-versions/:versionId', requireRole('operator
     client.release();
   }
   if (refusal) return res.status(refusal.status).json(refusal.body);
-
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), 'POLICY_VERSION_DELETE', 'policy_version', $2, $3)`,
-    [req.auth!.username, req.params.versionId, JSON.stringify({ status: rows[0].status })]
-  );
 
   res.json({ ok: true });
 });
@@ -766,25 +791,38 @@ policyVersionsRouter.post('/policy-versions/:versionId/archive', requireRole('op
       });
     }
   }
-  // The prior status comes from the row locked in the CTE (RETURNING alone would only ever say ARCHIVED).
-  const { rows } = await pool.query(
-    `WITH prev AS (SELECT id, status FROM policy_versions WHERE id = $1 FOR UPDATE)
-     UPDATE policy_versions pv SET status = 'ARCHIVED'
-       FROM prev
-      WHERE pv.id = prev.id AND prev.status IN ('APPROVED', 'DEPLOYED', 'PENDING_APPROVAL')
-     RETURNING pv.*, prev.status AS previous_status`,
-    [req.params.versionId]
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'not_found_or_not_archivable', message: 'Only APPROVED, DEPLOYED, or PENDING_APPROVAL versions can be archived.' });
-  const { previous_status: previousStatus, ...version } = rows[0];
+  const client = await pool.connect();
+  let archived: any = null;
+  try {
+    await client.query('BEGIN');
+    // The prior status comes from the row locked in the CTE (RETURNING alone would only ever say ARCHIVED).
+    const { rows } = await client.query(
+      `WITH prev AS (SELECT id, status FROM policy_versions WHERE id = $1 FOR UPDATE)
+       UPDATE policy_versions pv SET status = 'ARCHIVED'
+         FROM prev
+        WHERE pv.id = prev.id AND prev.status IN ('APPROVED', 'DEPLOYED', 'PENDING_APPROVAL')
+       RETURNING pv.*, prev.status AS previous_status`,
+      [req.params.versionId]
+    );
+    if (rows[0]) {
+      const { previous_status: previousStatus, ...version } = rows[0];
+      await client.query(
+        `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
+         VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), 'POLICY_VERSION_ARCHIVE', 'policy_version', $2, $3)`,
+        [req.auth!.username, req.params.versionId, JSON.stringify({ previousStatus })]
+      );
+      archived = version;
+    }
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+  if (!archived) return res.status(404).json({ error: 'not_found_or_not_archivable', message: 'Only APPROVED, DEPLOYED, or PENDING_APPROVAL versions can be archived.' });
 
-  await pool.query(
-    `INSERT INTO audit_events (actor_user_id, action, entity_type, entity_id, metadata)
-     VALUES ((SELECT id FROM users WHERE username=$1 LIMIT 1), 'POLICY_VERSION_ARCHIVE', 'policy_version', $2, $3)`,
-    [req.auth!.username, req.params.versionId, JSON.stringify({ previousStatus })]
-  );
-
-  res.json({ version });
+  res.json({ version: archived });
 });
 
 /**

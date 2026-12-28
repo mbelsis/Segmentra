@@ -565,7 +565,7 @@ export async function blueprintOverview(db: Queryable, id: string) {
     : null;
   const base = baseRow ? { id: baseRow.id, name: baseRow.name, hasApprovedVersion: baseRow.approved === true } : null;
   const baseCandidates = (await db.query(
-    `SELECT id, name FROM policy_sets WHERE base_policy_set_id IS NULL AND blueprint_id IS DISTINCT FROM $1 ORDER BY lower(name)`, [blueprint.id]
+    `SELECT id, name FROM policy_sets WHERE base_policy_set_id IS NULL AND is_addon = false AND blueprint_id IS DISTINCT FROM $1 ORDER BY lower(name)`, [blueprint.id]
   )).rows;
 
   // Rollout: what every covered host runs today, what the out-of-date check last said, and deployments still open.

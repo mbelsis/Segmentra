@@ -215,6 +215,17 @@ export async function isDeploymentHighRisk(params: {
     );
     reasons.push(`High-risk rules or target count in ${layer.kind} "${rows[0]?.name ?? layer.id}"${rows[0] ? ` v${rows[0].version_number}` : ''}`);
   }
+  // The layers end up in one ruleset: ports split over them open as much as in one version. Only when no layer is
+  // high-risk alone (then the deployment needs its approval anyway).
+  if (reasons.length === 0 && layers.length > 0) {
+    const { rows } = await db.query(
+      `SELECT action, protocol, ports, source_type, source_value, direction FROM policy_rules WHERE policy_version_id = ANY($1::uuid[])`,
+      [[params.policyVersionId, ...layers.map((l) => l.id)]]
+    );
+    if (splitWidePortRules(rows)) {
+      reasons.push(`The policy, its base policy and its add-on policies together open more than ${WIDE_PORT_COUNT} ports to a very broad source`);
+    }
+  }
   return { highRisk: reasons.length > 0, main, reasons };
 }
 

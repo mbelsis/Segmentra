@@ -38,6 +38,8 @@
     segmentra_legacy_policy6: "/etc/segmentra.legacy.policy6"
     # Seconds until the unattended revert (lockout protection) fires; input segmentra_rollback_timeout (min 30).
     seg_revert_delay: "{{ [30, (segmentra_rollback_timeout | default(120, true)) | int] | max }}"
+    # Seconds one apply command may take on the host (IPv4 and IPv6 run one after the other): over before the revert fires.
+    seg_apply_limit: "{{ [5, ((seg_revert_delay | int) - 15) // (2 if seg_policy_file.endswith('.iptables') else 1)] | max }}"
     seg_revert_unit: "segmentra-revert-{{ segmentra_ts | default('') | regex_replace('[^0-9A-Za-z]', '') }}"
     seg_revert_marker: "{{ segmentra_backup_dir }}/revert-fired.{{ segmentra_ts | default('') }}"
     seg_run_token: "{{ lookup('env', 'SEGMENTRA_RUN_TOKEN') | default('', true) | regex_replace('[^0-9A-Za-z]', '') }}"
@@ -146,7 +148,7 @@
 
     - name: Fail if another backend's Segmentra rules are still active
       fail:
-        msg: "Segmentra rules from another firewall backend are still active on this host ({{ backend_conflict.stdout | regex_replace('^segmentra-backend-conflict:\\s*', '') }}) while this deployment targets {{ 'nftables' if nft_will_apply else 'iptables' }}. Remove the previous backend's Segmentra rules first (Inventory -> host -> Remove previous backend rules, or POST /api/hosts/:id/firewall/remove-backend-rules), then deploy again."
+        msg: "Segmentra rules from another firewall backend are still active on this host ({{ backend_conflict.stdout | regex_replace('^segmentra-backend-conflict:\\s*', '') }}) while this deployment targets {{ 'nftables' if nft_will_apply else 'iptables' }}. Remove the previous backend's Segmentra rules first (Inventory -> host -> Active Rules -> Remove previous backend rules, or POST /api/hosts/:id/firewall/remove-backend-rules), then deploy again."
       when: backend_conflict.rc == 3
 
     - name: Fail if the backend conflict check could not run
@@ -253,7 +255,7 @@
         src: "files/{{ item }}"
         dest: "{{ segmentra_backup_dir }}/{{ item }}"
         mode: "0700"
-      loop: [segmentra-nft.sh, segmentra-iptables.sh]
+      loop: [segmentra-nft.sh, segmentra-iptables.sh, segmentra-bounded.sh]
 
     - name: Define the unattended revert command
       set_fact:
@@ -405,12 +407,12 @@
         - name: Apply nftables ruleset (replaces only table inet segmentra)
           when: nft_will_apply
           become: true
-          shell: "nft -f /etc/segmentra.policy"
+          shell: "PATH=\"$PATH:/usr/sbin:/sbin\" /bin/sh {{ segmentra_backup_dir }}/segmentra-bounded.sh {{ seg_apply_limit }} nft -f /etc/segmentra.policy"
 
         - name: Apply iptables chains SEGMENTRA-IN/OUT(/FWD) and INPUT/OUTPUT(/FORWARD) jumps
           when: iptables_will_apply
           become: true
-          script: "files/segmentra-iptables.sh apply iptables /etc/segmentra.policy {{ segmentra_legacy_policy }}"
+          shell: "/bin/sh {{ segmentra_backup_dir }}/segmentra-bounded.sh {{ seg_apply_limit }} /bin/sh {{ segmentra_backup_dir }}/segmentra-iptables.sh apply iptables /etc/segmentra.policy {{ segmentra_legacy_policy }}"
           register: ipt_apply
 
         - name: Show iptables apply output
@@ -436,7 +438,7 @@
         - name: Apply ip6tables chains SEGMENTRA-IN/OUT(/FWD) and INPUT/OUTPUT(/FORWARD) jumps
           when: ip6_will_apply and ip6_detect.stdout == 'yes'
           become: true
-          script: "files/segmentra-iptables.sh apply ip6tables /etc/segmentra.policy6 {{ segmentra_legacy_policy6 }}"
+          shell: "/bin/sh {{ segmentra_backup_dir }}/segmentra-bounded.sh {{ seg_apply_limit }} /bin/sh {{ segmentra_backup_dir }}/segmentra-iptables.sh apply ip6tables /etc/segmentra.policy6 {{ segmentra_legacy_policy6 }}"
           register: ip6_apply
 
         - name: Show ip6tables apply output

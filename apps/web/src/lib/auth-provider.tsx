@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, isApiError } from './api';
-import { getToken } from './auth';
+import { getToken, sameTokenUser } from './auth';
 import { AuthContext } from './auth-context';
 
 const AUTH_RETRY_MS = 3000;
@@ -14,10 +14,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const lastToken = useRef<string | null>(getToken());
 
   const refresh = useCallback(() => {
+    const previous = lastToken.current;
     lastToken.current = getToken();
-    // Loading at once, not when the effect runs: a role-gated page rendered in between would show "Access Denied"
+    // A new token of the same user (password changed, here or in another tab): the page stays as it is while the roles
+    // are read again. "Loading" would take role-gated pages down, and with them every form that is not saved yet.
+    // Otherwise loading at once, not when the effect runs: a role-gated page rendered in between would show "Access Denied"
     // for the roles of the previous (signed-out) state.
-    if (lastToken.current) setState(prev => ({ ...prev, loading: true }));
+    if (lastToken.current && !sameTokenUser(previous, lastToken.current)) setState(prev => ({ ...prev, loading: true }));
     setRefreshCounter(c => c + 1);
   }, []);
 
@@ -27,7 +30,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setState({ username: '', roles: [], loading: false });
       return;
     }
-    setState(prev => ({ ...prev, loading: true }));
     let cancelled = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const load = () => api.me()

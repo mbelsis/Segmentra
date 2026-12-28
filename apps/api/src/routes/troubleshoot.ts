@@ -912,7 +912,6 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
   }
 
   const sessions: any[] = [];
-  const scheduledRestoreAt = new Date(Date.now() + durationMinutes * 60 * 1000);
   let mgmtSshCidrs: string[];
   try {
     mgmtSshCidrs = await managementCidrs();
@@ -959,9 +958,9 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
       sessionRes = await pool.query(
         `INSERT INTO firewall_audit_sessions
          (host_id, status, duration_minutes, started_at, scheduled_restore_at, backup_path, log_file_path, created_by)
-         VALUES ($1, 'PENDING', $2, now(), $3, NULL, $4, $5)
+         VALUES ($1, 'PENDING', $2, now(), now() + ($2::int * interval '1 minute'), NULL, $3, $4)
          RETURNING *`,
-        [host.id, durationMinutes, scheduledRestoreAt, logFilePath, userId]
+        [host.id, durationMinutes, logFilePath, userId]
       );
     } catch (e: any) {
       // Nothing was changed on this host (no session row, no SSH): it fails, the other hosts go on.
@@ -1021,8 +1020,14 @@ troubleshootRouter.post('/audit/start', requireRole('operator', 'admin'), async 
         throw new Error(`Failed to deploy log-only policy: ${(deployResult.stderr || '').trim()}`);
       }
 
-      await pool.query(`UPDATE firewall_audit_sessions SET status = 'RUNNING' WHERE id = $1`, [sessionId]);
-      sessions.push({ ...sessionRes.rows[0], status: 'RUNNING', backup_path: backupPath });
+      // The duration counts from here for every host: hosts are started one after the other, which takes a while.
+      const { rows: running } = await pool.query(
+        `UPDATE firewall_audit_sessions
+            SET status = 'RUNNING', started_at = now(), scheduled_restore_at = now() + (duration_minutes * interval '1 minute')
+          WHERE id = $1 RETURNING started_at, scheduled_restore_at`,
+        [sessionId]
+      );
+      sessions.push({ ...sessionRes.rows[0], ...running[0], status: 'RUNNING', backup_path: backupPath });
       results.push({ hostId: host.id, hostname: host.hostname, status: 'RUNNING', sessionId });
     } catch (error: any) {
       const message = error?.message ?? String(error);

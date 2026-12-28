@@ -9,7 +9,7 @@
 | | Development | Production |
 |---|---|---|
 | **Where it runs** | API and UI run on the machine with Node; only PostgreSQL is in Docker | Everything is in Docker: database, API, nginx web server and Ansible runner |
-| **What you need** | Docker and Node.js 20+ | Docker only |
+| **What you need** | Docker and Node.js 20.19+ or 22.12+ | Docker only |
 | **UI address** | `http://localhost:5173` (Vite dev server) | `http://127.0.0.1` on port 80 (nginx), from the server itself only unless you chose otherwise: see [Reaching the UI after a production install](#reaching-the-ui-after-a-production-install) |
 | **API address** | `localhost:8080` | `127.0.0.1:8080`; browsers reach it through nginx at `/api` |
 | **Admin login** | `admin` / `admin123` by default | Random password, printed once and saved in `.env` |
@@ -126,7 +126,7 @@ Both installers check the prerequisites for the chosen mode first and report eve
 | Docker and the Compose plugin | Both modes | Never installed. The installer prints where to get them and stops before changing anything. |
 | Docker not running | Both modes | Offers to start it (Docker Desktop, or `systemctl start docker`) and waits up to 2 minutes. |
 | No permission to use Docker | Both modes | Explains the group to join and stops before changing anything. |
-| Node.js 20+ and npm | Development | Offers to install with Homebrew, apt, dnf/yum or winget. If the distribution only has an older version, it asks separately before adding the third-party NodeSource repository (Node.js 22). |
+| Node.js 20.19+ or 22.12+ and npm | Development | Offers to install with Homebrew, apt, dnf/yum or winget. If the distribution only has an older version, it asks separately before adding the third-party NodeSource repository (Node.js 22). |
 | `ssh`, `sshpass` | Development, optional | Offered on Linux; otherwise a warning. Password-based SSH credentials need `sshpass`. Production mode includes both in the API image. |
 
 > **macOS development: prefer key-based SSH credentials.** When the API runs natively on a Mac (`./start.sh dev`), password credentials can fail intermittently: `sshpass` on macOS sometimes never sends the password, and the host's sshd then shows `Permission denied` or `Failed none ... [preauth]`. This happens mostly with lab machines reached through Docker Desktop's published ports. Use SSH key credentials for local labs, or run the API in Docker (`docker compose up -d`). Production is not affected: the API image runs on Linux, where password credentials were tested end to end.
@@ -140,7 +140,7 @@ Options for `install.sh` and `install.ps1`:
 - `--listen-all` (with `--production`, first install only) publishes the UI on every network interface instead of `127.0.0.1`; see [Reaching the UI after a production install](#reaching-the-ui-after-a-production-install).
 - Without `--production`, an install is a **development** install (default `admin` / `admin123`, no `.env` secrets); the installer says so when it starts.
 
-If Node.js comes from a version manager such as `nvm`, an install can't replace the version your shell uses. The installer then stops and asks you to switch to Node.js 20 or newer yourself.
+If Node.js comes from a version manager such as `nvm`, an install can't replace the version your shell uses. The installer then stops and asks you to switch to one of these versions yourself.
 
 ### Reinstalling and switching modes
 
@@ -148,7 +148,14 @@ A database belongs to the `.env` that created it: that file holds its password a
 
 - **`--production` with an existing database and no matching `.env`** stops without changing anything. Copy your earlier `.env` into this folder to keep the data, or run `docker compose down -v` to delete the data and start over.
 - **If the API does not become healthy within 2 minutes**, the installer shows its last log lines and exits with an error instead of reporting success.
-- **Production, then development in the same folder** works: the development scripts use the database password and the secret key from `.env`. Stop the production stack first, because both use the same ports.
+- **Production, then development in the same folder** works: the development scripts use the database password and the secret key from `.env`. Stop the production stack first, because both use the same ports. **After a hardened install** the development scripts can't reach the database, because hardened mode does not publish its port. Turn the override off for that one command; the variable takes precedence over `.env`, which stays as it is:
+
+  ```bash
+  ./run.sh --stop --production
+  COMPOSE_FILE=docker-compose.yml ./start.sh dev
+  ```
+
+  Put the same `COMPOSE_FILE=docker-compose.yml` in front of `./run.sh --start --development` if you use that instead. Going back needs nothing extra: `./run.sh --start --production` reads `.env` and recreates the containers hardened. Development then works on the production data, so take a [backup](backup-restore.md) first.
 
 #### Moving from development to production
 
@@ -219,7 +226,7 @@ For developers who want to understand each step or customize the setup.
 
 ### Prerequisites
 
-- **Node.js 20+** — [https://nodejs.org](https://nodejs.org)
+- **Node.js 20.19+ or 22.12+** — [https://nodejs.org](https://nodejs.org)
 - **Docker Desktop** — For PostgreSQL (and optionally Ansible runner)
 - **npm** — Included with Node.js
 
@@ -638,7 +645,7 @@ Configure in: **Admin → SSH Credentials**
 
 Segmentra can change the firewall of every managed host and stores SSH credentials with `sudo` rights on all of them, so a compromised Segmentra means compromised hosts. Before going to production:
 
-- **Use the hardened override:** `./install.sh --production --hardened`, which records it in `.env` so later `docker compose` commands keep using it. By hand: `docker compose -f docker-compose.yml -f docker-compose.hardened.yml up -d --build`. This removes the Docker socket, makes the containers read-only, drops Linux capabilities, sets resource limits and publishes only nginx. It requires the SSH Direct executor.
+- **Use the hardened override:** `./install.sh --production --hardened`, which records it in `.env` so later `docker compose` commands keep using it. By hand: add `COMPOSE_FILE=docker-compose.yml:docker-compose.hardened.yml` to `.env` and run `docker compose up -d --build`. This removes the Docker socket, makes the containers read-only, drops Linux capabilities, sets resource limits and publishes only nginx. It requires the SSH Direct executor.
 - **Network:** serve the UI over TLS (reverse proxy) and make it reachable only from a management network or VPN.
 - **Managed hosts:** use a dedicated SSH user with keys, restricted to logins from the Segmentra host, and set a management VLAN.
 - **Secrets:** `chmod 600 .env` and back it up separately from database backups.

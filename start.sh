@@ -53,12 +53,12 @@ echo "[segmentra]   Docker ......... OK"
 # Check Node.js
 if ! command -v node >/dev/null 2>&1; then
   echo "[segmentra] ERROR: Node.js is not installed!"
-  echo "[segmentra] Please install Node.js 20+ and try again."
+  echo "[segmentra] Please install Node.js 20.19+ or 22.12+ and try again."
   exit 1
 fi
-NODE_VERSION=$(node -v | sed 's/v//' | cut -d. -f1)
-if [[ "$NODE_VERSION" -lt 20 ]]; then
-  echo "[segmentra] ERROR: Node.js 20+ is required. Found: $(node -v)"
+# The versions Vite 7 runs on (package.json "engines").
+if ! node -e "const [a,b]=process.versions.node.split('.').map(Number);process.exit((a===20&&b>=19)||(a===22&&b>=12)||a>22?0:1)"; then
+  echo "[segmentra] ERROR: Node.js 20.19+ or 22.12+ is required. Found: $(node -v)"
   exit 1
 fi
 echo "[segmentra]   Node.js ........ OK ($(node -v))"

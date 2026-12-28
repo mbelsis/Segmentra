@@ -35,6 +35,8 @@ export function DeploymentsPage() {
   const [hosts, setHosts] = useState<any[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [error, setError] = useState<string>('');
+  // Loading the list: its own state, so a later successful load (the page polls) clears it and only it.
+  const [loadError, setLoadError] = useState<string>('');
   const [actionNotice, setActionNotice] = useState<string>('');
   const [readinessGate, setReadinessGate] = useState<ReadinessRefusal | null>(null);
 
@@ -174,9 +176,10 @@ export function DeploymentsPage() {
       if (requestId !== requestIdRef.current) return;
       setDeployments(dRes.deployments);
       setPagination(dRes.pagination);
+      setLoadError('');
     } catch (e: any) {
       if (requestId !== requestIdRef.current) return;
-      setError(String(e.message || e));
+      setLoadError(String(e.message || e));
     }
   }, [currentPage, debouncedSearch, filterMode, filterStatus, filterCreator, filterTag, filterVlan, filterFromDate, filterToDate, sortBy, sortOrder]);
 
@@ -315,6 +318,7 @@ export function DeploymentsPage() {
   async function startDeployment(deploymentId: string, acceptReadinessNotes = false) {
     if (!acceptReadinessNotes && !confirm('Start this deployment? This will apply firewall rules to target hosts.')) return;
     setReadinessGate(null);
+    setError('');
     try {
       await api.startDeployment(deploymentId, { acceptReadinessNotes });
       loadDeployments();
@@ -336,6 +340,7 @@ export function DeploymentsPage() {
 
   async function cancelDeployment(deploymentId: string) {
     if (!confirm('Cancel this deployment? It will not be run.')) return;
+    setError('');
     try {
       setActionNotice(cancelResultText(await api.cancelDeployment(deploymentId)));
       loadDeployments();
@@ -346,6 +351,7 @@ export function DeploymentsPage() {
 
   async function approveDeployment(deploymentId: string, shownReason: string | null) {
     if (!confirm(`Approve this deployment so it can be started?${shownReason ? `\n\nWhy an approval is needed:\n${shownReason}` : ''}`)) return;
+    setError('');
     try {
       await api.approveDeployment(deploymentId, shownReason);
       loadDeployments();
@@ -364,13 +370,15 @@ export function DeploymentsPage() {
       SUCCEEDED: '#4CAF50',
       FAILED: '#F44336',
       PARTIAL: '#FF9800',
-      CANCELLED: '#999'
+      CANCELLED: '#999',
+      EXPIRED: '#8d6e63'
     };
     return <span style={{ color: colors[status] || '#000', fontWeight: 'bold' }}>{status}</span>;
   }
 
   async function pauseDeployment(deploymentId: string) {
     if (!confirm('Pause this deployment? You can resume it later.')) return;
+    setError('');
     try {
       await api.pauseDeployment(deploymentId);
       loadDeployments();
@@ -381,6 +389,7 @@ export function DeploymentsPage() {
 
   async function resumeDeployment(deploymentId: string) {
     if (!confirm('Resume this deployment?')) return;
+    setError('');
     try {
       await api.resumeDeployment(deploymentId);
       loadDeployments();
@@ -391,6 +400,7 @@ export function DeploymentsPage() {
 
   async function stopDeployment(deploymentId: string) {
     if (!confirm('Stop this deployment? Hosts that have not started are skipped; hosts already running finish. This cannot be undone.')) return;
+    setError('');
     try {
       setActionNotice(cancelResultText(await api.stopDeployment(deploymentId)));
       loadDeployments();
@@ -408,7 +418,13 @@ export function DeploymentsPage() {
         )}
       </div>
 
-      {error && <div className="error-banner">{error}</div>}
+      {loadError && <div className="error-banner">{loadError}</div>}
+      {error && (
+        <div className="error-banner" style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span>{error}</span>
+          <button type="button" className="btn-small btn-secondary" onClick={() => setError('')}>Dismiss</button>
+        </div>
+      )}
       {actionNotice && (
         <div role="status" style={{ padding: 10, marginBottom: 16, background: '#eef6ee', border: '1px solid #b9d8b9', borderRadius: 8, color: '#2f5d2f', fontSize: '13.5px', display: 'flex', justifyContent: 'space-between', gap: 12 }}>
           <span>{actionNotice}</span>
@@ -859,6 +875,7 @@ export function DeploymentsPage() {
                 <option value="FAILED">Failed</option>
                 <option value="PARTIAL">Partial</option>
                 <option value="CANCELLED">Cancelled</option>
+                <option value="EXPIRED">Expired</option>
               </select>
             </div>
             <div>
@@ -927,8 +944,8 @@ export function DeploymentsPage() {
                 onChange={(e) => { setSortOrder(e.target.value as 'ASC' | 'DESC'); setCurrentPage(1); }}
                 style={{ width: '100%', padding: '6px 8px', border: '1px solid #ddd', borderRadius: 4 }}
               >
-                <option value="DESC">Newest First</option>
-                <option value="ASC">Oldest First</option>
+                <option value="DESC">{sortBy.endsWith('_at') ? 'Newest First' : 'Descending'}</option>
+                <option value="ASC">{sortBy.endsWith('_at') ? 'Oldest First' : 'Ascending'}</option>
               </select>
             </div>
           </div>

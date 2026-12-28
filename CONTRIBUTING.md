@@ -12,7 +12,7 @@ By taking part you agree to the [code of conduct](CODE_OF_CONDUCT.md). **Report 
 
 ## Development setup
 
-You need Node.js 20.11 or newer (CI uses 22), Docker, Python 3 and OpenSSL.
+You need Node.js 20.19+ or 22.12+ (CI uses 22), Docker, Python 3 and OpenSSL.
 
 ```bash
 npm install

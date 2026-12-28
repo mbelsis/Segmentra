@@ -42,7 +42,7 @@ try {
   const deployments = await load('routes/deployments.js');
   const app = express();
   app.use(express.json());
-  for (const [at, file, router] of [['/api', 'inventory/index', 'inventoryRouter'], ['/api', 'policies/index', 'policiesRouter'], ['/api/project-blueprints', 'project-blueprints', 'projectBlueprintsRouter'], ['/api/admin', 'admin', 'adminRouter']]) app.use(at, (await load(`routes/${file}.js`))[router]);
+  for (const [at, file, router] of [['/api', 'inventory/index', 'inventoryRouter'], ['/api', 'policies/index', 'policiesRouter'], ['/api/project-blueprints', 'project-blueprints', 'projectBlueprintsRouter'], ['/api/admin', 'admin', 'adminRouter'], ['/api/iot-assets', 'iot-assets', 'iotAssetsRouter']]) app.use(at, (await load(`routes/${file}.js`))[router]);
   app.use('/api', deployments.deploymentsRouter);
   app.use((err, _q, res, _n) => res.status(500).json({ error: err.message, code: err.code }));
   server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
@@ -204,6 +204,183 @@ try {
     check('... and does not stop the other hosts', !!rows[h4].started_at, rows[h4]);
     check('... every execution run is closed', (await q('SELECT 1 FROM execution_runs WHERE finished_at IS NULL')).length === 0);
     check('... and the deployment has ended', !['RUNNING', 'QUEUED'].includes((await q('SELECT status FROM deployments WHERE id = $1', [d.id]))[0].status));
+  }
+
+  // ================================================================ low severity findings of the same audit ========
+  const version = async (setId, number, status = 'APPROVED', extra = {}) => (await q(
+    `INSERT INTO policy_versions (policy_set_id, version_number, status, interface_scope_type, interface_scope_names) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+    [setId, number, status, extra.scope ?? 'ALL_INTERFACES', extra.names ?? null]))[0].id;
+  const addRule = (versionId, ports, extra = {}) => q(
+    `INSERT INTO policy_rules (policy_version_id, order_index, direction, action, protocol, ports, source_type, source_value, log_mode, use_policy_interface_scope, interface_scope_type, interface_scope_names)
+     VALUES ($1, $2, $3, 'ALLOW', $4, $5, $6, $7, 'NONE', $8, $9, $10)`,
+    [versionId, extra.order ?? 1, extra.direction ?? 'IN', extra.protocol ?? 'tcp', ports, extra.type ?? 'CIDR', extra.source ?? '10.0.0.0/24', !extra.names, extra.names ? 'INTERFACE_NAME' : null, extra.names ?? null]);
+  const deployment = async (versionId, status, hosts, extra = {}) => {
+    const [d] = await q(`INSERT INTO deployments (policy_version_id, mode, target_query, status, created_at, finished_at, expires_at, expiry_action) VALUES ($1, 'CANARY', '{}', $2, now() - $3::interval, NULL, $4, $5) RETURNING id`, [versionId, status, extra.age ?? '0 days', extra.expiresAt ?? null, extra.expiryAction ?? 'NOTIFY_ONLY']);
+    for (const [id, st, applied] of hosts) await q(`INSERT INTO deployment_hosts (deployment_id, host_id, status, applied_at, finished_at) VALUES ($1, $2, $3, now() - $4::interval, now() - $4::interval)`, [d.id, id, st, applied ?? '0 days']);
+    return d.id;
+  };
+  const low = ok(await op('POST', '/policy-sets', { name: 'low findings', scopeType: 'TAG', scopeTagId: web })).policySet.id;
+
+  console.log('Rollout positions after a pause (L1)');
+  {
+    const ids = [await host('r1', '10.78.0.1'), await host('r2', '10.78.0.2'), await host('r3', '10.78.0.3')];
+    const d = await deployment(await version(low, 1), 'PAUSED', [[ids[0], 'SUCCEEDED'], [ids[1], 'PENDING'], [ids[2], 'FAILED', '1 day']]);
+    const { positionOf, failures } = await deployments.rolloutPositions(d, [ids[1]], []);
+    check('hosts keep their place in hostname order, whenever they finished', ids.map((i) => positionOf.get(i)).join() === '0,1,2', [...positionOf]);
+    check('a host that failed earlier counts at its own place, not as the canary', failures.length === 1 && failures[0].position === 2, failures);
+    await q('DELETE FROM deployments WHERE id = $1', [d]);
+  }
+
+  console.log('Deployments that can never start (L5)');
+  {
+    const v = await version(low, 2), past1 = new Date(Date.now() - 60e3);
+    const waiting = await deployment(v, 'QUEUED', [[h1, 'PENDING']], { expiresAt: past1 });
+    const applied = await deployment(v, 'PAUSED', [[h1, 'SUCCEEDED'], [h2, 'PENDING']], { expiresAt: past1 });
+    const later = await deployment(v, 'QUEUED', [[h1, 'PENDING']], { expiresAt: new Date(Date.now() + 3600e3) });
+    await deployments.failExpiredUnstarted();
+    const st = Object.fromEntries((await q('SELECT id, status FROM deployments WHERE id = ANY($1::uuid[])', [[waiting, applied, later]])).map((r) => [r.id, r.status]));
+    check('a queued deployment past its expiry is closed', st[waiting] === 'FAILED', st);
+    check('... one with rules on a host is left to the expiry job, one still valid stays', st[applied] === 'PAUSED' && st[later] === 'QUEUED', st);
+    await q('DELETE FROM deployments WHERE id = ANY($1::uuid[])', [[waiting, applied, later]]);
+  }
+
+  console.log('A cancelled expiry revert (L3)');
+  {
+    const v = await version(low, 30), expired = await deployment(v, 'EXPIRED', [[h1, 'SUCCEEDED']], { expiryAction: 'REVERT' });
+    await q(`UPDATE deployments SET expired = true, expiry_started_at = now(), expiry_outcome = '{"result":"REVERT_QUEUED"}' WHERE id = $1`, [expired]);
+    await q(`UPDATE deployment_hosts SET expiry_status = 'REVERT_QUEUED' WHERE deployment_id = $1`, [expired]);
+    const revert = await deployment(v, 'CANCELLED', [[h1, 'RUNNING']]);
+    await q('UPDATE deployments SET revert_of_deployment_id = $2 WHERE id = $1', [revert, expired]);
+    const lock = await load('services/instance-lock.js'); // the recovery asks it whether another process runs a deployment
+    await lock.startInstanceLock();
+    await deployments.recoverInterruptedDeployments();
+    await lock.stopInstanceLock();
+    const [r] = await q('SELECT expiry_status, expiry_message FROM deployment_hosts WHERE deployment_id = $1', [expired]);
+    check('a host still being deployed when the process stopped gets its revert outcome', r.expiry_status === 'FAILED', r);
+    await q('DELETE FROM deployments WHERE id = $1', [revert]); await q('DELETE FROM deployments WHERE id = $1', [expired]);
+  }
+
+  console.log('Expiry with a busy host (L6)');
+  {
+    const expiry = await load('services/deployment-expiry.js');
+    const { acquireHostLock } = await load('services/host-lock.js');
+    const v = await version(low, 3), due = new Date(Date.now() - 60e3);
+    const b1 = await host('busy1', '10.78.0.11'), b2 = await host('free1', '10.78.0.12');
+    const blocked = await deployment(v, 'SUCCEEDED', [[b1, 'SUCCEEDED'], [b2, 'SUCCEEDED']], { expiresAt: due, expiryAction: 'REMOVE' });
+    const other = await deployment(v, 'SUCCEEDED', [[h1, 'SUCCEEDED']], { expiresAt: due });
+    const release = await acquireHostLock(b1);
+    const tick = expiry.processExpiredDeployments();
+    const until = async (f) => { for (let i = 0; i < 60; i++) { if (await f()) return true; await sleep(250); } return false; };
+    check('another expired deployment is finished while a host of the first is busy', await until(async () => (await q('SELECT expiry_outcome FROM deployments WHERE id = $1', [other]))[0].expiry_outcome !== null));
+    check('... and so is the free host of the same deployment', await until(async () => (await q('SELECT expiry_status FROM deployment_hosts WHERE deployment_id = $1 AND host_id = $2', [blocked, b2]))[0].expiry_status !== null));
+    check('... the busy host is still waited for', (await q('SELECT expiry_status FROM deployment_hosts WHERE deployment_id = $1 AND host_id = $2', [blocked, b1]))[0].expiry_status === null);
+    check('a second run meanwhile takes nothing twice', (await expiry.processExpiredDeployments()) === 0);
+    await release();
+    await tick;
+    check('... and is processed once it is free', (await q('SELECT expiry_outcome FROM deployments WHERE id = $1', [blocked]))[0].expiry_outcome !== null);
+  }
+
+  console.log('Drift and staleness status (L2, L4)');
+  {
+    const v = await version(low, 4), x = await host('drift1', '10.78.0.21');
+    await deployment(v, 'SUCCEEDED', [[x, 'SUCCEEDED']]);
+    await q(`INSERT INTO host_drift_status (host_id, status) VALUES ($1, 'drifted')`, [x]);
+    const { listDriftStatus } = await load('services/drift-monitor.js');
+    const listed = async () => (await listDriftStatus()).some((r) => r.hostId === x);
+    check('a drifted host is listed', await listed());
+    await q('UPDATE hosts SET enabled = false WHERE id = $1', [x]);
+    check('... no longer once it is disabled', !(await listed()));
+    const { runStalenessCheck } = await load('services/policy-staleness.js');
+    const good = await deployment(v, 'SUCCEEDED', [[h2, 'SUCCEEDED']]);
+    const row = (hostId, deploymentId) => ({ hostId, deploymentId, hostname: 'h', policySetName: 'p', versionNumber: 1, status: 'current', appliedHash: 'a', expectedHash: 'a', message: null });
+    await runStalenessCheck({ compute: async () => [row('00000000-0000-4000-8000-000000000001', good), row(h2, good)] });
+    check('a host deleted during the check does not cost the others their result', (await q('SELECT 1 FROM host_policy_staleness WHERE host_id = $1', [h2])).length === 1);
+  }
+
+  console.log('Policy versions (L11, L12, L13, L17)');
+  {
+    const a = await version(low, 5), b = await version(low, 6, 'APPROVED', { scope: 'INTERFACE_NAME', names: ['eth1'] });
+    await addRule(a, '80'); await addRule(b, '80', { names: ['eth0'] });
+    const diff = ok(await op('GET', `/policy-versions/${b}/diff?fromVersionId=${a}`));
+    check('the version diff shows a changed interface scope', diff.to.interface_scope_names.join() === 'eth1' && diff.rulesFrom[0].interface_scope_names === null && diff.rulesTo[0].interface_scope_names.join() === 'eth0', diff);
+    const { isDeploymentHighRisk } = await load('services/high-risk.js');
+    const wide = async (n, ports) => { const v = await version(low, n); await addRule(v, ports, { source: '0.0.0.0/0' }); return v; };
+    const params = (policyVersionId, basePolicyVersionId) => ({ policyVersionId, basePolicyVersionId, targetCount: 1 });
+    const m = await wide(7, '40000-46000'), base2 = await wide(8, '50000-56000');
+    const alone = await isDeploymentHighRisk(params(m, null)), both = await isDeploymentHighRisk(params(m, base2));
+    check('ports split over a policy and its base count together', !alone.highRisk && both.highRisk && /together open/.test(both.reasons.join()), { alone, both });
+    const draft = ok(await op('POST', `/policy-sets/${low}/versions`, { interfaceScopeType: 'ALL_INTERFACES' })).version.id;
+    await q(`CREATE FUNCTION no_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action IN ('POLICY_VERSION_DELETE', 'POLICY_VERSION_ARCHIVE', 'POLICY_SUBMIT_APPROVAL', 'POLICY_SUBMIT') THEN RAISE EXCEPTION 'audit is down'; END IF; RETURN NEW; END $$`);
+    await q('CREATE TRIGGER no_audit BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION no_audit()');
+    const sub = await op('POST', `/policy-versions/${draft}/submit-approval`, { allowEmpty: true });
+    const del = await op('DELETE', `/policy-versions/${draft}`), arch = await op('POST', `/policy-versions/${a}/archive`, {});
+    await q('DROP TRIGGER no_audit ON audit_events');
+    const st = Object.fromEntries((await q('SELECT id, status FROM policy_versions WHERE id = ANY($1::uuid[])', [[draft, a]])).map((r) => [r.id, r.status]));
+    check('without its audit event nothing is submitted, deleted or archived', [sub, del, arch].every((r) => r.status === 500) && st[draft] === 'DRAFT' && st[a] === 'APPROVED', { st, codes: [sub.status, del.status, arch.status] });
+    check('archive and delete work and are audited', (await op('POST', `/policy-versions/${a}/archive`, {})).status === 200 && (await op('DELETE', `/policy-versions/${draft}`)).status === 200
+      && (await q(`SELECT 1 FROM audit_events WHERE entity_id = ANY($1::text[]::uuid[]) AND action IN ('POLICY_VERSION_ARCHIVE', 'POLICY_VERSION_DELETE')`, [[a, draft]])).length === 2);
+    // h2 ran version 9 last, although the deployment of version 10 was created later.
+    const v9 = await version(low, 9), v10 = await version(low, 10), z = await host('active1', '10.78.0.31');
+    await deployment(v9, 'SUCCEEDED', [[z, 'SUCCEEDED', '1 hour']], { age: '3 days' });
+    await deployment(v10, 'SUCCEEDED', [[z, 'SUCCEEDED', '1 day']], { age: '2 days' });
+    const vs = ok(await op('GET', `/policy-sets/${low}/versions`)).versions;
+    const n = (id) => vs.find((x) => x.id === id).active_host_count;
+    check('the active host count follows what reached the host last', n(v9) === 1 && n(v10) === 0, [n(v9), n(v10)]);
+  }
+
+  console.log('Excessive rules (L19)');
+  {
+    const v = await version(low, 11, 'DEPLOYED');
+    await addRule(v, null, { direction: 'OUT', protocol: 'any', source: '0.0.0.0/0' });
+    const old = await host('old1', '10.78.0.41'), gone = await host('old2', '10.78.0.42');
+    await deployment(v, 'SUCCEEDED', [[old, 'SUCCEEDED', '1 day']], { age: '200 days' });
+    const d = await deployment(v, 'SUCCEEDED', [[gone, 'SUCCEEDED', '200 days']], { age: '200 days' });
+    await q(`UPDATE deployment_hosts SET expiry_status = 'REMOVED' WHERE deployment_id = $1`, [d]);
+    const text = JSON.stringify((await (await load('services/excessive-rules-audit.js')).runExcessiveRulesAudit()).findings.filter((f) => /low findings|old1|old2/.test(JSON.stringify(f))).filter((f) => /any|days/i.test(JSON.stringify(f))));
+    check('no old-policy finding for rules applied yesterday or removed again', !/old1|old2/.test(text), text);
+  }
+
+  console.log('Project template baselines, discovery, Kubernetes (L14, L15, L21)');
+  {
+    const bp = ok(await op('GET', '/project-blueprints'));
+    const id = (bp.blueprints ?? bp.projectBlueprints ?? bp)[0].id;
+    const body = JSON.stringify(ok(await op('GET', `/project-blueprints/${id}`)));
+    check('an add-on policy is not offered as a baseline', body.includes('low findings') && !body.includes('"monitoring"'));
+    const [vl] = await q(`INSERT INTO vlans (name, vlan_tag, subnet) VALUES ('scan', 77, '192.168.77.0/30') RETURNING id`);
+    const { resolveTargets } = await load('services/discovery.js');
+    const t = [{ name: 't', cidrs: [], addresses: [], ipRanges: [], networks: [], vlanIds: [vl.id], sshCredentialId: null, sshPort: 22 }];
+    const count = async (subnets) => (await resolveTargets(t, { strictVlans: false, subnets })).uniqueAddressCount;
+    const before = await count({ [vl.id]: '192.168.77.0/30' });
+    await q(`UPDATE vlans SET subnet = '192.168.78.0/28' WHERE id = $1`, [vl.id]);
+    check('a run scans the approved subnet, not one edited after the check', before > 0 && (await count({ [vl.id]: '192.168.77.0/30' })) === before && (await count(undefined)) !== before, before);
+  }
+
+  console.log('IoT device update (L22)');
+  {
+    const [vl] = await q(`INSERT INTO vlans (name, vlan_tag) VALUES ('cams', 88) RETURNING id`);
+    const g1 = await host('igw1', '10.78.0.51'), g2 = await host('igw2', '10.78.0.52');
+    const gwTag = (await q(`SELECT id FROM tags WHERE name = 'iot-gateway'`))[0]?.id;
+    if (gwTag) await q('INSERT INTO host_tags (host_id, tag_id) VALUES ($1, $3), ($2, $3)', [g1, g2, gwTag]);
+    const a = ok(await op('POST', '/iot-assets', { name: 'cam-9', assetType: 'camera', ipAddress: '192.168.88.9', vlanId: vl.id, gatewayIds: [g1] })).asset;
+    ok(await op('PUT', `/iot-assets/${a.id}`, { description: 'x' }));
+    const now = async () => { const [r] = await q(`SELECT vlan_id, (SELECT array_agg(host_id::text) FROM iot_asset_gateways WHERE asset_id = a.id) AS gws FROM iot_assets a WHERE id = $1`, [a.id]); return r; };
+    let r = await now();
+    check('an update keeps the VLAN and gateways it does not mention', r.vlan_id === vl.id && r.gws.join() === g1, r);
+    ok(await op('PUT', `/iot-assets/${a.id}`, { vlanId: null, gatewayIds: [g2] }));
+    r = await now();
+    check('vlanId null clears the VLAN, gatewayIds replaces the gateways', r.vlan_id === null && r.gws.join() === g2, r);
+  }
+
+  console.log('Removing the demo data (L23)');
+  {
+    const sql = await import('node:fs').then((fs) => ['demo-data.sql', 'demo-remove.sql'].map((f) => fs.readFileSync(join(root, 'packages/db/demo', f), 'utf8')));
+    await pool.query(sql[0]);
+    const names = (await q(`SELECT id, name FROM tags WHERE is_system = false ORDER BY name`)).filter((t) => t.id.startsWith('cccccccc-0000-4000-8000-') && t.name !== 'web');
+    const keep = names[0];
+    await addRule(await version(low, 12, 'DRAFT'), '80', { type: 'TAG', source: keep.id });
+    await pool.query(sql[1]);
+    const left = (await q('SELECT id FROM tags WHERE id = ANY($1::uuid[])', [names.map((t) => t.id)])).map((t) => t.id);
+    check('a demo tag that a rule of yours uses stays, the others go', names.length > 1 && left.join() === keep.id, { names: names.length, left });
   }
 
   console.log('Deactivated accounts (B3)');

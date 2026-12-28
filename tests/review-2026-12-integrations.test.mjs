@@ -457,7 +457,7 @@ test('08-M2b: a same-project DENY is applied to the whole tag instead of being s
   let rules = [];
   const calls = stubPool(t, (sql) => {
     if (sql.includes('SELECT id, cni FROM k8s_clusters')) return { rows: [{ id: CLUSTER_ID, cni: 'calico' }] };
-    if (/SELECT status FROM policy_versions/.test(sql)) return { rows: [{ status: 'APPROVED' }] };
+    if (/SELECT status\b.* FROM policy_versions/.test(sql)) return { rows: [{ status: 'APPROVED' }] };
     if (sql.includes('FROM policy_rules WHERE policy_version_id')) return { rows: rules };
     if (sql.includes('INSERT INTO k8s_network_policies')) return { rows: [{ id: NP_ID }] };
     // TAG resolution: the tag's hosts

@@ -170,6 +170,17 @@ function normalizeExistingCidr(value: string): string {
   return family === 6 ? `${v}/128` : `${v}/32`;
 }
 
+/**
+ * A rule that blocks everything from its CIDR source on the way in, like the ones auto-block writes. A DENY for some
+ * ports, one protocol or some interfaces leaves the rest of the address's traffic open, so it does not count.
+ */
+export function blocksSourceCompletely(r: any): boolean {
+  const direction = r.direction ?? 'IN';
+  return r.action === 'DENY' && r.source_type === 'CIDR' && (direction === 'IN' || direction === 'BOTH')
+    && String(r.protocol ?? '').toLowerCase() === 'any' && !String(r.ports ?? '').trim()
+    && (r.use_policy_interface_scope !== false || (r.interface_scope_type ?? 'ALL_INTERFACES') === 'ALL_INTERFACES');
+}
+
 const AUTO_BLOCK_SUMMARY_PREFIX = 'Auto-generated from AbuseIPDB threat intel';
 
 /**
@@ -194,8 +205,8 @@ async function createAutoBlockRules(
     const { base, nextVersionNumber } = locked;
 
     const existingRules = base ? await loadVersionRules(client, base.id) : [];
-    const isInboundCidrDeny = (r: any) => r.action === 'DENY' && r.source_type === 'CIDR' && (r.direction ?? 'IN') !== 'OUT';
-    const alreadyBlocked = new Set(existingRules.filter(isInboundCidrDeny).map((r) => normalizeExistingCidr(r.source_value)));
+    const blockedBy = (r: any): string[] => String(r.source_value ?? '').split(',').filter((v) => v.trim()).map(normalizeExistingCidr);
+    const alreadyBlocked = new Set(existingRules.filter(blocksSourceCompletely).flatMap(blockedBy));
 
     // Versions newer than the base that are not approved yet (e.g. the draft from the last sync)
     const { rows: openVersions } = await client.query(
@@ -216,7 +227,7 @@ async function createAutoBlockRules(
     }
     for (const v of openVersions) {
       for (const r of await loadVersionRules(client, v.id)) {
-        if (isInboundCidrDeny(r)) alreadyBlocked.add(normalizeExistingCidr(r.source_value));
+        if (blocksSourceCompletely(r)) for (const cidr of blockedBy(r)) alreadyBlocked.add(cidr);
       }
     }
 

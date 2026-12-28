@@ -1,4 +1,4 @@
-import { acquireHostLock, HOST_LOCK_TIMEOUT_MS } from './host-lock.js';
+import { acquireHostLock, HOST_LOCK_TIMEOUT_MS, tryAcquireHostLock } from './host-lock.js';
 import { removeSegmentraPolicy, type SshHostInfo } from '@segmentra/executor';
 import { firewallBackend } from '@segmentra/compiler';
 
@@ -77,8 +77,12 @@ const MAX_PER_TICK = 20;
  */
 const EXPIRY_LEASE_MS = HOST_LOCK_TIMEOUT_MS + REMOVE_SSH_TIMEOUT_MS + 10 * 60 * 1000;
 
-let tickRunning = false;
-/** Expiries this process is working on (never taken over by its own tick). */
+/** Expiries processed side by side (each holds at most one connection of the host-lock pool). */
+const MAX_CONCURRENT_EXPIRIES = 5;
+
+/** True while a tick or the startup recovery reads which deployments to process. */
+let selecting = false;
+/** Expiries this process is working on or has queued (never taken over by its own tick). */
 const inProgress = new Set<string>();
 
 type ExpiryOutcome = {
@@ -290,7 +294,11 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
     for (const r of prevRes.rows as PreviousRow[]) keepFor.set(String(r.host_id), r);
   }
 
-  for (const h of hosts) {
+  // A host that is busy (deployment, learning or test session) goes to the end of the queue and is waited for there, so
+  // it does not hold up the hosts that are free.
+  const queue = [...hosts];
+  const deferred = new Set<string>();
+  for (let h = queue.shift(); h; h = queue.shift()) {
     // Resumed after an interruption: hosts already done are counted, not processed again (FAILED ones are retried).
     if (h.expiry_status === 'REMOVED') {
       counts.removed++;
@@ -341,7 +349,17 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
     // marked EXPIRED, so aborting here would leave the remaining hosts unprocessed with no per-host record.
     let releaseHostLock: () => Promise<void>;
     try {
-      releaseHostLock = await acquireHostLock(h.host_id);
+      if (!deferred.has(h.host_id) && queue.length > 0) {
+        const free = await tryAcquireHostLock(h.host_id, { mainPool: true }).catch(() => null);
+        if (!free) {
+          deferred.add(h.host_id);
+          queue.push(h);
+          continue;
+        }
+        releaseHostLock = free;
+      } else {
+        releaseHostLock = await acquireHostLock(h.host_id);
+      }
       await heartbeat(dep.id);
     } catch (e: any) {
       const message = truncate(`Removal not attempted: ${e?.message ?? String(e)}`);
@@ -900,12 +918,23 @@ export async function pendingRevertsToVersion(versionId: string): Promise<Array<
   return [...new Map(out.map((d) => [d.id, d])).values()];
 }
 
+type ExpiryRunOptions = { resume?: boolean; force?: boolean };
+
 /**
  * Claim + process one expired deployment. Returns false if someone else claimed it first.
  * `resume`: take over a claim whose action never finished (startup recovery with `force`, or an expired lease).
  */
-export async function processExpiredDeployment(deploymentId: string, opts: { resume?: boolean; force?: boolean } = {}): Promise<boolean> {
+export async function processExpiredDeployment(deploymentId: string, opts: ExpiryRunOptions = {}): Promise<boolean> {
   if (inProgress.has(deploymentId)) return false;
+  inProgress.add(deploymentId); // before the claim: two callers in this process never both take over one claim
+  try {
+    return await claimAndRun(deploymentId, opts);
+  } finally {
+    inProgress.delete(deploymentId);
+  }
+}
+
+async function claimAndRun(deploymentId: string, opts: ExpiryRunOptions): Promise<boolean> {
   const claim = opts.resume
     ? await pool.query(
         `UPDATE deployments SET expiry_heartbeat_at=now(), expiry_started_at=COALESCE(expiry_started_at, now())
@@ -922,12 +951,46 @@ export async function processExpiredDeployment(deploymentId: string, opts: { res
         [deploymentId]
       );
   if (!claim.rows[0]) return false;
-  inProgress.add(deploymentId);
-  try {
-    return await runExpiry(deploymentId, opts.resume === true);
-  } finally {
-    inProgress.delete(deploymentId);
+  return runExpiry(deploymentId, opts.resume === true);
+}
+
+/** Jobs waiting for one of the MAX_CONCURRENT_EXPIRIES slots, shared by all ticks and the startup recovery. */
+const waiting: Array<() => Promise<void>> = [];
+let activeSlots = 0;
+
+function fillSlots(): void {
+  while (activeSlots < MAX_CONCURRENT_EXPIRIES && waiting.length > 0) {
+    const job = waiting.shift()!;
+    activeSlots++;
+    void job().finally(() => {
+      activeSlots--;
+      fillSlots();
+    });
   }
+}
+
+/**
+ * Process one expiry as soon as a slot is free. Several run side by side, because a REMOVE may wait for a busy host's
+ * lock (up to SEGMENTRA_HOST_LOCK_TIMEOUT_MS) and must not hold up the others. The id is reserved at once, so a later
+ * tick does not pick it again. Resolves to false (after logging) on an error.
+ */
+function enqueueExpiry(deploymentId: string, opts: ExpiryRunOptions = {}): Promise<boolean> {
+  inProgress.add(deploymentId);
+  return new Promise((resolve) => {
+    waiting.push(async () => {
+      let done = false;
+      try {
+        done = await claimAndRun(deploymentId, opts);
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.error(`[Policy Expiry] Error ${opts.resume ? 'resuming' : 'processing'} deployment ${deploymentId}:`, e);
+      } finally {
+        inProgress.delete(deploymentId);
+        resolve(done);
+      }
+    });
+    fillSlots();
+  });
 }
 
 async function runExpiry(deploymentId: string, resumed: boolean): Promise<boolean> {
@@ -1000,34 +1063,23 @@ async function runExpiry(deploymentId: string, resumed: boolean): Promise<boolea
  * resumed (REMOVE skips hosts already done, REVERT reuses an existing revert deployment).
  */
 export async function recoverInterruptedExpiries(): Promise<number> {
-  // Shares the tick's re-entrancy guard: started in the background after the HTTP server listens (index.ts), so the
-  // 1-minute tick must not run alongside it. The flag is taken synchronously (before any await), so a tick that fires
-  // later sees it; a tick already running is waited for.
-  while (tickRunning) await new Promise((r) => setTimeout(r, 1000));
-  tickRunning = true;
+  // Shares the tick's selection guard: started in the background after the HTTP server listens (index.ts), so a tick
+  // that fires meanwhile sees the flag (taken before any await); a tick that is selecting is waited for. Once the ids
+  // are reserved (inProgress) ticks may run alongside: a slow host in here does not hold up other expiries.
+  while (selecting) await new Promise((r) => setTimeout(r, 1000));
+  selecting = true;
+  let runs: Array<Promise<boolean>>;
   try {
-    return await recoverInterruptedExpiriesInner();
+    const { rows } = await pool.query(
+      `SELECT id FROM deployments
+        WHERE expired = true AND expiry_outcome IS NULL AND expiry_started_at IS NOT NULL
+        ORDER BY expiry_started_at ASC`
+    );
+    runs = rows.map((r) => String(r.id)).filter((id) => !inProgress.has(id)).map((id) => enqueueExpiry(id, { resume: true, force: true }));
   } finally {
-    tickRunning = false;
+    selecting = false;
   }
-}
-
-async function recoverInterruptedExpiriesInner(): Promise<number> {
-  const { rows } = await pool.query(
-    `SELECT id FROM deployments
-      WHERE expired = true AND expiry_outcome IS NULL AND expiry_started_at IS NOT NULL
-      ORDER BY expiry_started_at ASC`
-  );
-  let n = 0;
-  for (const r of rows) {
-    try {
-      if (await processExpiredDeployment(String(r.id), { resume: true, force: true })) n++;
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error(`[Policy Expiry] Could not resume the expiry of ${r.id}:`, e);
-    }
-  }
-  return n;
+  return (await Promise.all(runs)).filter(Boolean).length;
 }
 
 /** Send "expiring soon" warnings (24 hours before expiry), at most once per 24h per deployment. */
@@ -1077,12 +1129,14 @@ async function sendExpiringSoonWarnings() {
   }
 }
 
-/** One tick of the expiry job. Errors in one deployment never stop the others. */
+/** One tick of the expiry job. Errors in one deployment never stop the others. Resolves when what it started is done. */
 export async function processExpiredDeployments(): Promise<number> {
-  if (tickRunning) return 0; // a slow REMOVE run is still going; the claim makes overlap safe anyway
-  tickRunning = true;
-  let processed = 0;
+  if (selecting) return 0; // the startup recovery or another tick is choosing its deployments
+  selecting = true;
+  let runs: Array<Promise<boolean>> = [];
   try {
+    // Expiries of an earlier tick that are still waiting for a host count towards the limit.
+    const room = Math.max(0, MAX_PER_TICK - inProgress.size);
     // Claims whose process died without finishing (lease expired) are resumed first.
     const stale = await pool.query(
       `SELECT id FROM deployments
@@ -1090,40 +1144,31 @@ export async function processExpiredDeployments(): Promise<number> {
           AND (expiry_heartbeat_at IS NULL OR expiry_heartbeat_at < now() - ($1::bigint * interval '1 millisecond'))
           AND NOT (id = ANY($2::uuid[]))
         ORDER BY expiry_started_at ASC
-        LIMIT ${MAX_PER_TICK}`,
-      [EXPIRY_LEASE_MS, [...inProgress]]
+        LIMIT $3`,
+      [EXPIRY_LEASE_MS, [...inProgress], room]
     );
-    for (const row of stale.rows) {
-      try {
-        if (await processExpiredDeployment(row.id, { resume: true })) processed++;
-      } catch (e) {
-        // eslint-disable-next-line no-console
-        console.error(`[Policy Expiry] Error resuming deployment ${row.id}:`, e);
-      }
-    }
-    const { rows } = await pool.query(
+    const due = await pool.query(
       `SELECT id FROM deployments
        WHERE expires_at IS NOT NULL AND expires_at <= now() AND expired = false
          AND ${EXPIRABLE_SQL('deployments')}
+         AND NOT (id = ANY($1::uuid[]))
        ORDER BY expires_at ASC
-       LIMIT ${MAX_PER_TICK}`
+       LIMIT $2`,
+      [[...inProgress], room]
     );
-    for (const row of rows) {
-      try {
-        if (await processExpiredDeployment(row.id)) processed++;
-      } catch (e) {
-        // eslint-disable-next-line no-console
-        console.error(`[Policy Expiry] Error processing deployment ${row.id}:`, e);
-      }
-    }
-    try {
-      await sendExpiringSoonWarnings();
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error('[Policy Expiry] Error sending expiring-soon warnings:', e);
-    }
+    runs = [
+      ...stale.rows.map((r) => enqueueExpiry(String(r.id), { resume: true })),
+      ...due.rows.map((r) => enqueueExpiry(String(r.id))),
+    ];
   } finally {
-    tickRunning = false;
+    selecting = false;
   }
-  return processed;
+  // Not after the runs: one that waits for a busy host would hold the warnings back.
+  try {
+    await sendExpiringSoonWarnings();
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('[Policy Expiry] Error sending expiring-soon warnings:', e);
+  }
+  return (await Promise.all(runs)).filter(Boolean).length;
 }

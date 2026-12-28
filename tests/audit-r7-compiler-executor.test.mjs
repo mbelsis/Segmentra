@@ -258,11 +258,11 @@ test('3: apply re-inserts a jump that is present but not first, atomically, and 
 });
 
 test('3: restore and the DOCKER-USER jump use the same position check; Ansible copy is byte-identical', () => {
-  assert.ok(!/\$ipt -C (INPUT|OUTPUT|FORWARD) -j \$(IN|OUT|FWD) 2>\/dev\/null; then echo "-I/.test(SEGMENTRA_IPTABLES_SH), 'no "insert only if missing" left');
+  assert.ok(!/\$(ipt|xt) -C (INPUT|OUTPUT|FORWARD) -j \$(IN|OUT|FWD) 2>\/dev\/null; then echo "-I/.test(SEGMENTRA_IPTABLES_SH), 'no "insert only if missing" left');
   for (const [c, t] of [['INPUT', 'IN'], ['OUTPUT', 'OUT'], ['FORWARD', 'FWD']]) {
     assert.equal((SEGMENTRA_IPTABLES_SH.match(new RegExp(`! jump_first ${c} \\$${t}; then echo "-I ${c} 1 -j \\$${t}"; fi`, 'g')) ?? []).length, 2, `${c}: apply + restore`);
   }
-  assert.match(SEGMENTRA_IPTABLES_SH, /if ! jump_first \$DU \$FWD; then \$ipt -I \$DU 1 -j \$FWD \|\| return 1; fi/);
+  assert.match(SEGMENTRA_IPTABLES_SH, /if ! jump_first \$DU \$FWD; then \$xt -I \$DU 1 -j \$FWD \|\| return 1; fi/);
   assert.equal(read('infra/ansible-runner/playbooks/files/segmentra-iptables.sh'), SEGMENTRA_IPTABLES_SH);
 });
 

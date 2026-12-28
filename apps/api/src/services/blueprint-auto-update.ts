@@ -167,7 +167,7 @@ export async function runBlueprintAutoUpdate(blueprintId: string): Promise<AutoU
     if (plan.total === 0) {
       result = `Nothing to deploy.${left}`;
     } else if (plan.overLimit) {
-      result = `Nothing deployed: ${plan.total} servers need a deployment, more than the limit of ${row.auto_update_max_hosts} for one automatic run. Check why so many changed, then use "Deploy to these servers".${left}`;
+      result = `Nothing deployed: ${plan.total} servers need a deployment, more than the limit of ${row.auto_update_max_hosts} for one automatic run. Check why so many changed, then use the "Deploy to these ... servers" button of the project template.${left}`;
     } else {
       const { createDeploymentRecord } = await import('../routes/deployments.js');
       const parts: string[] = [];

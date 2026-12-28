@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { Modal } from './Modal';
+import { copyText } from '../lib/clipboard';
 import { api, isApiError } from '../lib/api';
 
 type Props = { onClose: () => void };
@@ -28,6 +29,7 @@ export function ApiTokensDialog({ onClose }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
 
   const load = useCallback(
     () => api.apiTokens().then((r) => setTokens(r.tokens)).catch((e) => setError(e instanceof Error ? e.message : String(e))),
@@ -81,10 +83,11 @@ export function ApiTokensDialog({ onClose }: Props) {
           <div style={{ marginTop: 6 }}>
             <button
               className="btn-small btn-secondary"
-              onClick={() => { void navigator.clipboard?.writeText(created).then(() => setCopied(true)); }}
+              onClick={() => { void copyText(created).then((ok) => { setCopied(ok); setCopyFailed(!ok); }); }}
             >
               {copied ? 'Copied' : 'Copy'}
             </button>
+            {copyFailed && <span role="alert" style={{ marginLeft: 8, color: '#a63d2f' }}>The browser did not allow copying. Select the token above and copy it yourself.</span>}
           </div>
         </div>
       )}

@@ -81,7 +81,7 @@ export function PolicyVersionPage() {
       if (r.skippedMissing.length) parts.push(`${r.skippedMissing.length} left out: ${r.skippedMissing.join('; ')}.`);
       setTemplateNotice(parts.join(' '));
       setTemplatePicker(null);
-      await loadData();
+      await loadData({ keepScope: true });
     } catch (e) { setError(errorMessage(e)); }
     setAddingTemplates(false);
   }
@@ -135,7 +135,8 @@ export function PolicyVersionPage() {
     return () => { cancelled = true; };
   }, [authLoading, isAdmin]);
 
-  async function loadData() {
+  /** `keepScope`: reload after a rule was changed; the interface scope fields may hold edits that are not saved yet. */
+  async function loadData({ keepScope = false } = {}) {
     if (!versionId) return;
     try {
       const [vRes, rRes] = await Promise.all([
@@ -145,6 +146,7 @@ export function PolicyVersionPage() {
       const v = vRes.version;
       setVersion(v);
       setRules(rRes.rules.sort((a: any, b: any) => a.order_index - b.order_index));
+      if (keepScope) return;
       setPolicyInterfaceScopeType(v.interface_scope_type);
       setPolicyInterfaceScopeRoles(v.interface_scope_roles || []);
       setPolicyInterfaceScopeNames(v.interface_scope_names || []);
@@ -225,7 +227,7 @@ export function PolicyVersionPage() {
         await api.addRule(versionId, payload);
       }
       resetForm();
-      loadData();
+      loadData({ keepScope: true });
     } catch (e: any) {
       if (isApiError(e) && e.code === 'duplicate_order_index') {
         const used = new Set(rules.filter((r: any) => r.id !== editingRule).map((r: any) => Number(r.order_index)));
@@ -246,7 +248,7 @@ export function PolicyVersionPage() {
     setPendingDelete(null);
     try {
       await api.deleteRule(ruleId);
-      loadData();
+      loadData({ keepScope: true });
     } catch (e: any) {
       setError(errorMessage(e));
     }
@@ -305,6 +307,11 @@ export function PolicyVersionPage() {
     return <div>Loading...</div>;
   }
 
+  // Compared as what "Update Interface Scope" would store: only the list that belongs to the scope type counts.
+  const scopeKey = (type: string, scopeRoles: string[] | null, names: string[] | null) =>
+    JSON.stringify([type, type === 'INTERFACE_ROLE' ? scopeRoles ?? [] : type === 'INTERFACE_NAME' ? names ?? [] : []]);
+  const scopeUnsaved = scopeKey(policyInterfaceScopeType, policyInterfaceScopeRoles, policyInterfaceScopeNames)
+    !== scopeKey(version.interface_scope_type, version.interface_scope_roles, version.interface_scope_names);
   const isEditableStatus = version.status === 'DRAFT' || version.status === 'REJECTED';
   const canEdit = isEditableStatus && canEditRules;
   const colCount = canEdit ? 10 : 9;
@@ -340,7 +347,9 @@ export function PolicyVersionPage() {
           <strong>Rejected{version.rejected_at ? ` on ${new Date(version.rejected_at).toLocaleString()}` : ''}.</strong>{' '}
           {version.rejection_reason ? <>Reason: {version.rejection_reason}</> : null}
           <div style={{ color: '#5c4633', fontSize: 13, marginTop: 4 }}>
-            Change the rules below, then go back to the policy set and use "Resubmit for Approval".
+            {canEditRules
+              ? 'Change the rules below, then go back to the policy set and use "Resubmit for Approval".'
+              : 'Someone with the operator or admin role can change the rules and submit the version again.'}
           </div>
         </div>
       )}
@@ -364,7 +373,9 @@ export function PolicyVersionPage() {
           <span style={{ fontSize: '1.2em' }}>🔒</span>
           <div style={{ flex: 1 }}>
             <strong>This version is {version.status === 'DEPLOYED' ? 'deployed' : 'approved'}, so it is frozen:</strong> what was approved is exactly what runs.
-            To change the rules, click "Edit rules": you get a new draft with these rules, and this version stays in place until the new one is approved and deployed.
+            {canEditRules
+              ? ' To change the rules, click "Edit rules": you get a new draft with these rules, and this version stays in place until the new one is approved and deployed.'
+              : ' Changing the rules makes a new version and needs the operator or admin role.'}
           </div>
           {canEditRules && (
             <button
@@ -426,6 +437,7 @@ export function PolicyVersionPage() {
         {canEdit && (
           <button onClick={updatePolicyInterfaceScope} className="btn-secondary">Update Interface Scope</button>
         )}
+        {canEdit && scopeUnsaved && <span style={{ marginLeft: 8, color: '#a33', fontSize: '13px' }}>Unsaved changes</span>}
       </div>
 
       {/* Rules list */}

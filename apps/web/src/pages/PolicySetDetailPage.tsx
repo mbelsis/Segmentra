@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 
 import { api, errorMessage, isApiError } from '../lib/api';
+import { copyText } from '../lib/clipboard';
 import { Modal } from '../components/Modal';
 import { useAuth, hasRole } from '../lib/auth-context';
 import { createEmptyVersion, editableVersionId, editTargetHint, pickEditTarget, policyStatusLine } from '../lib/edit-policy';
@@ -351,8 +352,10 @@ export function PolicySetDetailPage() {
                   <td>
                     <code
                       onClick={() => {
-                        navigator.clipboard.writeText(v.id);
-                        alert('Version ID copied to clipboard!');
+                        void copyText(v.id).then((ok) => {
+                          if (ok) alert('Version ID copied to clipboard!');
+                          else prompt('The browser did not allow copying. Copy the version ID yourself:', v.id);
+                        });
                       }}
                       style={{ 
                         cursor: 'pointer', 

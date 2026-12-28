@@ -46,7 +46,7 @@ Other integration tests need a running Segmentra API: `npm run test:integration:
 
 Suites that read or change the database directly (review fixes, sessions, round 3, IoT, compliance, policy as code) take its address from `SEGMENTRA_TEST_DATABASE_URL`, else `DATABASE_URL`, else the development database, and accept only a database on this machine. Those that use an API that is already running first check that the address leads to that API's own database. They never pick a container by its name.
 
-The audit of 28 December 2026: `npm run test:audit-2026-12-28` (no API or database) and `npm run test:integration:audit-2026-12-28` (Docker; starts and removes its own PostgreSQL, and runs the routes and services that depend on real SQL: approvals and scope, tag rules, project templates, layering, IoT coverage, compliance report, SIEM forwarding). CI (`.github/workflows/ci.yml`) runs the build, the lint, all unit tests and this suite for every pull request.
+The audit of 28 December 2026: `npm run test:audit-2026-12-28` (no API or database) and `npm run test:integration:audit-2026-12-28` (Docker; starts and removes its own PostgreSQL, and runs the routes and services that depend on real SQL: approvals and scope, tag rules, project templates, layering, IoT coverage, compliance report, SIEM forwarding, policy expiry with a busy host, demo data removal). CI (`.github/workflows/ci.yml`) runs the build, the lint, all unit tests and this suite for every pull request.
 
 ## Native Firewall Manager Checks
 

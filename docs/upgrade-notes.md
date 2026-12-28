@@ -18,6 +18,21 @@ Migration 071 (new columns only). Rebuild the API and web images together (`dock
 - **Compliance reports:** a NetworkPolicy that is missing in the cluster counts as drift, and long lists no longer hide unmanaged hosts. New reports can therefore show more findings than earlier ones.
 - **SIEM forwarding** continues when an API instance loses the primary role and gets it back.
 
+Smaller fixes of the same audit (no migration). Rebuild the Ansible runner together with the API: its playbooks changed.
+
+- **Node.js:** development installs need 20.19+ or 22.12+ (Vite 7); the installers and start scripts now check it. The container images are not affected.
+- **Temporary deployments:** a deployment that waits for an approval or a start (no schedule) fails with `deployment_expired` when its expiry time passes, instead of staying open for ever. Several expired deployments are processed side by side, and a busy host no longer holds up the others.
+- **Canary and progressive rollouts** keep the order of the hosts across pause and resume.
+- **High risk:** port lists split over a policy, its base policy and its add-on policies are counted together, so some deployments may need an approval that needed none before.
+- **IoT assets:** `PUT /api/iot-assets/:id` now honours `vlanId: null` (clears the VLAN) and `gatewayIds` (replaces the gateways). Both were ignored before; check API clients that send them.
+- **Drift and out-of-date lists and metrics** no longer count disabled hosts or hosts whose policy was removed.
+- **Firewall learning:** the duration counts from the moment logging starts on each host.
+- **AbuseIPDB auto-block:** an address that is only blocked for some ports, one protocol or some interfaces now gets its full DENY rule.
+- **LDAP with StartTLS** works with a directory addressed by IP; its certificate must contain that address.
+- **iptables hosts:** Segmentra waits up to 10 seconds for the xtables lock, and an Ansible apply that hangs is stopped on the host before the automatic revert fires.
+- **`scripts/restore-previous-policy.sh --timestamp`** accepts the start of a backup's time and refuses it when several backups match.
+- **API errors:** a malformed URL or a NUL character in a value gives 400 instead of 500.
+
 ## New setting: users may approve their own changes (December 2026)
 
 No migration. Off by default, so nothing changes on upgrade.
@@ -173,7 +188,7 @@ New environment variables: `SEGMENTRA_LOGIN_USER_MAX_FAILURES`, `SEGMENTRA_SIEM_
 
 - API validation messages for malformed requests use Zod 4's wording (e.g. `Invalid input: expected number, received string`); error codes and the messages Segmentra writes itself are unchanged.
 - Ids are still accepted in any PostgreSQL uuid form; update requests still leave omitted fields unchanged (Zod 4 changed both by default; `apps/api/src/lib/zod-update.ts` and `tests/deps-zod4.test.mjs` keep the old behaviour).
-- Development installs need Node.js 20.11 or later (`node-pg-migrate` 9); the container image uses Node.js 22.
+- Development installs need Node.js 20.19+ or 22.12+ (Vite 7); the container image uses Node.js 22.
 
 ---
 

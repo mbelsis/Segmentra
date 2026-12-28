@@ -95,16 +95,18 @@ function Wait-ForDockerEngine {
     return $false
 }
 
-function Get-NodeMajor {
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return 0 }
+# The versions Vite 7 runs on (package.json "engines"): 20.19 or newer in the 20 series, or 22.12 and newer.
+function Test-NodeVersion {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return $false }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try { $version = "$(& node -v 2>$null)" } catch { $version = "" } finally { $ErrorActionPreference = $prevEap }
-    if ($version -match '^v?(\d+)\.') { return [int]$Matches[1] }
-    return 0
+    if ($version -notmatch '^v?(\d+)\.(\d+)\.') { return $false }
+    $major = [int]$Matches[1]; $minor = [int]$Matches[2]
+    return ($major -eq 20 -and $minor -ge 19) -or ($major -eq 22 -and $minor -ge 12) -or ($major -gt 22)
 }
 function Test-NodeOk {
-    return ((Get-NodeMajor) -ge 20) -and [bool](Get-Command npm -ErrorAction SilentlyContinue)
+    return (Test-NodeVersion) -and [bool](Get-Command npm -ErrorAction SilentlyContinue)
 }
 
 function Install-NodeWithWinget {
@@ -187,9 +189,9 @@ function Invoke-PrerequisiteCheck {
         } else {
             $failed = $true
             if (Get-Command node -ErrorAction SilentlyContinue) {
-                Write-Host "  [old]     Node.js 20+ and npm are required. Found: $(node -v)"
+                Write-Host "  [old]     Node.js 20.19+ or 22.12+ and npm are required. Found: $(node -v)"
             } else {
-                Write-Host "  [missing] Node.js 20+"
+                Write-Host "  [missing] Node.js 20.19+ or 22.12+"
             }
         }
         foreach ($tool in "ssh", "sshpass") {
@@ -221,7 +223,7 @@ function Invoke-PrerequisiteCheck {
     if (-not $nodeOk) {
         Install-NodeWithWinget
         if (-not (Test-NodeOk)) {
-            Write-Host "ERROR: Node.js 20+ and npm are required. Install them from https://nodejs.org and run the installer again." -ForegroundColor Red
+            Write-Host "ERROR: Node.js 20.19+ or 22.12+ and npm are required. Install them from https://nodejs.org and run the installer again." -ForegroundColor Red
             exit 1
         }
         Write-Host "  Node.js $(node -v) OK"

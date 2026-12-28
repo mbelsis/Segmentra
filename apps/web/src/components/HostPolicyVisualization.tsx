@@ -240,19 +240,6 @@ export function HostPolicyVisualization({ hostId, hostname, onClose }: HostPolic
     );
   }
 
-  if (positionedSources.length === 0) {
-    return (
-      <div className="modal-overlay" onClick={onClose}>
-        <div className="modal-content visualization-modal" onClick={(e) => e.stopPropagation()}>
-          <div style={{ padding: 40, textAlign: 'center', color: '#666' }}>
-            No rules match the selected direction and filters
-          </div>
-          <button onClick={onClose} className="btn-primary" style={{ marginTop: 20 }}>Close</button>
-        </div>
-      </div>
-    );
-  }
-
   const centerX = 400;
   const centerY = 300;
 
@@ -286,7 +273,12 @@ export function HostPolicyVisualization({ hostId, hostname, onClose }: HostPolic
         </div>
 
         <div className="visualization-container">
-          <svg width="800" height="600" viewBox="0 0 800 600" style={{ border: '1px solid #e0e0e0', borderRadius: 8 }}>
+          {positionedSources.length === 0 && (
+            <div role="status" style={{ padding: 40, textAlign: 'center', color: '#666' }}>
+              No rules match the selected direction and filters
+            </div>
+          )}
+          {positionedSources.length > 0 && <svg width="800" height="600" viewBox="0 0 800 600" style={{ border: '1px solid #e0e0e0', borderRadius: 8 }}>
             {/* Arrow marker definitions */}
             <defs>
               <marker
@@ -464,7 +456,7 @@ export function HostPolicyVisualization({ hostId, hostname, onClose }: HostPolic
                 {hostname}
               </text>
             </g>
-          </svg>
+          </svg>}
         </div>
 
         <div className="visualization-legend">

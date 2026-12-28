@@ -26,14 +26,26 @@ info() { echo "[segmentra:$ipt] $*"; }
 warn() { echo "[segmentra:$ipt] warning: $*"; }
 tmpd=$(mktemp -d 2>/dev/null) || { echo "segmentra-iptables: mktemp failed" >&2; exit 1; }
 trap 'rm -rf "$tmpd"' EXIT
+# Wait for the xtables lock (legacy iptables: Docker, fail2ban, ... hold it for a moment) instead of failing at once.
+# Old releases lack -w or its seconds; exit status 4 = the option is known and the lock was busy.
+xt=$ipt
+rst=$restore
+for w in '-w 10' '-w'; do
+  out=$($ipt $w -S INPUT 2>/dev/null); rc=$?
+  case "$rc:$out" in 0:'-P INPUT '*|4:*) xt="$ipt $w"; break ;; esac
+done
+if [ "$xt" != "$ipt" ]; then
+  printf '*filter\nCOMMIT\n' | $restore -w 10 --test --noflush >/dev/null 2>&1; rc=$?
+  case $rc in 0|4) rst="$restore -w 10" ;; esac
+fi
 had_jump=0
-if $ipt -C INPUT -j $IN 2>/dev/null; then had_jump=1; fi
+if $xt -C INPUT -j $IN 2>/dev/null; then had_jump=1; fi
 
 # jump_first <chain> <target>: the plain jump <chain> -> <target> is the FIRST rule of <chain> (-S prints the policy of a
 # built-in chain, or -N for a user chain, on its first line). Other tools (Docker, fail2ban, admins) insert at the top
 # of INPUT/OUTPUT/FORWARD too, so "present" is not enough: a rule above our jump would decide before Segmentra.
 jump_first() {
-  [ "$($ipt -S $1 2>/dev/null | sed -n 2p)" = "-A $1 -j $2" ]
+  [ "$($xt -S $1 2>/dev/null | sed -n 2p)" = "-A $1 -j $2" ]
 }
 
 dedupe_jumps() {
@@ -41,8 +53,8 @@ dedupe_jumps() {
     ch=${pair%%:*}; tg=${pair#*:}
     # -S prints one header line first (the policy of a built-in chain, -N for a user chain), so rule
     # number = line number - 1. Keep the first (top-most) jump, delete the others bottom-up.
-    nums=$($ipt -S $ch 2>/dev/null | grep -nxF -- "-A $ch -j $tg" | cut -d: -f1 | tail -n +2 | sort -rn)
-    for n in $nums; do $ipt -D $ch $((n - 1)) || return 1; info "removed duplicate $ch -> $tg jump"; done
+    nums=$($xt -S $ch 2>/dev/null | grep -nxF -- "-A $ch -j $tg" | cut -d: -f1 | tail -n +2 | sort -rn)
+    for n in $nums; do $xt -D $ch $((n - 1)) || return 1; info "removed duplicate $ch -> $tg jump"; done
   done
   return 0
 }
@@ -50,11 +62,11 @@ dedupe_jumps() {
 # drop_fwd: delete the FORWARD jump(s) and the SEGMENTRA-FWD chain if present (forwarding is
 # then no longer filtered by Segmentra).
 drop_fwd() {
-  while $ipt -C FORWARD -j $FWD 2>/dev/null; do $ipt -D FORWARD -j $FWD || return 1; done
-  while $ipt -C $DU -j $FWD 2>/dev/null; do $ipt -D $DU -j $FWD || return 1; done
-  if $ipt -S $FWD >/dev/null 2>&1; then
-    $ipt -F $FWD || return 1
-    $ipt -X $FWD || { echo "segmentra-iptables: could not delete chain $FWD (still referenced?)" >&2; return 1; }
+  while $xt -C FORWARD -j $FWD 2>/dev/null; do $xt -D FORWARD -j $FWD || return 1; done
+  while $xt -C $DU -j $FWD 2>/dev/null; do $xt -D $DU -j $FWD || return 1; done
+  if $xt -S $FWD >/dev/null 2>&1; then
+    $xt -F $FWD || return 1
+    $xt -X $FWD || { echo "segmentra-iptables: could not delete chain $FWD (still referenced?)" >&2; return 1; }
     info "removed chain $FWD"
   fi
   return 0
@@ -64,11 +76,11 @@ drop_fwd() {
 # Docker is not running yet; Docker adopts an existing DOCKER-USER chain and never flushes it), 0 = remove it.
 ensure_du_jump() {
   if [ "$1" = 1 ]; then
-    if ! $ipt -S $DU >/dev/null 2>&1; then $ipt -N $DU || return 1; fi
+    if ! $xt -S $DU >/dev/null 2>&1; then $xt -N $DU || return 1; fi
     # Inserted at position 1 when missing or not first; dedupe_jumps then removes the lower copy (no window without it).
-    if ! jump_first $DU $FWD; then $ipt -I $DU 1 -j $FWD || return 1; fi
-  elif $ipt -S $DU >/dev/null 2>&1; then
-    while $ipt -C $DU -j $FWD 2>/dev/null; do $ipt -D $DU -j $FWD || return 1; done
+    if ! jump_first $DU $FWD; then $xt -I $DU 1 -j $FWD || return 1; fi
+  elif $xt -S $DU >/dev/null 2>&1; then
+    while $xt -C $DU -j $FWD 2>/dev/null; do $xt -D $DU -j $FWD || return 1; done
   fi
   return 0
 }
@@ -94,7 +106,7 @@ apply_chains() {
     echo COMMIT
   } > "$tmpd/apply"
   # Chains are filled and the jumps inserted in ONE atomic transaction.
-  if ! $restore --noflush < "$tmpd/apply"; then echo "segmentra-iptables: $restore failed" >&2; exit 4; fi
+  if ! $rst --noflush < "$tmpd/apply"; then echo "segmentra-iptables: $restore failed" >&2; exit 4; fi
   if [ "$want_fwd" = 0 ]; then
     drop_fwd || { echo "segmentra-iptables: could not remove $FWD" >&2; exit 4; }
   fi
@@ -110,12 +122,12 @@ apply_chains() {
 remove_chains() {
   for pair in INPUT:$IN OUTPUT:$OUT FORWARD:$FWD $DU:$FWD; do
     ch=${pair%%:*}; tg=${pair#*:}
-    while $ipt -C $ch -j $tg 2>/dev/null; do $ipt -D $ch -j $tg || exit 5; done
+    while $xt -C $ch -j $tg 2>/dev/null; do $xt -D $ch -j $tg || exit 5; done
   done
   for c in $IN $OUT $FWD; do
-    if $ipt -S $c >/dev/null 2>&1; then
-      $ipt -F $c || exit 5
-      $ipt -X $c || { echo "segmentra-iptables: could not delete chain $c (still referenced?)" >&2; exit 5; }
+    if $xt -S $c >/dev/null 2>&1; then
+      $xt -F $c || exit 5
+      $xt -X $c || { echo "segmentra-iptables: could not delete chain $c (still referenced?)" >&2; exit 5; }
       info "removed chain $c"
     fi
   done
@@ -129,13 +141,13 @@ legacy_cleanup() {
   if [ "$had_jump" = 0 ] && [ -n "$legacy" ] && [ -s "$legacy" ] && grep -Eq '^-A (INPUT|OUTPUT) ' "$legacy"; then
     # Load the legacy rules into scratch chains so iptables-save prints them in
     # canonical form, comparable with the live INPUT/OUTPUT rules.
-    $ipt -F $LIN 2>/dev/null; $ipt -X $LIN 2>/dev/null; $ipt -F $LOUT 2>/dev/null; $ipt -X $LOUT 2>/dev/null
+    $xt -F $LIN 2>/dev/null; $xt -X $LIN 2>/dev/null; $xt -F $LOUT 2>/dev/null; $xt -X $LOUT 2>/dev/null
     {
       echo '*filter'; echo ":$LIN - [0:0]"; echo ":$LOUT - [0:0]"
       sed -n -e "s/^-A INPUT /-A $LIN /p" -e "s/^-A OUTPUT /-A $LOUT /p" "$legacy"
       echo COMMIT
     } > "$tmpd/scratch"
-    if $restore --noflush < "$tmpd/scratch" 2>"$tmpd/err"; then
+    if $rst --noflush < "$tmpd/scratch" 2>"$tmpd/err"; then
       use_file=1
     else
       warn "could not parse legacy policy file $legacy ($(tr '\n' ' ' < "$tmpd/err")); only marker-identified legacy rules are removed"
@@ -162,7 +174,7 @@ legacy_cleanup() {
       }
     }' "$tmpd/save"
   if [ "$use_file" = 1 ]; then
-    $ipt -F $LIN 2>/dev/null; $ipt -X $LIN 2>/dev/null; $ipt -F $LOUT 2>/dev/null; $ipt -X $LOUT 2>/dev/null
+    $xt -F $LIN 2>/dev/null; $xt -X $LIN 2>/dev/null; $xt -F $LOUT 2>/dev/null; $xt -X $LOUT 2>/dev/null
   fi
   # Built-in policies: reset to ACCEPT only when the legacy Segmentra file set them to DROP.
   # Done BEFORE deleting legacy rules so access never depends on a half-removed legacy
@@ -176,7 +188,7 @@ legacy_cleanup() {
           warn "FORWARD policy DROP left unchanged (Docker/Kubernetes chains present; may be theirs)"
           continue
         fi
-        if $ipt -P $ch ACCEPT; then info "reset $ch policy DROP -> ACCEPT (set by a legacy Segmentra deployment)"; fi
+        if $xt -P $ch ACCEPT; then info "reset $ch policy DROP -> ACCEPT (set by a legacy Segmentra deployment)"; fi
       elif [ "$ch" = INPUT ]; then
         warn "INPUT policy is DROP but it could not be attributed to Segmentra; left unchanged"
       fi
@@ -191,10 +203,10 @@ legacy_cleanup() {
     # printed itself), fall back to deleting that exact rule by its current position.
     ok=0; bad=0
     while IFS= read -r line; do
-      if printf '*filter\n%s\nCOMMIT\n' "$line" | $restore --noflush 2>"$tmpd/err"; then ok=$((ok + 1)); continue; fi
+      if printf '*filter\n%s\nCOMMIT\n' "$line" | $rst --noflush 2>"$tmpd/err"; then ok=$((ok + 1)); continue; fi
       c=$(echo "$line" | cut -d' ' -f2); r=${line#-D $c }
-      n=$($ipt -S "$c" | grep -nxF -- "-A $c $r" | head -n 1 | cut -d: -f1)
-      if [ -n "$n" ] && [ "$n" -gt 1 ] && $ipt -D "$c" $((n - 1)) 2>>"$tmpd/err"; then ok=$((ok + 1))
+      n=$($xt -S "$c" | grep -nxF -- "-A $c $r" | head -n 1 | cut -d: -f1)
+      if [ -n "$n" ] && [ "$n" -gt 1 ] && $xt -D "$c" $((n - 1)) 2>>"$tmpd/err"; then ok=$((ok + 1))
       else bad=$((bad + 1)); warn "could not remove legacy rule: $line ($(tr '\n' ' ' < "$tmpd/err"))"; fi
     done < "$tmpd/del"
     info "removed $ok legacy Segmentra rule(s) from INPUT/OUTPUT"
@@ -279,9 +291,9 @@ backup_state() {
   # firewall was changed: check it now (--test parses and builds the ruleset without committing it).
   bad=
   if [ "$lg" = 1 ]; then
-    if ! $restore --test -T filter < "$tmpd/full" > "$tmpd/chkerr" 2>&1; then bad="the complete filter table"; fi
+    if ! $rst --test -T filter < "$tmpd/full" > "$tmpd/chkerr" 2>&1; then bad="the complete filter table"; fi
   elif [ -s "$tmpd/frag" ]; then
-    if ! { echo '*filter'; cat "$tmpd/frag"; echo COMMIT; } | $restore --test --noflush > "$tmpd/chkerr" 2>&1; then bad="chains $IN/$OUT/$FWD"; fi
+    if ! { echo '*filter'; cat "$tmpd/frag"; echo COMMIT; } | $rst --test --noflush > "$tmpd/chkerr" 2>&1; then bad="chains $IN/$OUT/$FWD"; fi
   fi
   if [ -n "$bad" ]; then
     if [ "$lenient" != keep-unloadable ]; then
@@ -308,7 +320,7 @@ backup_state() {
 restore_full_filter() {
   if [ ! -s "$1" ]; then echo "segmentra-iptables: full backup $1 missing; cannot restore legacy host" >&2; exit 3; fi
   if ! grep -qx '[*]filter' "$1"; then echo "segmentra-iptables: $1 has no filter table" >&2; exit 4; fi
-  if ! $restore -T filter < "$1"; then echo "segmentra-iptables: $restore -T filter < $1 failed" >&2; exit 4; fi
+  if ! $rst -T filter < "$1"; then echo "segmentra-iptables: $restore -T filter < $1 failed" >&2; exit 4; fi
   info "legacy host: restored the complete filter table from $1"
 }
 
@@ -336,18 +348,18 @@ restore_scoped() {
       if [ "$jf" = 1 ] && ! jump_first FORWARD $FWD; then echo "-I FORWARD 1 -j $FWD"; fi
       echo COMMIT
     } > "$tmpd/apply"
-    if ! $restore --noflush < "$tmpd/apply"; then echo "segmentra-iptables: $restore failed; nothing was changed" >&2; exit 4; fi
+    if ! $rst --noflush < "$tmpd/apply"; then echo "segmentra-iptables: $restore failed; nothing was changed" >&2; exit 4; fi
   fi
   # Jumps / chains that did not exist when the backup was taken.
-  if [ "$ji" = 0 ]; then while $ipt -C INPUT -j $IN 2>/dev/null; do $ipt -D INPUT -j $IN || exit 5; done; fi
-  if [ "$jo" = 0 ]; then while $ipt -C OUTPUT -j $OUT 2>/dev/null; do $ipt -D OUTPUT -j $OUT || exit 5; done; fi
-  if [ "$jf" = 0 ]; then while $ipt -C FORWARD -j $FWD 2>/dev/null; do $ipt -D FORWARD -j $FWD || exit 5; done; fi
+  if [ "$ji" = 0 ]; then while $xt -C INPUT -j $IN 2>/dev/null; do $xt -D INPUT -j $IN || exit 5; done; fi
+  if [ "$jo" = 0 ]; then while $xt -C OUTPUT -j $OUT 2>/dev/null; do $xt -D OUTPUT -j $OUT || exit 5; done; fi
+  if [ "$jf" = 0 ]; then while $xt -C FORWARD -j $FWD 2>/dev/null; do $xt -D FORWARD -j $FWD || exit 5; done; fi
   ensure_du_jump $jd || { echo "segmentra-iptables: could not restore the $DU jump" >&2; exit 4; }
   for pair in $IN:$hi $OUT:$ho $FWD:$hf; do
     c=${pair%%:*}; h=${pair#*:}
-    if [ "$h" = 0 ] && $ipt -S $c >/dev/null 2>&1; then
-      $ipt -F $c || exit 5
-      $ipt -X $c || { echo "segmentra-iptables: could not delete chain $c (still referenced?)" >&2; exit 5; }
+    if [ "$h" = 0 ] && $xt -S $c >/dev/null 2>&1; then
+      $xt -F $c || exit 5
+      $xt -X $c || { echo "segmentra-iptables: could not delete chain $c (still referenced?)" >&2; exit 5; }
     fi
   done
   dedupe_jumps || { echo "segmentra-iptables: could not remove duplicate jumps" >&2; exit 4; }
@@ -575,7 +587,7 @@ ipt_persist() {
   fi
   if [ "$pm" != check ] && [ "$blockall" = 0 ] && [ "$havenew" = 1 ] && { [ "$pkg" = 1 ] || [ -f "$IFILE" ]; }; then
     # Never write a saved rules file the boot service cannot load: it would fail as a whole at boot.
-    if ! $restore --test < "$tmpd/pnew" > "$tmpd/chkerr" 2>&1; then
+    if ! $rst --test < "$tmpd/pnew" > "$tmpd/chkerr" 2>&1; then
       pwarn boot_file_invalid "the merged $IFILE would not load ($restore --test: $(tr '\n' ' ' < "$tmpd/chkerr" | cut -c1-300)); it was not changed"
       presult not_persisted none error; return 0
     fi

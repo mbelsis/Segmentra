@@ -139,7 +139,7 @@ export async function runExcessiveRulesAudit(): Promise<{
     }
   }
 
-  // 3. Find protocol:any + no port restriction rules
+  // 3. Find protocol:any + no port restriction rules (not OUT: outbound is allowed by default)
   const { rows: anyAnyRules } = await pool.query(
     `${SCANNED_VERSIONS_CTE}
      SELECT pr.*, pv.version_number, ps.name as policy_set_name
@@ -148,6 +148,7 @@ export async function runExcessiveRulesAudit(): Promise<{
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
      WHERE pr.protocol = 'any'
        AND pr.action = 'ALLOW'
+       AND pr.direction <> 'OUT'
        AND (pr.ports IS NULL OR pr.ports = '' OR pr.ports = '*')
        AND pv.id IN (SELECT id FROM scanned_versions)`
   );
@@ -166,7 +167,7 @@ export async function runExcessiveRulesAudit(): Promise<{
     });
   }
 
-  // 4. Find ALL_INTERFACES scope with wide-open sources
+  // 4. Find ALL_INTERFACES scope with wide-open sources (rules that use that scope and let traffic in)
   const { rows: allIfaceRules } = await pool.query(
     `${SCANNED_VERSIONS_CTE}
      SELECT pv.id as version_id, pv.version_number, pv.interface_scope_type, ps.name as policy_set_name,
@@ -174,6 +175,7 @@ export async function runExcessiveRulesAudit(): Promise<{
      FROM policy_versions pv
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
      LEFT JOIN policy_rules pr ON pr.policy_version_id = pv.id AND pr.source_type = 'CIDR' AND pr.action = 'ALLOW'
+       AND pr.direction <> 'OUT' AND (pr.use_policy_interface_scope OR COALESCE(pr.interface_scope_type, 'ALL_INTERFACES') = 'ALL_INTERFACES')
      WHERE pv.interface_scope_type = 'ALL_INTERFACES'
        AND pv.id IN (SELECT id FROM scanned_versions)
      GROUP BY pv.id, pv.version_number, pv.interface_scope_type, ps.name`
@@ -249,21 +251,22 @@ export async function runExcessiveRulesAudit(): Promise<{
     });
   }
 
-  // 7. Find policies deployed > 90 days without version change
-  const { rows: staleDeployments } = await pool.query(
-    `SELECT DISTINCT ON (dh.host_id) h.hostname, h.mgmt_ip, d.created_at as deployed_at,
+  // 7. Find policies deployed > 90 days without version change: the policy the host runs now, by when its rules reached
+  //    the host; not one its expiry action removed again.
+  const { rows: currentPolicies } = await pool.query(
+    `SELECT DISTINCT ON (dh.host_id) h.hostname, h.mgmt_ip, dh.expiry_status,
        ps.name as policy_set_name, pv.version_number,
-       EXTRACT(DAY FROM now() - d.created_at)::int as days_since_deploy
+       EXTRACT(DAY FROM now() - COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at))::int as days_since_deploy
      FROM deployment_hosts dh
      JOIN deployments d ON d.id = dh.deployment_id
      JOIN hosts h ON h.id = dh.host_id
      JOIN policy_versions pv ON pv.id = d.policy_version_id
      JOIN policy_sets ps ON ps.id = pv.policy_set_id
      WHERE dh.status = 'SUCCEEDED' AND h.enabled = true
-     ORDER BY dh.host_id, d.created_at DESC`
+     ORDER BY dh.host_id, COALESCE(dh.applied_at, dh.finished_at, d.finished_at, d.created_at) DESC`
   );
 
-  const staleHosts = staleDeployments.filter((d: any) => d.days_since_deploy > 90);
+  const staleHosts = currentPolicies.filter((d: any) => d.expiry_status !== 'REMOVED' && d.days_since_deploy > 90);
   if (staleHosts.length > 0) {
     findings.push({
       severity: 'medium',
@@ -274,20 +277,6 @@ export async function runExcessiveRulesAudit(): Promise<{
       details: { hosts: staleHosts.slice(0, 20).map((h: any) => ({ hostname: h.hostname, policy: h.policy_set_name, daysAgo: h.days_since_deploy })) },
     });
   }
-
-  // 8. Find hosts with compliance drift
-  const { rows: driftedHosts } = await pool.query(
-    `SELECT COUNT(*)::int as count FROM (
-       SELECT DISTINCT ON (dh.host_id) dh.host_id, dh.applied_hash
-       FROM deployment_hosts dh
-       JOIN deployments d ON d.id = dh.deployment_id
-       JOIN hosts h ON h.id = dh.host_id
-       WHERE dh.status = 'SUCCEEDED' AND h.enabled = true
-       ORDER BY dh.host_id, d.created_at DESC
-     ) latest
-     WHERE latest.applied_hash IS NOT NULL`
-  );
-  // Note: actual drift check requires SSH — this just counts hosts that could be checked
 
   // Summary
   const summary = {

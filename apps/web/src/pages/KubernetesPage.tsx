@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { api, isApiError } from '../lib/api';
+import { copyText } from '../lib/clipboard';
 import { useBusy } from '../lib/use-busy';
 import { useAuth, hasRole } from '../lib/auth-context';
 import { K8sCredentialFields } from '../components/K8sCredentialFields';
@@ -293,8 +294,9 @@ export function KubernetesPage() {
   const copyKubectl = (manifest: any, name: string) => {
     const json = JSON.stringify(manifest, null, 2);
     const cmd = `cat <<'EOF' | kubectl apply -f -\n${json}\nEOF`;
-    navigator.clipboard.writeText(cmd);
-    alert(`kubectl command copied to clipboard for "${name}"`);
+    void copyText(cmd).then((ok) => alert(ok
+      ? `kubectl command copied to clipboard for "${name}"`
+      : 'The browser did not allow copying. Download the manifest instead and run: kubectl apply -f <file>'));
   };
 
   const downloadManifest = (manifest: any, name: string) => {

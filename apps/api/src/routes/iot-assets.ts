@@ -320,7 +320,7 @@ iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
       }
       // Moving the asset into or out of a subnet-less VLAN that approved FORWARD rules use changes those rules.
       const newVlan = b.vlanId ? String(b.vlanId).toLowerCase() : null;
-      if (newVlan && newVlan !== (cur[0].vlan_id ?? null)) {
+      if (b.vlanId !== undefined && newVlan !== (cur[0].vlan_id ?? null)) {
         const refs = await subnetlessVlanReferences(client, [newVlan, cur[0].vlan_id]);
         if (refs.rules > 0) {
           await client.query('ROLLBACK');
@@ -345,13 +345,43 @@ iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
       }
     }
 
+    // gatewayIds replaces the assignments (omitted = unchanged).
+    if (cur[0] && b.gatewayIds !== undefined) {
+      const wanted = [...new Set(b.gatewayIds.map((g) => g.toLowerCase()))];
+      const { rows: assigned } = await client.query(`SELECT host_id::text AS id FROM iot_asset_gateways WHERE asset_id = $1`, [req.params.id]);
+      const before = assigned.map((r: any) => String(r.id));
+      const added = wanted.filter((g) => !before.includes(g));
+      const removed = before.filter((g: string) => !wanted.includes(g));
+      const gw = await gatewayProblem(client, added, req.params.id);
+      if ('message' in gw) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'invalid_gateway', message: gw.message });
+      }
+      if (!isAdmin(req)) {
+        const enforcing: string[] = [];
+        for (const g of removed) enforcing.push(...(await enforcingGateways(client, req.params.id, g)));
+        if (enforcing.length) {
+          await client.query('ROLLBACK');
+          return res.status(403).json(iotProtectionForbiddenBody(enforcing));
+        }
+      }
+      for (const g of added) {
+        await client.query(`INSERT INTO iot_asset_gateways (asset_id, host_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [req.params.id, g]);
+      }
+      if (removed.length) {
+        await client.query(`DELETE FROM iot_asset_gateways WHERE asset_id = $1 AND host_id = ANY($2::uuid[])`, [req.params.id, removed]);
+      }
+      if (added.length) await auditIot(client, req, 'IOT_GATEWAY_ASSIGN', req.params.id, { gatewayIds: added, gatewayHostnames: gw.hostnames });
+      for (const g of removed) await auditIot(client, req, 'IOT_GATEWAY_REMOVE', req.params.id, { gatewayId: g });
+    }
+
     ({ rows } = await client.query(
       `UPDATE iot_assets
        SET name = COALESCE($2, name), description = COALESCE($3, description),
            asset_type = COALESCE($4, asset_type), vendor = COALESCE($5, vendor),
            model = COALESCE($6, model), firmware_version = COALESCE($7, firmware_version),
            mac_address = COALESCE($8, mac_address), ip_address = COALESCE($9, ip_address),
-           vlan_id = COALESCE($10, vlan_id), zone = COALESCE($11, zone),
+           vlan_id = CASE WHEN $15::boolean THEN $10::uuid ELSE vlan_id END, zone = COALESCE($11, zone),
            criticality = COALESCE($12, criticality),
            fingerprint = COALESCE($13, fingerprint), enabled = COALESCE($14, enabled),
            updated_at = now()
@@ -359,7 +389,7 @@ iotAssetsRouter.put('/:id', requireRole('operator', 'admin'), async (req, res) =
       [req.params.id, b.name ?? null, b.description ?? null, b.assetType ?? null,
        b.vendor ?? null, b.model ?? null, b.firmwareVersion ?? null, b.macAddress ?? null,
        b.ipAddress ?? null, b.vlanId ?? null, b.zone ?? null, b.criticality ?? null,
-       b.fingerprint ? JSON.stringify(b.fingerprint) : null, b.enabled ?? null]
+       b.fingerprint ? JSON.stringify(b.fingerprint) : null, b.enabled ?? null, b.vlanId !== undefined]
     ));
     await client.query('COMMIT');
   } catch (e) {

@@ -36,7 +36,7 @@ This guide walks through every step of using Segmentra — from initial setup to
 
 ### On the Segmentra Server
 
-- **Node.js 20+**
+- **Node.js 20.19+ or 22.12+**
 - **Docker Desktop** (for PostgreSQL; also for Ansible executor if used)
 - **PostgreSQL** (via Docker Compose or external)
 - `ssh` and `scp` commands available (included in the Docker container; needed for SSH Direct executor)
@@ -1232,7 +1232,7 @@ Before every deployment, Segmentra's own state on each host is backed up to `/va
 # Restore the most recent backup on each host
 ./scripts/restore-previous-policy.sh --hosts hosts.txt --user segmentra --latest
 
-# Restore a specific backup timestamp (e.g. nft.ruleset.2026-03-18T11-46-05)
+# Restore a specific backup (e.g. nft.ruleset.2026-03-18T11-46-05-9f3a1c2b); the random part may be left out
 ./scripts/restore-previous-policy.sh --hosts hosts.txt --user segmentra --timestamp 2026-03-18T11-46-05
 
 # Show what would be done
@@ -1244,8 +1244,8 @@ Options: `--hosts` (one IP or hostname per line), `--user` (SSH user with sudo),
 The script restores only Segmentra's own state (`table inet segmentra`, or the `SEGMENTRA-IN/OUT(/FWD)` chains and their jumps) with the same host scripts the executor uses. It never flushes the ruleset, so rules of Docker, Kubernetes or fail2ban are not touched. Backup files look like this:
 
 ```
--rw------- 1 root root 2048 Mar 18 11:46 nft.ruleset.2026-03-18T11-46-05
--rw------- 1 root root 1892 Mar 15 09:00 iptables.2026-03-15T09-00-12
+-rw------- 1 root root 2048 Mar 18 11:46 nft.ruleset.2026-03-18T11-46-05-9f3a1c2b
+-rw------- 1 root root 1892 Mar 15 09:00 iptables.2026-03-15T09-00-12-04be77d1
 ```
 
 Do not restore these files with `nft flush ruleset` / `nft -f` or a plain `iptables-restore`: that would replace other tools' rules too.
