@@ -8,7 +8,7 @@ import { RULE_ORDER_SQL, lockEditableVersion, recordPolicyVersionEditor } from '
 import { ruleReferenceExists } from '../../lib/rule-references.js';
 import { auditRequest } from '../../services/audit.js';
 import { destinationEntityExists } from '../../services/forward-rules.js';
-import { templateEditors, templateRulesToAppend } from '../../services/template-engine.js';
+import { templateEditors, templateRulesToAppend, withTemplateInterfaceScope } from '../../services/template-engine.js';
 import {
   destinationTypeSchema,
   directionSchema,
@@ -243,7 +243,7 @@ policyRulesRouter.post('/policy-versions/:versionId/rules/from-templates', requi
       const templateRules: any[] = [];
       for (const t of templates) {
         const { rows } = await client.query(`SELECT * FROM policy_template_rules WHERE policy_template_id = $1 ORDER BY order_index, id`, [t.id]);
-        for (const r of rows) templateRules.push({ ...r, template_name: t.name });
+        for (const r of rows) templateRules.push({ ...withTemplateInterfaceScope(r, t, lock.version), template_name: t.name });
       }
       const existing = (await client.query(`SELECT * FROM policy_rules WHERE policy_version_id = $1`, [versionId])).rows;
       const plan = templateRulesToAppend(existing, templateRules);

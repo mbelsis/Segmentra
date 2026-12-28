@@ -9,10 +9,11 @@
  *
  * The script runs as root, prints `segmentra-backend-conflict: none` and exits 0 when the host is clean, or prints
  * `segmentra-backend-conflict: <found...>` and exits 3.
+ * Target 'none': nothing of Segmentra may be left in any backend (the check after an expiry removal).
  */
 export const BACKEND_CONFLICT_EXIT = 3;
 
-export function backendConflictCheckScript(target: 'nftables' | 'iptables'): string {
+export function backendConflictCheckScript(target: 'nftables' | 'iptables' | 'none'): string {
   return [
     'PATH="$PATH:/usr/sbin:/sbin"',
     `target=${target}`,
@@ -38,6 +39,12 @@ export function backendConflictCheckScript(target: 'nftables' | 'iptables'): str
     'if [ -n "$found" ]; then echo "segmentra-backend-conflict:$found"; exit ' + BACKEND_CONFLICT_EXIT + '; fi',
     'echo "segmentra-backend-conflict: none"'
   ].join('\n');
+}
+
+/** What backendConflictCheckScript found, e.g. "nftables(table inet segmentra)"; null when its output names nothing. */
+export function backendConflictFound(output: string): string | null {
+  const found = /segmentra-backend-conflict:\s*(.*)/.exec(output)?.[1]?.trim();
+  return found && found !== 'none' ? found : null;
 }
 
 /** Human-readable error for a conflict found by backendConflictCheckScript. */

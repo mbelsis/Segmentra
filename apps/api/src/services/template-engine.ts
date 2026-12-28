@@ -35,6 +35,29 @@ export function ruleContentKey(r: any): string {
 }
 
 /**
+ * A template rule as it must be copied into a version with its own interface scope. "Use the policy's scope" means the
+ * TEMPLATE's scope there: when that names interfaces and the version's scope is another one, it is written onto the
+ * rule, or a rule meant for one interface would apply to whatever the version covers. A template for all interfaces
+ * (every template made in the UI) leaves the rule following the version.
+ */
+export function withTemplateInterfaceScope(rule: any, template: any, version: any): any {
+  if (rule.use_policy_interface_scope === false) return rule;
+  const type = template?.interface_scope_type ?? 'ALL_INTERFACES';
+  if (type === 'ALL_INTERFACES') return rule;
+  const key = (v: any) => JSON.stringify([
+    v?.interface_scope_type ?? 'ALL_INTERFACES',
+    v?.interface_scope_type === 'INTERFACE_ROLE' ? [...(v.interface_scope_roles ?? [])].map(String).sort() : [],
+    v?.interface_scope_type === 'INTERFACE_NAME' ? [...(v.interface_scope_names ?? [])].map(String).sort() : []
+  ]);
+  if (key(template) === key(version)) return rule;
+  return {
+    ...rule, use_policy_interface_scope: false, interface_scope_type: type,
+    interface_scope_roles: type === 'INTERFACE_ROLE' ? template.interface_scope_roles ?? [] : null,
+    interface_scope_names: type === 'INTERFACE_NAME' ? template.interface_scope_names ?? [] : null
+  };
+}
+
+/**
  * The rules of one or more templates as they would be appended to a version: after its last rule, in template
  * order, leaving out a rule the version (or an earlier template of the same request) already has.
  */

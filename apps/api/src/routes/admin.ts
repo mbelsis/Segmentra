@@ -735,6 +735,16 @@ adminRouter.put('/users/:id', requireAuth, requireRole('admin'), async (req, res
       return res.status(404).json({ error: 'not_found' });
     }
 
+    // API tokens do not carry token_version: revoke them, or reactivating the account would bring them back.
+    let apiTokensRevoked = 0;
+    if (b.isActive === false) {
+      const revoked = await client.query(
+        'UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()',
+        [req.params.id]
+      );
+      apiTokensRevoked = revoked.rowCount ?? 0;
+    }
+
     // Update roles if provided
     if (b.roles) {
       await client.query('DELETE FROM user_roles WHERE user_id = $1', [req.params.id]);
@@ -760,7 +770,7 @@ adminRouter.put('/users/:id', requireAuth, requireRole('admin'), async (req, res
       entityType: 'user',
       entityId: req.params.id,
       ipAddress: auditIpFromRequest(req),
-      metadata: { username: rows[0].username, changes: b }
+      metadata: { username: rows[0].username, changes: b, ...(apiTokensRevoked > 0 ? { apiTokensRevoked } : {}) }
     }, client);
 
     await client.query('COMMIT');

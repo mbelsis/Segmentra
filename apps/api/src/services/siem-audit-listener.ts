@@ -81,6 +81,8 @@ let started = false;
 let queue: Promise<void> = Promise.resolve();
 let sweeping = false;
 let stopping = false;
+/** A stop that has not finished yet; a start waits for it (the primary lock can be lost and won again within seconds). */
+let stopInProgress: Promise<void> | null = null;
 /** Set when no collector accepted an event; cleared when a sweep delivers again. While set, LISTEN notifications are left to the sweep. */
 let collectorsDownSince: number | null = null;
 /** An open forwarding gap (already reported by one SIEM_FORWARDING_GAP event). */
@@ -197,7 +199,9 @@ export async function checkForwardingGap(): Promise<void> {
         WHERE (SELECT t FROM since) IS NOT NULL
           AND siem_forwarded_at IS NULL
           AND timestamp <= now() - make_interval(mins => $1)
-          AND ($2::timestamptz IS NULL OR timestamp > $2::timestamptz)
+          -- The mark went through a JavaScript Date (milliseconds): compare at that precision, or the newest event
+          -- already reported (.123456 > .123) is found again by every check and the gap never closes.
+          AND ($2::timestamptz IS NULL OR date_trunc('milliseconds', timestamp) > $2::timestamptz)
           AND timestamp >= (SELECT t FROM since)
           AND action <> $3`,
       [SIEM_CATCHUP_MINUTES, after ? after.toISOString() : null, SIEM_GAP_ACTION, SIEM_FORWARDING_SINCE_KEY]
@@ -333,10 +337,21 @@ async function connect(): Promise<void> {
   }
 }
 
-/** Start the audit -> SIEM forwarder (idempotent). */
+/** Start the audit -> SIEM forwarder (idempotent). Can be started again after a stop. */
 export function startSiemAuditListener(): void {
   if (started) return;
   started = true;
+  if (stopInProgress) {
+    // stopSiemAuditListener() resets `started`, so a stop that came after this start wins.
+    void stopInProgress.then(() => { if (started && !sweepTimer) begin(); });
+    return;
+  }
+  begin();
+}
+
+function begin(): void {
+  stopping = false;
+  backoffMs = MIN_BACKOFF_MS;
   void connect();
   sweepTimer = setInterval(() => {
     // Health-check the LISTEN connection; a silently dead socket is ended so it reconnects.
@@ -352,11 +367,17 @@ export function startSiemAuditListener(): void {
 }
 
 /**
- * Stop the forwarder for a graceful shutdown: no new events are taken, the LISTEN connection is closed and the
+ * Stop the forwarder (shutdown, or this process is no longer the primary instance): no new events are taken, the LISTEN connection is closed and the
  * event being sent is allowed to finish (at most timeoutMs). Unsent events stay unforwarded (siem_forwarded_at
  * NULL, claim released or expiring after the lease) and are sent by the next process's catch-up sweep.
  */
-export async function stopSiemAuditListener(timeoutMs = 10_000): Promise<void> {
+export function stopSiemAuditListener(timeoutMs = 10_000): Promise<void> {
+  started = false;
+  stopInProgress ??= stopNow(timeoutMs).finally(() => { stopInProgress = null; });
+  return stopInProgress;
+}
+
+async function stopNow(timeoutMs: number): Promise<void> {
   stopping = true;
   if (sweepTimer) clearInterval(sweepTimer);
   sweepTimer = null;

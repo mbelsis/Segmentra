@@ -303,16 +303,19 @@ export function explicitPortsIncludeSensitive(ports: string | null | undefined, 
   return portRanges(ports).some(([a, end]) => sensitive.some((s) => s >= a && s <= end));
 }
 
-/** The distinct SSH ports enabled hosts are managed on (opening one of them is opening management access). */
+/**
+ * The distinct SSH ports of enabled hosts: the one Segmentra connects to, and the one sshd listens on behind a port
+ * forward (ssh_listen_port). Opening one of them is opening management access.
+ */
 export async function enabledHostSshPorts(db: RiskDb = pool): Promise<number[]> {
-  const { rows } = await db.query(`SELECT DISTINCT ssh_port FROM hosts WHERE enabled = true AND ssh_port IS NOT NULL`);
+  const { rows } = await db.query(`SELECT DISTINCT p AS ssh_port FROM hosts, unnest(ARRAY[ssh_port, ssh_listen_port]) AS p WHERE enabled = true AND p IS NOT NULL`);
   return rows.map((r: any) => Number(r.ssh_port)).filter((n: number) => Number.isInteger(n) && n > 0 && n <= 65535);
 }
 
 /** The SSH ports of the given hosts (deployment targets), for `extraSensitivePorts`. */
 export async function hostSshPorts(hostIds: string[], db: RiskDb = pool): Promise<number[]> {
   if (hostIds.length === 0) return [];
-  const { rows } = await db.query(`SELECT DISTINCT ssh_port FROM hosts WHERE id = ANY($1::uuid[]) AND ssh_port IS NOT NULL`, [hostIds]);
+  const { rows } = await db.query(`SELECT DISTINCT p AS ssh_port FROM hosts, unnest(ARRAY[ssh_port, ssh_listen_port]) AS p WHERE id = ANY($1::uuid[]) AND p IS NOT NULL`, [hostIds]);
   return rows.map((r: any) => Number(r.ssh_port)).filter((n: number) => Number.isInteger(n) && n > 0 && n <= 65535);
 }
 

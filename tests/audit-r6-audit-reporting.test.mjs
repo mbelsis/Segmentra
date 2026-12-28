@@ -199,14 +199,14 @@ function evidence(o = {}) {
   const rows = (r = []) => ({ rows: r, truncated: false });
   return {
     inventory: { hostsTotal: 0, hostsEnabled: 0, managed: 0, unmanaged: 0, stale: 0, byBackend: {}, hosts: rows() },
-    policy: { policySets: 0, withApproved: 0, versionsByStatus: {}, notReviewed: rows(), reviewDays: 180 },
+    policy: { policySets: 0, withApproved: 0, versionsByStatus: {}, notReviewed: rows(), notReviewedCount: 0, reviewDays: 180 },
     changes: { versionsTouched: 0, approvedInPeriod: 0, rejectedInPeriod: 0, highRiskApproved: 0, selfApproved: 0, avgApprovalHours: null, pendingNow: 0, pendingOlderThan7d: 0, rows: rows() },
     deployments: { total: 0, byStatus: {}, withFailedHosts: 0, rollbacks: 0, requiringApproval: 0, failures: rows() },
     posture: { lastScanAt: new Date().toISOString(), scanAgeDays: 1, summary: { critical: 0, high: 0, medium: 0 } },
     audit: { events: 10, actors: 1, firstAt: null, lastAt: null, privilegedEvents: 0, authEvents: 0, authByAction: {}, byAction: [] },
-    access: { users: 1, active: 1, roleCounts: { admin: 1 }, admins: 1, ldapEnabled: false, inactiveDays: 90, inactive: rows() },
-    credentials: { ssh: 0, maxAgeDays: 365, older: rows(), all: rows() },
-    iot: { assets: 0, gateways: 0, byCriticality: {}, coverage: { summary: { PROTECTED: 0, PENDING_DEPLOY: 0, GATEWAY_NOT_DEPLOYED: 0, NO_IP: 0, NO_GATEWAY: 0 }, zones: [] }, coverageRows: rows(), unprotected: rows(), all: rows() },
+    access: { users: 1, active: 1, roleCounts: { admin: 1 }, admins: 1, ldapEnabled: false, inactiveDays: 90, inactive: rows(), inactiveCount: 0 },
+    credentials: { ssh: 0, maxAgeDays: 365, older: rows(), olderCount: 0, all: rows() },
+    iot: { assets: 0, gateways: 0, byCriticality: {}, coverage: { summary: { PROTECTED: 0, PENDING_DEPLOY: 0, GATEWAY_NOT_DEPLOYED: 0, NO_IP: 0, NO_GATEWAY: 0 }, zones: [] }, coverageRows: rows(), unprotected: rows(), unprotectedCount: 0, all: rows() },
     kubernetes: { clusters: 0, withCredentials: 0, tlsNotVerified: 0, cniUnknown: 0, policiesByStatus: {}, driftedPolicies: 0 },
     swarm: { nodes: 0, clusters: {}, withPublishedPortEnforcement: 0 },
     drift: null,
@@ -232,7 +232,7 @@ test('compliance report: no hosts and no drift check are never "evidence"', () =
 });
 
 test('compliance report: managed hosts + clean drift check give evidence; drift not run keeps 1.3.1 not assessed', () => {
-  const ev = evidence({ inventory: { hostsTotal: 2, hostsEnabled: 2, managed: 2, unmanaged: 0, stale: 0, byBackend: {}, hosts: { rows: [], truncated: false } }, policy: { policySets: 1, withApproved: 1, versionsByStatus: {}, notReviewed: { rows: [], truncated: false }, reviewDays: 180 } });
+  const ev = evidence({ inventory: { hostsTotal: 2, hostsEnabled: 2, managed: 2, unmanaged: 0, stale: 0, byBackend: {}, hosts: { rows: [], truncated: false } }, policy: { policySets: 1, withApproved: 1, versionsByStatus: {}, notReviewed: { rows: [], truncated: false }, notReviewedCount: 0, reviewDays: 180 } });
   assert.equal(control(report.buildMetrics(ev, params), 'pci-dss-4', '1.3.1').status, 'not_assessed');
   assert.equal(control(report.buildMetrics(ev, params), 'pci-dss-4', '1.2.1').status, 'evidence');
   const withDrift = { ...ev, drift: { checked: 2, counts: { compliant: 2 }, hosts: [] } };

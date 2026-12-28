@@ -2,9 +2,9 @@
 // Compliance report integration test against a running Segmentra API (default http://localhost:8080/api, admin/admin123;
 // see SEGMENTRA_API, SEGMENTRA_ADMIN_USER, SEGMENTRA_ADMIN_PASSWORD). It builds a small fixture (an unmanaged host, IoT assets with
 // and without a gateway, hostile names) and checks that the reports reflect it. The tamper check edits a stored report through
-// `docker exec <db container> psql` and is skipped when that container cannot be found. Run it against a development stack.
-import { spawnSync } from 'node:child_process';
+// the API's own database (tests/lib/test-database.mjs) and is skipped when that cannot be reached. Run it against a development stack.
 import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
+import { databaseMismatch, runSql } from '../lib/test-database.mjs';
 
 const apiBase = process.env.SEGMENTRA_API ?? 'http://localhost:8080/api';
 const adminUser = process.env.SEGMENTRA_ADMIN_USER ?? 'admin';
@@ -27,8 +27,7 @@ async function ensureUser(admin, username, role) {
   if (![201, 409].includes(r.status)) throw new Error(`user ${username}: ${r.status} ${r.text}`);
   return login(username, 'CrTest-pass-123!');
 }
-const dbContainer = () => (spawnSync('docker', ['ps', '--format', '{{.Names}}'], { encoding: 'utf8' }).stdout.split('\n').find((n) => /segmentra.*db/i.test(n) && !/swarm/.test(n)) ?? '').trim();
-const psql = (sql) => spawnSync('docker', ['exec', dbContainer(), 'psql', '-U', 'segmentra', '-d', 'segmentra', '-tAc', sql], { encoding: 'utf8' });
+const psql = (sql) => runSql(sql);
 
 async function main() {
   const admin = await login(adminUser, adminPass);
@@ -111,8 +110,9 @@ async function main() {
   check('an unknown dataset or format is a 400', (await get(op, after.json.id, '?format=csv&dataset=nope')).status === 400 && (await get(op, after.json.id, '?format=xml')).status === 400);
 
   console.log('\nIntegrity');
-  if (!dbContainer()) {
-    console.log('  SKIP  tamper detection (no segmentra database container found)');
+  const mismatch = await databaseMismatch(apiBase, admin);
+  if (mismatch) {
+    console.log(`  SKIP  tamper detection (${mismatch})`);
   } else {
     const id = base.json.id;
     const refused = psql(`UPDATE compliance_reports SET title = 'x' WHERE id = '${id}'`);

@@ -7,7 +7,7 @@
 //      learning session's allow-all rules when it ended);
 //   3. a policy test interrupted while DEPLOYING (API killed) is restored: by Stop, at startup and by the expiry job;
 //   4. expiry REMOVE/REVERT decides "superseded" by when the rules reached the host, not by creation time.
-// Needs Docker and the database container (name matches /segmentra.*db/). Stop any other API on the same database first:
+// Needs Docker and the development database (DATABASE_URL, see tests/lib/test-database.mjs). Stop any other API on the same database first:
 // its background jobs would race this test's. Leaves users, a disabled host and archived policy versions in the database.
 import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,12 +15,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
+import { psql as runPsql, testDatabaseUrl } from '../lib/test-database.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
 const API_PORT = Number(process.env.SEGMENTRA_TEST_API_PORT ?? 18095);
 const apiBase = `http://127.0.0.1:${API_PORT}/api`;
-const DATABASE_URL = process.env.DATABASE_URL ?? 'postgres://segmentra:segmentra@127.0.0.1:15432/segmentra';
+const DATABASE_URL = testDatabaseUrl();
 const JWT_SECRET = process.env.JWT_SECRET ?? (existsSync(join(root, '.dev-jwt-secret')) ? readFileSync(join(root, '.dev-jwt-secret'), 'utf8').trim() : 'segmentra-sessions-lab-secret-0123456789abcdef');
 const adminUser = process.env.SEGMENTRA_ADMIN_USER ?? 'admin';
 const adminPass = process.env.SEGMENTRA_ADMIN_PASSWORD ?? 'admin123';
@@ -44,8 +45,7 @@ async function ensureUser(admin, username, role) {
   if (![201, 409].includes(r.status)) throw new Error(`user ${username}: ${r.status} ${r.text}`);
   return login(username, 'SessLab-pass-123!');
 }
-const dbContainer = () => (docker('ps', '--format', '{{.Names}}').stdout.split('\n').find((n) => /segmentra.*db/i.test(n) && !/swarm/.test(n)) ?? '').trim();
-const psql = (sql) => { const r = docker('exec', dbContainer(), 'psql', '-U', 'segmentra', '-d', 'segmentra', '-tAc', sql); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
+const psql = (sql) => runPsql(sql, DATABASE_URL);
 function forgetHostKey(port) {
   const kh = join(process.env.HOME ?? '', '.ssh', 'known_hosts');
   if (!existsSync(kh)) return;
@@ -127,7 +127,7 @@ async function lockSection() {
 
 async function main() {
   if (docker('info').status !== 0) throw new Error('Docker is not available');
-  if (!dbContainer()) throw new Error('the Segmentra database container was not found (start it with ./start.sh dev or docker compose)');
+  psql('SELECT 1'); // fails with the reason when the database cannot be reached (start it with ./start.sh dev)
   if (!existsSync(join(root, 'apps/api/dist/index.js'))) throw new Error('build first: npm run build');
 
   const { lock, pool } = await lockSection();

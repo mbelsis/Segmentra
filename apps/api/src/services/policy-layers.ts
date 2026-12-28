@@ -25,11 +25,21 @@ export class PolicyLayerError extends Error {
   }
 }
 
+/**
+ * Serialise every change to which policy set builds on which and to the add-on switch, until the caller's transaction
+ * ends. The rules (a base is no add-on and builds on nothing) span two rows, so two edits at the same time would each
+ * see the other's old state. Take it before locking a policy_sets or project_blueprints row; taking it again is free.
+ */
+export async function lockPolicyLayering(db: Queryable): Promise<void> {
+  await db.query(`SELECT pg_advisory_xact_lock(hashtext('segmentra-policy-layering'))`);
+}
+
 /** Validate a base policy set for `policySetId` (null when the set is being created). Throws PolicyLayerError. */
 export async function assertBaseAllowed(db: Queryable, policySetId: string | null, baseSetId: string): Promise<void> {
   if (policySetId && policySetId === baseSetId) {
     throw new PolicyLayerError('base_policy_set_invalid', 'A policy set cannot build on itself.', 400);
   }
+  await lockPolicyLayering(db);
   const base = await db.query(`SELECT id, name, base_policy_set_id, is_addon FROM policy_sets WHERE id = $1`, [baseSetId]);
   if (!base.rows[0]) throw new PolicyLayerError('base_policy_set_not_found', 'The base policy set does not exist.', 400);
   if (base.rows[0].is_addon) {

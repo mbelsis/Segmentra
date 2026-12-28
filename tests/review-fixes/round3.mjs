@@ -19,12 +19,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 import { releaseTestMgmtIp } from '../lib/release-test-hosts.mjs';
+import { psql as runPsql, testDatabaseUrl } from '../lib/test-database.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
 const API_PORT = Number(process.env.SEGMENTRA_TEST_API_PORT ?? 18096);
 const apiBase = `http://127.0.0.1:${API_PORT}/api`;
-const DATABASE_URL = process.env.DATABASE_URL ?? 'postgres://segmentra:segmentra@127.0.0.1:15432/segmentra';
+const DATABASE_URL = testDatabaseUrl();
 const JWT_SECRET = process.env.JWT_SECRET ?? (existsSync(join(root, '.dev-jwt-secret')) ? readFileSync(join(root, '.dev-jwt-secret'), 'utf8').trim() : 'segmentra-sessions-lab-secret-0123456789abcdef');
 const adminUser = process.env.SEGMENTRA_ADMIN_USER ?? 'admin';
 const adminPass = process.env.SEGMENTRA_ADMIN_PASSWORD ?? 'admin123';
@@ -47,8 +48,7 @@ async function ensureUser(admin, username, role) {
   if (![201, 409].includes(r.status)) throw new Error(`user ${username}: ${r.status} ${r.text}`);
   return login(username, 'Round3-pass-123!');
 }
-const dbContainer = () => (docker('ps', '--format', '{{.Names}}').stdout.split('\n').find((n) => /segmentra.*db/i.test(n) && !/swarm/.test(n)) ?? '').trim();
-const psql = (sql) => { const r = docker('exec', dbContainer(), 'psql', '-U', 'segmentra', '-d', 'segmentra', '-tAc', sql); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
+const psql = (sql) => runPsql(sql, DATABASE_URL);
 const sqlStr = (s) => `'${String(s).replace(/'/g, "''")}'`;
 function forgetHostKey(port) {
   const kh = join(process.env.HOME ?? '', '.ssh', 'known_hosts');
@@ -129,7 +129,7 @@ function startFakeK8s(certDir) {
 
 async function main() {
   if (docker('info').status !== 0) throw new Error('Docker is not available');
-  if (!dbContainer()) throw new Error('the Segmentra database container was not found');
+  psql('SELECT 1'); // fails with the reason when the database cannot be reached (start it with ./start.sh dev)
   if (!existsSync(join(root, 'apps/api/dist/index.js'))) throw new Error('build first: npm run build');
   const compiler = await import(pathToFileURL(join(root, 'packages/compiler/dist/index.js')).href);
 

@@ -290,7 +290,7 @@ test('a running deployment past its expires_at starts no further host', async ()
   // SSH: checked between hosts, before the host lock, and again in the host claim after the lock wait.
   const loop = src.slice(src.indexOf('// Stop between hosts if the deployment was paused/stopped/cancelled'));
   assert.ok(loop.indexOf('await skipHostsPastExpiry(deploymentId)') < loop.indexOf('releaseHostLock = await acquireHostLock(h.id);'));
-  assert.match(norm(loop), /SET status='RUNNING', started_at=now\(\), finished_at=NULL, message=NULL WHERE deployment_id=\$1 AND host_id=\$2 AND status='PENDING' AND EXISTS \(SELECT 1 FROM deployments WHERE id=\$1 AND status='RUNNING' AND NOT \$\{PAST_EXPIRY_SQL\}\)/);
+  assert.match(norm(loop), /SET status='RUNNING', started_at=now\(\), finished_at=NULL, message=NULL, applied_backend = CASE [^`]* END WHERE deployment_id=\$1 AND host_id=\$2 AND status='PENDING' AND EXISTS \(SELECT 1 FROM deployments WHERE id=\$1 AND status='RUNNING' AND NOT \$\{PAST_EXPIRY_SQL\}\)/);
   // Ansible: after the lock wait, before any secret is written.
   const ans = src.slice(src.indexOf('releaseHostLocks = await acquireHostLocks(bundleHostIds);'));
   assert.ok(ans.indexOf('await skipHostsPastExpiry(deploymentId)') < ans.indexOf('writeInventory(bundleHostIds)'));

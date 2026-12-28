@@ -11,7 +11,7 @@ process.env.JWT_SECRET ||= 'policy-lifecycle-regression-test-only-1234';
 process.env.DATABASE_URL ||= 'postgres://unused@127.0.0.1:1/unused';
 const { pool } = await import('../apps/api/dist/db/pool.js');
 const { sameAppliedAddons, deploymentAddons, loadAddonContext, addonVersionsOfHost } = await import('../apps/api/dist/services/policy-addons.js');
-const { planAutoUpdate, checkAutomaticRefresh } = await import('../apps/api/dist/services/blueprint-auto-update.js');
+const { planAutoUpdate, automaticRefreshProblem } = await import('../apps/api/dist/services/blueprint-auto-update.js');
 const { bootRemoval, handleRemove, pendingRevertsToVersion } = await import('../apps/api/dist/services/deployment-expiry.js');
 const { swarmBaselineMatch } = await import('../apps/api/dist/services/swarm.js');
 const pac = await import('../apps/api/dist/services/policy-as-code.js');
@@ -23,13 +23,13 @@ test('auto-update leaves temporary and removed hosts alone, including after a lo
   assert.deepEqual(plan.expiryProtected, ['new', 'outdated']);
   const last = { same_base: true, compatible_version: true, same_template: true, applied_addon_version_ids: [] };
   t.mock.method(pool, 'query', async () => ({ rows: [last] }));
-  await checkAutomaticRefresh('job', 'host', []);
-  await assert.rejects(checkAutomaticRefresh('job', 'host', ['new-addon']), /Automatic update stopped/);
+  assert.equal(await automaticRefreshProblem('job', 'host', []), null);
+  assert.match(await automaticRefreshProblem('job', 'host', ['new-addon']), /Automatic update stopped/);
   last.expires_at = new Date();
-  await assert.rejects(checkAutomaticRefresh('job', 'host', []), /Automatic update stopped/);
+  assert.match(await automaticRefreshProblem('job', 'host', []), /Automatic update stopped/);
   last.expires_at = null;
   last.expiry_status = 'REMOVED';
-  await assert.rejects(checkAutomaticRefresh('job', 'host', []), /Automatic update stopped/);
+  assert.match(await automaticRefreshProblem('job', 'host', []), /Automatic update stopped/);
 });
 
 test('REVERT protects main, base and add-ons and releases them when no revert remains', async (t) => {

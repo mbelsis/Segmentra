@@ -223,7 +223,7 @@ test('wiring: create refuses and records, the run checks, every compile site add
   assert.match(dep, /if \(await versionIsAddon\(pool, b\.policyVersionId\)\) \{\s+return reply\(409, \{\s+error: 'addon_policy_not_deployable'/);
   assert.match(dep, /const addonPolicyVersionIds = await addonVersionIdsForDeployment\(pool, b\.policyVersionId, targetIds\);/);
   assert.match(dep, /hostsOutsideScope\(b\.policyVersionId, targetIds, addonPolicyVersionIds\)/);
-  assert.match(dep, /approval_reason, base_policy_version_id, addon_policy_version_ids\)/);
+  assert.match(dep, /approval_reason, base_policy_version_id, addon_policy_version_ids, out_of_scope_host_ids\)/);
   assert.match(dep, /addonVersionProblem\(pool, addonRow\.rows\[0\]\?\.addon_policy_version_ids \?\? \[\]/);
   assert.match(dep, /loadAddonContext\(pool, String\(dep\.policy_version_id\), hostRows\.rows\.map\(\(h: any\) => String\(h\.id\)\), normalizeAddonIds\(dep\.addon_policy_version_ids\)\)/);
   // Start, resume and approve judge the scope with the deployment's own add-ons.

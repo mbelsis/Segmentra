@@ -133,7 +133,7 @@ infra/
       apply-firewall.yml
 packages/
   db/                          # node-pg-migrate migrations + scripts
-    migrations/                # 001_init.sql ... 070_host_policy_snapshots.sql (plain SQL)
+    migrations/                # 001_init.sql ... 071_applied_backend_and_approval_scope.sql (plain SQL)
     scripts/
       migrate.js
       seed-roles.js            # Roles + initial admin user

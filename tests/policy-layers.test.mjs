@@ -154,7 +154,7 @@ test('wiring: creation records the base version, the run checks it, REVERT resto
   const read = (p) => fs.readFileSync(new URL(p, import.meta.url), 'utf8');
   const dep = read('../apps/api/src/routes/deployments.ts');
   assert.match(dep, /basePolicyVersionId = await currentBaseVersionId\(pool, b\.policyVersionId\)/);
-  assert.match(dep, /approval_reason, base_policy_version_id, addon_policy_version_ids\)/);
+  assert.match(dep, /approval_reason, base_policy_version_id, addon_policy_version_ids, out_of_scope_host_ids\)/);
   assert.match(dep, /layeredRuleRows\(pool, String\(dep\.policy_version_id\), dep\.base_policy_version_id \?\? null\)/);
   assert.match(dep, /baseVersionProblem\(pool, baseRow\.rows\[0\]\?\.base_policy_version_id \?\? null/);
   const exp = read('../apps/api/src/services/deployment-expiry.ts');
@@ -168,7 +168,7 @@ test('wiring: creation records the base version, the run checks it, REVERT resto
 test('the deployment insert has one placeholder per column (found by the Docker run)', async () => {
   const fs = await import('node:fs');
   const dep = fs.readFileSync(new URL('../apps/api/src/routes/deployments.ts', import.meta.url), 'utf8');
-  const m = dep.match(/INSERT INTO deployments \(([^)]*base_policy_version_id, addon_policy_version_ids)\)\s+VALUES \(([^)]*)\)/);
+  const m = dep.match(/INSERT INTO deployments \(([^)]*base_policy_version_id, addon_policy_version_ids, out_of_scope_host_ids)\)\s+VALUES \(([^)]*)\)/);
   assert.ok(m);
   assert.equal(m[2].split(',').length, m[1].split(',').length);
 });

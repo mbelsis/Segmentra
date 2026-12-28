@@ -108,6 +108,8 @@ interface ExpiringHost {
   mgmt_ip: string | null;
   ssh_port: number | null;
   firewall_backend: string | null;
+  /** Backend the rules were deployed to (migration 071); null for older deployments. */
+  applied_backend?: string | null;
   /** false: disabled in the inventory; REMOVE does not connect to it. */
   enabled?: boolean;
   superseded_by: string | null;
@@ -147,7 +149,7 @@ async function heartbeat(deploymentId: string) {
  */
 async function loadHosts(dep: any): Promise<ExpiringHost[]> {
   const { rows } = await pool.query(
-    `SELECT dh.host_id, dh.status, dh.may_be_applied, dh.expiry_status, dh.expiry_message, dh.persistence_status, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend, h.enabled,
+    `SELECT dh.host_id, dh.status, dh.may_be_applied, dh.expiry_status, dh.expiry_message, dh.persistence_status, dh.applied_backend, h.hostname, h.mgmt_ip, h.ssh_port, h.firewall_backend, h.enabled,
             (${SUPERSEDING_SQL}) AS superseded_by
      FROM deployment_hosts dh
      JOIN deployments d ON d.id = dh.deployment_id
@@ -374,14 +376,16 @@ export async function handleRemove(dep: any, hosts: ExpiringHost[]): Promise<{ o
     try {
       if (!h.mgmt_ip) throw new Error('host has no management IP');
       cred = await getSshCredentialForHost(h.host_id);
+      const recorded = h.applied_backend ?? h.firewall_backend;
       const sshHost: SshHostInfo = {
         hostname: h.hostname,
         ip: String(h.mgmt_ip),
         port: Number(h.ssh_port) || 22,
         ...sshAuthFields(cred),
-        backend: h.firewall_backend && h.firewall_backend !== 'auto' ? firewallBackend(h.firewall_backend) : 'auto',
+        // The backend the rules were deployed to, not today's inventory value: it may have been changed since.
+        backend: recorded && recorded !== 'auto' ? firewallBackend(recorded) : 'auto',
       };
-      const r = await removeSegmentraPolicy(sshHost, { timeoutMs: REMOVE_SSH_TIMEOUT_MS });
+      const r = await removeSegmentraPolicy(sshHost, { timeoutMs: REMOVE_SSH_TIMEOUT_MS, verifyNothingLeft: true });
       success = r.success;
       exitCode = r.exitCode;
       const lastErr = String(r.stderr || '').trim().split('\n').filter(Boolean).pop() ?? '';
